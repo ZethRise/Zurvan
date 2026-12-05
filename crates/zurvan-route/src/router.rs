@@ -22,9 +22,52 @@ pub struct RouteContext<'a> {
     pub domain: Option<&'a str>,
     pub dest_ip: Option<IpAddr>,
     pub dest_port: u16,
+    pub source_ip: Option<IpAddr>,
+    pub source_port: Option<u16>,
     pub user_id: Option<&'a str>,
     pub process_name: Option<&'a str>,
     pub process_uid: Option<u32>,
+    pub wifi_ssid: Option<&'a str>,
+    pub wifi_bssid: Option<&'a str>,
+}
+
+impl Default for RouteContext<'_> {
+    fn default() -> Self {
+        Self {
+            inbound_tag: "",
+            network: Network::Tcp,
+            protocol: None,
+            domain: None,
+            dest_ip: None,
+            dest_port: 0,
+            source_ip: None,
+            source_port: None,
+            user_id: None,
+            process_name: None,
+            process_uid: None,
+            wifi_ssid: None,
+            wifi_bssid: None,
+        }
+    }
+}
+
+static WIFI_INFO: std::sync::OnceLock<std::sync::RwLock<(Option<String>, Option<String>)>> =
+    std::sync::OnceLock::new();
+
+/// Update the active host Wi-Fi `(ssid, bssid)` used for `wifi_ssid` / `wifi_bssid` routing rules.
+pub fn set_wifi_info(ssid: Option<String>, bssid: Option<String>) {
+    let lock = WIFI_INFO.get_or_init(|| std::sync::RwLock::new((None, None)));
+    if let Ok(mut guard) = lock.write() {
+        *guard = (ssid, bssid);
+    }
+}
+
+/// Read the currently reported host Wi-Fi `(ssid, bssid)`.
+pub fn current_wifi_info() -> (Option<String>, Option<String>) {
+    WIFI_INFO
+        .get()
+        .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+        .unwrap_or((None, None))
 }
 
 /// Terminal action produced by [`Router::route`].
@@ -62,11 +105,15 @@ pub struct RuleSpec {
     pub domain_keywords: Vec<String>,
     pub domain_regexes: Vec<String>,
     pub ip_cidrs: Vec<IpNet>,
+    pub source_ip_cidrs: Vec<IpNet>,
     pub ports: Vec<u16>,
+    pub source_ports: Vec<u16>,
     pub port_ranges: Vec<(u16, u16)>,
     pub users: Vec<String>,
     pub process_names: Vec<String>,
     pub process_uids: Vec<u32>,
+    pub wifi_ssids: Vec<String>,
+    pub wifi_bssids: Vec<String>,
     pub rule_sets: Vec<Arc<MmapRuleSet>>,
 }
 
@@ -84,11 +131,16 @@ pub struct CompiledRule {
     regexes: Vec<Regex>,
     v4_trie: Option<PrefixSet<Ipv4Net>>,
     v6_trie: Option<PrefixSet<Ipv6Net>>,
+    source_v4_trie: Option<PrefixSet<Ipv4Net>>,
+    source_v6_trie: Option<PrefixSet<Ipv6Net>>,
     ports: Vec<u16>,
+    source_ports: Vec<u16>,
     port_ranges: Vec<(u16, u16)>,
     users: Vec<String>,
     process_names: Vec<String>,
     process_uids: Vec<u32>,
+    wifi_ssids: Vec<String>,
+    wifi_bssids: Vec<String>,
     rule_sets: Vec<Arc<MmapRuleSet>>,
 }
 
@@ -151,6 +203,23 @@ impl CompiledRule {
             }
         }
 
+        let mut src_v4_set: Option<PrefixSet<Ipv4Net>> = None;
+        let mut src_v6_set: Option<PrefixSet<Ipv6Net>> = None;
+        for cidr in spec.source_ip_cidrs {
+            match cidr {
+                IpNet::V4(v4) => {
+                    src_v4_set
+                        .get_or_insert_with(PrefixSet::new)
+                        .insert(v4.trunc());
+                }
+                IpNet::V6(v6) => {
+                    src_v6_set
+                        .get_or_insert_with(PrefixSet::new)
+                        .insert(v6.trunc());
+                }
+            }
+        }
+
         Ok(Self {
             name: spec.name.map(Arc::from),
             outbound: Arc::from(spec.outbound),
@@ -164,11 +233,16 @@ impl CompiledRule {
             regexes,
             v4_trie: v4_set,
             v6_trie: v6_set,
+            source_v4_trie: src_v4_set,
+            source_v6_trie: src_v6_set,
             ports: spec.ports,
+            source_ports: spec.source_ports,
             port_ranges: spec.port_ranges,
             users: spec.users,
             process_names: spec.process_names,
             process_uids: spec.process_uids,
+            wifi_ssids: spec.wifi_ssids,
+            wifi_bssids: spec.wifi_bssids,
             rule_sets: spec.rule_sets,
         })
     }
@@ -225,6 +299,38 @@ impl CompiledRule {
             }
         }
 
+        if !self.source_ports.is_empty() {
+            let Some(sp) = ctx.source_port else {
+                return false;
+            };
+            if !self.source_ports.contains(&sp) {
+                return false;
+            }
+        }
+        if !self.wifi_ssids.is_empty() {
+            let Some(ssid) = ctx.wifi_ssid else {
+                return false;
+            };
+            if !self.wifi_ssids.iter().any(|s| s == ssid) {
+                return false;
+            }
+        }
+        if !self.wifi_bssids.is_empty() {
+            let Some(bssid) = ctx.wifi_bssid else {
+                return false;
+            };
+            if !self
+                .wifi_bssids
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(bssid))
+            {
+                return false;
+            }
+        }
+        if !self.matches_source_ip_conditions(ctx.source_ip) {
+            return false;
+        }
+
         if !self.matches_domain_conditions(ctx.domain) {
             return false;
         }
@@ -232,6 +338,26 @@ impl CompiledRule {
             return false;
         }
         self.matches_rule_sets(ctx.dest_ip, ctx.domain)
+    }
+
+    #[inline]
+    fn matches_source_ip_conditions(&self, source_ip: Option<IpAddr>) -> bool {
+        if self.source_v4_trie.is_none() && self.source_v6_trie.is_none() {
+            return true;
+        }
+        let Some(ip) = source_ip else {
+            return false;
+        };
+        match ip {
+            IpAddr::V4(v4) => self
+                .source_v4_trie
+                .as_ref()
+                .is_some_and(|trie| trie.get_lpm(&Ipv4Net::from(v4)).is_some()),
+            IpAddr::V6(v6) => self
+                .source_v6_trie
+                .as_ref()
+                .is_some_and(|trie| trie.get_lpm(&Ipv6Net::from(v6)).is_some()),
+        }
     }
 
     #[inline]

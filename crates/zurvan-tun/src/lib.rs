@@ -28,8 +28,9 @@ pub use linux::LinuxTunDevice;
 #[cfg(target_os = "macos")]
 pub use macos::{MacOsTunDevice, is_root};
 pub use packet::{
-    PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView, UdpPacketView, build_tcp_packet,
-    build_udp_packet, parse_ip_packet, tcp_flags,
+    IcmpPacketView, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView,
+    UdpPacketView, build_icmp_echo_reply, build_tcp_packet, build_udp_packet, parse_ip_packet,
+    tcp_flags,
 };
 pub use route::{RollbackExecutor, RouteAction, RouteGuard, TunRouteConfig, build_route_plan};
 pub use stack::{
@@ -75,7 +76,7 @@ mod tests {
                 assert_eq!(v.flags, tcp_flags::SYN | tcp_flags::ACK);
                 assert_eq!(v.ack, 1001);
             }
-            ParsedPacket::Udp(_) => panic!("expected TCP SYN-ACK"),
+            ParsedPacket::Udp(_) | ParsedPacket::Icmp(_) => panic!("expected TCP SYN-ACK"),
         }
 
         let mut tcp_stream = ch.tcp_accept.recv().await.unwrap();
@@ -103,7 +104,7 @@ mod tests {
         let reply_raw = ch.egress_packets.recv().await.unwrap();
         match parse_ip_packet(&reply_raw).unwrap() {
             ParsedPacket::Tcp(v) => assert_eq!(v.payload, b"HTTP/1.1 200 OK"),
-            ParsedPacket::Udp(_) => panic!("expected TCP reply"),
+            ParsedPacket::Udp(_) | ParsedPacket::Icmp(_) => panic!("expected TCP reply"),
         }
 
         drop(tcp_stream);
@@ -126,7 +127,7 @@ mod tests {
                 assert_eq!(v.dst, v6_cli);
                 assert_eq!(v.payload, b"dns-answer");
             }
-            ParsedPacket::Tcp(_) => panic!("expected UDP reply"),
+            ParsedPacket::Tcp(_) | ParsedPacket::Icmp(_) => panic!("expected UDP reply"),
         }
 
         // 3. Stale flow pruning reaps idle flows deterministically
@@ -166,5 +167,70 @@ mod tests {
         // Guard dropped -> all routes rolled back in reverse order.
         let expected_rb: Vec<String> = plan.iter().rev().map(|a| a.rollback_cmd.clone()).collect();
         assert_eq!(*rolled_back.lock().unwrap(), expected_rb);
+    }
+
+    #[tokio::test]
+    async fn tun_stack_handles_icmp_echo_ooo_tcp_reassembly_and_fast_retransmit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stack, mut ch) = TunNetStack::new(TunStackConfig::default());
+
+        // 1. ICMPv4 Echo Request (type 8) -> Echo Reply (type 0).
+        let src4 = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
+        let dst4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let mut req4 = build_icmp_echo_reply(src4, dst4, 0x1234, 7, b"ping-zurvan").unwrap();
+        // Flip reply type 0 -> request type 8 for test input.
+        req4[20] = 8;
+        stack.ingest_packet(&req4).unwrap();
+        let reply4 = ch.egress_packets.recv().await.unwrap();
+        let ParsedPacket::Icmp(view4) = parse_ip_packet(&reply4).unwrap() else {
+            panic!("expected ICMPv4 reply");
+        };
+        assert_eq!(view4.icmp_type, 0);
+        assert_eq!(view4.src, dst4);
+        assert_eq!(view4.dst, src4);
+        assert_eq!(view4.id, 0x1234);
+        assert_eq!(view4.seq, 7);
+        assert_eq!(view4.payload, b"ping-zurvan");
+
+        // 2. Out-of-order TCP segments (chunk 3, chunk 2, chunk 1) reassemble in exact order.
+        let cli: SocketAddr = "172.19.0.1:50001".parse().unwrap();
+        let srv: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let syn = build_tcp_packet(cli, srv, 1000, 0, tcp_flags::SYN, 65535, &[]).unwrap();
+        stack.ingest_packet(&syn).unwrap();
+        let mut stream = ch.tcp_accept.recv().await.unwrap();
+        let _syn_ack = ch.egress_packets.recv().await.unwrap();
+
+        let seg3 = build_tcp_packet(cli, srv, 1007, 0, tcp_flags::ACK, 65535, b"CCC").unwrap();
+        let seg2 = build_tcp_packet(cli, srv, 1004, 0, tcp_flags::ACK, 65535, b"BBB").unwrap();
+        let seg1 = build_tcp_packet(cli, srv, 1001, 0, tcp_flags::ACK, 65535, b"AAA").unwrap();
+        stack.ingest_packet(&seg3).unwrap();
+        stack.ingest_packet(&seg2).unwrap();
+        stack.ingest_packet(&seg1).unwrap();
+
+        let mut reassembled = [0_u8; 9];
+        stream.read_exact(&mut reassembled).await.unwrap();
+        assert_eq!(&reassembled, b"AAABBBCCC");
+        while ch.egress_packets.try_recv().is_ok() {}
+
+        // 3. Server->client write + 3 duplicate ACKs trigger fast retransmit.
+        stream.write_all(b"HELLO").await.unwrap();
+        let first_tx = ch.egress_packets.recv().await.unwrap();
+        let ParsedPacket::Tcp(tx_view) = parse_ip_packet(&first_tx).unwrap() else {
+            panic!("expected TCP egress packet");
+        };
+        assert_eq!(tx_view.payload, b"HELLO");
+
+        for _ in 0..3 {
+            let dup_ack =
+                build_tcp_packet(cli, srv, 1010, tx_view.seq, tcp_flags::ACK, 65535, &[]).unwrap();
+            stack.ingest_packet(&dup_ack).unwrap();
+        }
+        let retx = ch.egress_packets.recv().await.unwrap();
+        let ParsedPacket::Tcp(retx_view) = parse_ip_packet(&retx).unwrap() else {
+            panic!("expected TCP fast-retransmit packet");
+        };
+        assert_eq!(retx_view.seq, tx_view.seq);
+        assert_eq!(retx_view.payload, b"HELLO");
     }
 }

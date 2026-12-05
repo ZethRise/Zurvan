@@ -94,6 +94,7 @@ fn validate_inbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> Hash
     tags
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_inbound_settings(
     prefix: &str,
     settings: &InboundSettings,
@@ -179,6 +180,27 @@ fn validate_inbound_settings(
         | InboundSettings::Mixed { .. }
         | InboundSettings::Tproxy { .. }
         | InboundSettings::Redirect => {}
+        InboundSettings::Vmess { users, tls, .. } => {
+            validate_non_empty_users(prefix, "VMess", users.len(), issues);
+            for (idx, u) in users.iter().enumerate() {
+                validate_uuid(
+                    &format!("{prefix}.users[{idx}].uuid"),
+                    u.uuid.expose(),
+                    issues,
+                );
+            }
+            if let Some(tls_cfg) = tls {
+                validate_tls_server(prefix, tls_cfg, issues);
+            }
+        }
+        InboundSettings::WireGuard { private_key, .. } => {
+            if private_key.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.private_key"),
+                    "WireGuard inbound private_key must not be empty",
+                ));
+            }
+        }
         InboundSettings::Tunnel {
             target_host,
             target_port,
@@ -390,6 +412,7 @@ fn validate_outbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> Has
     tags
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_outbound_settings(
     prefix: &str,
     settings: &OutboundSettings,
@@ -487,6 +510,29 @@ fn validate_outbound_settings(
                     "WireGuard requires at least one local_address CIDR",
                 ));
             }
+        }
+        OutboundSettings::ShadowTls {
+            server,
+            server_port,
+            password,
+            ..
+        } => {
+            validate_remote_endpoint(prefix, server, *server_port, issues);
+            if password.is_empty() {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.password"),
+                    "ShadowTLS password must not be empty",
+                ));
+            }
+        }
+        OutboundSettings::Ssh {
+            server,
+            server_port,
+            user,
+            ..
+        } => {
+            validate_remote_endpoint(prefix, server, *server_port, issues);
+            validate_non_empty(format!("{prefix}.user"), user, "SSH user", issues);
         }
         OutboundSettings::Direct { .. }
         | OutboundSettings::Block { .. }

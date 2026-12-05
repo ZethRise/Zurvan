@@ -15,10 +15,14 @@ dashmap.workspace = true
 hickory-proto.workspace = true
 ipnet.workspace = true
 moka.workspace = true
+quinn.workspace = true
+rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true
 zurvan-common.workspace = true
 zurvan-net.workspace = true
 

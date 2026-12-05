@@ -1,10 +1,11 @@
 //! Userspace L3→L4 packet-to-stream translation engine with bounded flow tables
 //! and aggressive stale TCP/UDP state pruning.
 
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,28 @@ use tokio::sync::mpsc;
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 
 use crate::packet::{
-    ParsedPacket, TcpPacketView, UdpPacketView, build_tcp_packet, build_udp_packet,
-    parse_ip_packet, tcp_flags,
+    IcmpPacketView, ParsedPacket, TcpPacketView, UdpPacketView, build_icmp_echo_reply,
+    build_tcp_packet, build_udp_packet, parse_ip_packet, tcp_flags,
 };
+
+/// Maximum buffered out-of-order TCP segments per flow (bounds memory under packet loss).
+const MAX_OOO_SEGMENTS: usize = 64;
+/// Maximum unacknowledged egress segments buffered for fast/RTO retransmit per flow.
+const MAX_UNACKED_SEGMENTS: usize = 64;
+/// Default TCP retransmission timeout (RTO) for unacked server->client segments.
+const DEFAULT_TCP_RTO: Duration = Duration::from_millis(200);
+
+/// RFC 793 wrapping sequence comparison: `a < b` in modulo 2^32 arithmetic.
+#[inline]
+const fn seq_lt(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b).cast_signed() < 0
+}
+
+/// RFC 793 wrapping sequence comparison: `a <= b` in modulo 2^32 arithmetic.
+#[inline]
+const fn seq_le(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b).cast_signed() <= 0
+}
 
 /// 4-tuple identifying a TCP or UDP flow inside the TUN stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,10 +74,21 @@ impl Default for TunStackConfig {
 }
 
 #[derive(Debug)]
+struct UnackedSegment {
+    seq_end: u32,
+    packet: Bytes,
+    sent_at: Instant,
+}
+
+#[derive(Debug)]
 struct TcpFlowState {
     to_app_tx: mpsc::Sender<Bytes>,
     server_seq: Arc<AtomicU32>,
     client_ack: Arc<AtomicU32>,
+    ooo_segments: BTreeMap<u32, Bytes>,
+    unacked: Arc<StdMutex<VecDeque<UnackedSegment>>>,
+    last_peer_ack: u32,
+    dup_ack_count: u8,
     last_active: Instant,
 }
 
@@ -76,6 +107,7 @@ pub struct TunTcpStream {
     egress_tx: mpsc::Sender<Bytes>,
     server_seq: Arc<AtomicU32>,
     client_ack: Arc<AtomicU32>,
+    unacked: Arc<StdMutex<VecDeque<UnackedSegment>>>,
     tcp_mss: usize,
     flows: Arc<DashMap<FlowKey, TcpFlowState>>,
     fin_sent: bool,
@@ -157,8 +189,20 @@ impl AsyncWrite for TunTcpStream {
             Err(err) => return Poll::Ready(Err(std::io::Error::other(err.to_string()))),
         };
 
-        match self.egress_tx.try_send(pkt) {
-            Ok(()) => Poll::Ready(Ok(chunk_len)),
+        match self.egress_tx.try_send(pkt.clone()) {
+            Ok(()) => {
+                if let Ok(mut q) = self.unacked.lock() {
+                    if q.len() >= MAX_UNACKED_SEGMENTS {
+                        q.pop_front();
+                    }
+                    q.push_back(UnackedSegment {
+                        seq_end: seq.wrapping_add(chunk_len as u32),
+                        packet: pkt,
+                        sent_at: Instant::now(),
+                    });
+                }
+                Poll::Ready(Ok(chunk_len))
+            }
             Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
             Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -292,9 +336,23 @@ impl TunNetStack {
         match parse_ip_packet(raw)? {
             ParsedPacket::Tcp(seg) => self.handle_tcp(seg),
             ParsedPacket::Udp(dgram) => self.handle_udp(dgram),
+            ParsedPacket::Icmp(icmp) => self.handle_icmp(icmp),
         }
     }
 
+    fn handle_icmp(&self, icmp: IcmpPacketView<'_>) -> Result<()> {
+        let is_echo_req = matches!(
+            (icmp.src, icmp.icmp_type, icmp.code),
+            (IpAddr::V4(_), 8, 0) | (IpAddr::V6(_), 128, 0)
+        );
+        if is_echo_req {
+            let reply = build_icmp_echo_reply(icmp.dst, icmp.src, icmp.id, icmp.seq, icmp.payload)?;
+            let _ = self.egress_tx.try_send(reply.freeze());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn handle_tcp(&self, seg: TcpPacketView<'_>) -> Result<()> {
         let key = FlowKey {
             src: seg.src,
@@ -333,12 +391,17 @@ impl TunNetStack {
             )?;
             let _ = self.egress_tx.try_send(syn_ack.freeze());
 
+            let unacked = Arc::new(StdMutex::new(VecDeque::new()));
             self.tcp_flows.insert(
                 key,
                 TcpFlowState {
                     to_app_tx,
                     server_seq: Arc::clone(&server_seq),
                     client_ack: Arc::clone(&client_ack),
+                    ooo_segments: BTreeMap::new(),
+                    unacked: Arc::clone(&unacked),
+                    last_peer_ack: initial_server_seq.wrapping_add(1),
+                    dup_ack_count: 0,
                     last_active: now,
                 },
             );
@@ -350,6 +413,7 @@ impl TunNetStack {
                 egress_tx: self.egress_tx.clone(),
                 server_seq,
                 client_ack,
+                unacked,
                 tcp_mss: self.config.tcp_mss,
                 flows: Arc::clone(&self.tcp_flows),
                 fin_sent: false,
@@ -360,17 +424,82 @@ impl TunNetStack {
 
         if let Some(mut entry) = self.tcp_flows.get_mut(&key) {
             entry.last_active = now;
+
+            // Process peer ACK for server->client retransmission queue & fast-retransmit.
+            if (seg.flags & tcp_flags::ACK) != 0 {
+                let mut retransmit_pkt: Option<Bytes> = None;
+                let unacked_ref = Arc::clone(&entry.unacked);
+                if let Ok(mut q) = unacked_ref.lock() {
+                    while let Some(front) = q.front() {
+                        if seq_le(front.seq_end, seg.ack) {
+                            q.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if seg.payload.is_empty() && !q.is_empty() && seg.ack == entry.last_peer_ack {
+                        entry.dup_ack_count = entry.dup_ack_count.saturating_add(1);
+                        if entry.dup_ack_count == 3
+                            && let Some(oldest) = q.front_mut()
+                        {
+                            oldest.sent_at = now;
+                            retransmit_pkt = Some(oldest.packet.clone());
+                            entry.dup_ack_count = 0;
+                        }
+                    } else if seq_lt(entry.last_peer_ack, seg.ack) {
+                        entry.last_peer_ack = seg.ack;
+                        entry.dup_ack_count = 0;
+                    }
+                }
+                if let Some(pkt) = retransmit_pkt {
+                    let _ = self.egress_tx.try_send(pkt);
+                }
+            }
+
             if !seg.payload.is_empty() {
-                let next_ack = seg.seq.wrapping_add(seg.payload.len() as u32);
-                entry.client_ack.store(next_ack, Ordering::Release);
-                let _ = entry
-                    .to_app_tx
-                    .try_send(Bytes::copy_from_slice(seg.payload));
+                let mut expected = entry.client_ack.load(Ordering::Acquire);
+                if seg.seq == expected {
+                    expected = expected.wrapping_add(seg.payload.len() as u32);
+                    let _ = entry
+                        .to_app_tx
+                        .try_send(Bytes::copy_from_slice(seg.payload));
+                    // Drain any buffered out-of-order segments that are now contiguous.
+                    while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
+                        expected = expected.wrapping_add(next_chunk.len() as u32);
+                        let _ = entry.to_app_tx.try_send(next_chunk);
+                    }
+                    entry.client_ack.store(expected, Ordering::Release);
+                } else if seq_lt(expected, seg.seq) {
+                    // Out-of-order future segment: buffer up to MAX_OOO_SEGMENTS and send dup ACK.
+                    if entry.ooo_segments.len() < MAX_OOO_SEGMENTS {
+                        entry
+                            .ooo_segments
+                            .entry(seg.seq)
+                            .or_insert_with(|| Bytes::copy_from_slice(seg.payload));
+                    }
+                } else {
+                    // Retransmitted or partially overlapping past segment.
+                    let seg_end = seg.seq.wrapping_add(seg.payload.len() as u32);
+                    if seq_lt(expected, seg_end) {
+                        let skip = expected.wrapping_sub(seg.seq) as usize;
+                        if skip < seg.payload.len() {
+                            let tail = &seg.payload[skip..];
+                            expected = expected.wrapping_add(tail.len() as u32);
+                            let _ = entry.to_app_tx.try_send(Bytes::copy_from_slice(tail));
+                            while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
+                                expected = expected.wrapping_add(next_chunk.len() as u32);
+                                let _ = entry.to_app_tx.try_send(next_chunk);
+                            }
+                            entry.client_ack.store(expected, Ordering::Release);
+                        }
+                    }
+                }
+
                 let ack_pkt = build_tcp_packet(
                     key.dst,
                     key.src,
                     entry.server_seq.load(Ordering::Acquire),
-                    next_ack,
+                    expected,
                     tcp_flags::ACK,
                     65_535,
                     &[],
@@ -378,10 +507,8 @@ impl TunNetStack {
                 let _ = self.egress_tx.try_send(ack_pkt.freeze());
             }
             if (seg.flags & tcp_flags::FIN) != 0 {
-                let next_ack = seg
-                    .seq
-                    .wrapping_add(seg.payload.len() as u32)
-                    .wrapping_add(1);
+                let expected = entry.client_ack.load(Ordering::Acquire);
+                let next_ack = expected.wrapping_add(1);
                 entry.client_ack.store(next_ack, Ordering::Release);
                 let ack_pkt = build_tcp_packet(
                     key.dst,
@@ -443,9 +570,28 @@ impl TunNetStack {
         Ok(())
     }
 
-    /// Prune all TCP and UDP flows that have been idle longer than their configured timeouts.
+    /// Retransmit any unacknowledged server->client TCP segments older than `rto`.
+    /// Returns the number of retransmitted segments.
+    pub fn retransmit_expired(&self, now: Instant, rto: Duration) -> usize {
+        let mut count = 0_usize;
+        for entry in self.tcp_flows.iter() {
+            if let Ok(mut q) = entry.unacked.lock()
+                && let Some(oldest) = q.front_mut()
+                && now.saturating_duration_since(oldest.sent_at) >= rto
+            {
+                oldest.sent_at = now;
+                let _ = self.egress_tx.try_send(oldest.packet.clone());
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Prune all TCP and UDP flows that have been idle longer than their configured timeouts,
+    /// and retransmit any timed-out unacked TCP segments.
     /// Returns `(pruned_tcp, pruned_udp)`.
     pub fn prune_stale_flows(&self, now: Instant) -> (usize, usize) {
+        let _ = self.retransmit_expired(now, DEFAULT_TCP_RTO);
         let tcp_before = self.tcp_flows.len();
         self.tcp_flows.retain(|_, state| {
             now.saturating_duration_since(state.last_active) <= self.config.tcp_idle_timeout

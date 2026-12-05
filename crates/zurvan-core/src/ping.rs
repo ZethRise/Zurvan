@@ -160,6 +160,16 @@ pub fn extract_outbound_endpoint(ob: &OutboundConfig) -> Option<(String, u16)> {
             server,
             server_port,
             ..
+        }
+        | OutboundSettings::ShadowTls {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::Ssh {
+            server,
+            server_port,
+            ..
         } => Some((server.clone(), *server_port)),
         _ => None,
     }

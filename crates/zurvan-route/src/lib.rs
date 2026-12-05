@@ -11,7 +11,10 @@ pub use domain_trie::DomainTrie;
 pub use process::{
     ProcessInfo, ProcessLookupHook, lookup_process_by_socket, set_process_lookup_hook,
 };
-pub use router::{CompiledRule, RouteActionKind, RouteContext, RouteDecision, Router, RuleSpec};
+pub use router::{
+    CompiledRule, RouteActionKind, RouteContext, RouteDecision, Router, RuleSpec,
+    current_wifi_info, set_wifi_info,
+};
 pub use sniff::{
     PeekedStream, SniffConfig, SniffProtocol, SniffResult, sniff_stream, sniff_tcp, sniff_udp,
 };
@@ -200,6 +203,7 @@ mod tests {
             user_id: None,
             process_name: None,
             process_uid: None,
+            ..RouteContext::default()
         });
         assert_eq!(d1.outbound.as_ref(), "direct");
 
@@ -213,6 +217,7 @@ mod tests {
             user_id: None,
             process_name: None,
             process_uid: None,
+            ..RouteContext::default()
         });
         assert_eq!(d2.outbound.as_ref(), "block");
 
@@ -226,7 +231,65 @@ mod tests {
             user_id: None,
             process_name: None,
             process_uid: None,
+            ..RouteContext::default()
         });
         assert_eq!(d3.outbound.as_ref(), "proxy");
+    }
+
+    #[test]
+    fn sniffs_ssh_rdp_stun_dtls_and_routes_source_and_wifi_rules() {
+        assert_eq!(
+            sniff_tcp(b"SSH-2.0-OpenSSH_9.9\r\n").unwrap().protocol,
+            SniffProtocol::Ssh
+        );
+
+        let rdp_pkt = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08,
+            0x00, 0x03, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(sniff_tcp(&rdp_pkt).unwrap().protocol, SniffProtocol::Rdp);
+
+        let mut stun_pkt = [0_u8; 20];
+        stun_pkt[1] = 0x01; // Binding Request
+        stun_pkt[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        assert_eq!(sniff_udp(&stun_pkt).unwrap().protocol, SniffProtocol::Stun);
+
+        let mut dtls_pkt = [0_u8; 28];
+        dtls_pkt[0] = 22;
+        dtls_pkt[1] = 0xFE;
+        dtls_pkt[2] = 0xFD;
+        dtls_pkt[13] = 1; // ClientHello
+        assert_eq!(sniff_udp(&dtls_pkt).unwrap().protocol, SniffProtocol::Dtls);
+
+        let router = Router::new(
+            vec![
+                RuleSpec {
+                    outbound: "lan-direct".into(),
+                    source_ip_cidrs: vec!["192.168.1.0/24".parse().unwrap()],
+                    source_ports: vec![55000],
+                    ..RuleSpec::default()
+                },
+                RuleSpec {
+                    outbound: "home-direct".into(),
+                    wifi_ssids: vec!["HomeWiFi".into()],
+                    ..RuleSpec::default()
+                },
+            ],
+            "proxy",
+        )
+        .unwrap();
+
+        let d_src = router.route(&RouteContext {
+            source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))),
+            source_port: Some(55000),
+            ..RouteContext::default()
+        });
+        assert_eq!(d_src.outbound.as_ref(), "lan-direct");
+
+        let d_wifi = router.route(&RouteContext {
+            wifi_ssid: Some("HomeWiFi"),
+            ..RouteContext::default()
+        });
+        assert_eq!(d_wifi.outbound.as_ref(), "home-direct");
     }
 }

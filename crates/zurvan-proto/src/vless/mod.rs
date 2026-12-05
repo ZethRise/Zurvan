@@ -7,6 +7,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod vision;
 pub mod xray_enc;
+pub mod xudp;
 
 pub use codec::{
     VLESS_VERSION, VlessAddons, VlessCommand, VlessRequest, VlessResponse, VlessUserTable,
@@ -21,3 +22,6 @@ pub use outbound::{
 };
 pub use vision::{FLOW_XTLS_RPRX_VISION, VisionStream, validate_vision_transport};
 pub use xray_enc::{XrayRelayKey, XrayVlessEncConfig, XrayVlessEncStream, blake3_derive_key_raw};
+pub use xudp::{
+    XudpFrame, XudpStatus, compute_xudp_global_id, decode_xudp_frame, encode_xudp_frame, xudp_opt,
+};

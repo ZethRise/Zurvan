@@ -213,6 +213,21 @@ pub enum InboundSettings {
         #[serde(default)]
         transport: Option<TransportConfig>,
     },
+    Vmess {
+        #[serde(default)]
+        users: Vec<VlessUser>,
+        #[serde(default)]
+        tls: Option<TlsServerConfig>,
+        #[serde(default)]
+        transport: Option<TransportConfig>,
+    },
+    WireGuard {
+        private_key: SecretString,
+        #[serde(default)]
+        peers: Vec<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+    },
     Trojan {
         #[serde(default)]
         users: Vec<TrojanUser>,
@@ -446,6 +461,26 @@ pub enum OutboundSettings {
         method: String,
         password: SecretString,
     },
+    ShadowTls {
+        server: String,
+        server_port: u16,
+        password: SecretString,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        version: Option<u8>,
+    },
+    Ssh {
+        server: String,
+        server_port: u16,
+        user: String,
+        #[serde(default)]
+        password: Option<SecretString>,
+        #[serde(default)]
+        private_key: Option<SecretString>,
+        #[serde(default)]
+        client_version: Option<String>,
+    },
     Hysteria2 {
         server: String,
         server_port: u16,
@@ -665,7 +700,11 @@ pub struct RouteRuleConfig {
     #[serde(default)]
     pub ip_cidr: Vec<IpNet>,
     #[serde(default)]
+    pub source_ip_cidr: Vec<IpNet>,
+    #[serde(default)]
     pub port: Vec<u16>,
+    #[serde(default)]
+    pub source_port: Vec<u16>,
     #[serde(default)]
     pub port_range: Vec<String>,
     #[serde(default)]
@@ -674,6 +713,10 @@ pub struct RouteRuleConfig {
     pub process_name: Vec<String>,
     #[serde(default)]
     pub process_uid: Vec<u32>,
+    #[serde(default)]
+    pub wifi_ssid: Vec<String>,
+    #[serde(default)]
+    pub wifi_bssid: Vec<String>,
     #[serde(default)]
     pub rule_set: Vec<String>,
     #[serde(default)]
@@ -693,6 +736,8 @@ pub struct RuleSetConfig {
     pub path: Option<PathBuf>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub update_interval_secs: Option<u64>,
 }
 
 /// Control plane & observability API configuration.

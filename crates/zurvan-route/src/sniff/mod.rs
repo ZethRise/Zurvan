@@ -21,6 +21,10 @@ pub enum SniffProtocol {
     Quic,
     Dns,
     BitTorrent,
+    Ssh,
+    Rdp,
+    Stun,
+    Dtls,
 }
 
 impl SniffProtocol {
@@ -32,6 +36,10 @@ impl SniffProtocol {
             Self::Quic => "quic",
             Self::Dns => "dns",
             Self::BitTorrent => "bittorrent",
+            Self::Ssh => "ssh",
+            Self::Rdp => "rdp",
+            Self::Stun => "stun",
+            Self::Dtls => "dtls",
         }
     }
 }
@@ -88,6 +96,20 @@ pub fn sniff_tcp(buf: &[u8]) -> Option<SniffResult> {
             alpn: None,
         });
     }
+    if is_ssh_banner(buf) {
+        return Some(SniffResult {
+            protocol: SniffProtocol::Ssh,
+            domain: None,
+            alpn: None,
+        });
+    }
+    if is_rdp_connection_request(buf) {
+        return Some(SniffResult {
+            protocol: SniffProtocol::Rdp,
+            domain: None,
+            alpn: None,
+        });
+    }
     if http::is_dns_tcp_query(buf) {
         return Some(SniffResult {
             protocol: SniffProtocol::Dns,
@@ -98,13 +120,27 @@ pub fn sniff_tcp(buf: &[u8]) -> Option<SniffResult> {
     None
 }
 
-/// Sniffs a UDP datagram for QUIC Initial (RFC 9001 SNI/ALPN) or UDP DNS.
+/// Sniffs a UDP datagram for QUIC Initial (RFC 9001 SNI/ALPN), DTLS, STUN, or UDP DNS.
 pub fn sniff_udp(buf: &[u8]) -> Option<SniffResult> {
     if let Some(quic_res) = quic::sniff_quic_initial(buf) {
         return Some(SniffResult {
             protocol: SniffProtocol::Quic,
             domain: quic_res.sni,
             alpn: quic_res.alpn,
+        });
+    }
+    if is_dtls_client_hello(buf) {
+        return Some(SniffResult {
+            protocol: SniffProtocol::Dtls,
+            domain: None,
+            alpn: None,
+        });
+    }
+    if is_stun_packet(buf) {
+        return Some(SniffResult {
+            protocol: SniffProtocol::Stun,
+            domain: None,
+            alpn: None,
         });
     }
     if http::is_dns_udp_query(buf) {
@@ -115,6 +151,34 @@ pub fn sniff_udp(buf: &[u8]) -> Option<SniffResult> {
         });
     }
     None
+}
+
+/// Detect SSH-2.0 / SSH-1.x protocol identification banner (`SSH-2.0-...`).
+fn is_ssh_banner(buf: &[u8]) -> bool {
+    buf.starts_with(b"SSH-2.0-") || buf.starts_with(b"SSH-1.")
+}
+
+/// Detect RDP TPKT v3 (`0x03 0x00`) + X.224 Connection Request (`0xE0`).
+fn is_rdp_connection_request(buf: &[u8]) -> bool {
+    if buf.len() < 11 || buf[0] != 0x03 || buf[1] != 0x00 {
+        return false;
+    }
+    let tpkt_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+    tpkt_len >= 11 && buf[5] == 0xE0
+}
+
+/// Detect RFC 5389 / 8489 STUN packet (top two bits `00` + magic cookie `0x2112A442`).
+fn is_stun_packet(buf: &[u8]) -> bool {
+    buf.len() >= 20 && (buf[0] & 0xC0) == 0 && buf[4..8] == [0x21, 0x12, 0xA4, 0x42]
+}
+
+/// Detect DTLS 1.0 (`0xFE 0xFF`) or DTLS 1.2 (`0xFE 0xFD`) Handshake ClientHello.
+fn is_dtls_client_hello(buf: &[u8]) -> bool {
+    buf.len() >= 25
+        && buf[0] == 22
+        && buf[1] == 0xFE
+        && (buf[2] == 0xFF || buf[2] == 0xFD)
+        && buf[13] == 1
 }
 
 /// Stream wrapper preserving peeked bytes without copying the rest of the stream.

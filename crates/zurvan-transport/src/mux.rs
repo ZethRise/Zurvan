@@ -324,3 +324,189 @@ fn encode_mux_frame(cmd: u8, id: u32, payload: &[u8], max_padding: u16) -> Bytes
     }
     out.freeze()
 }
+
+/// Canonical `sing-mux` magic destination domain (`sp.mux.sing-box.arpa:444`).
+pub const SING_MUX_DESTINATION_HOST: &str = "sp.mux.sing-box.arpa";
+pub const SING_MUX_DESTINATION_PORT: u16 = 444;
+pub const SING_MUX_VERSION: u8 = 1;
+
+/// Multiplexing protocol negotiated in a `sing-mux` v1 handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SingMuxProtocol {
+    Smux = 0,
+    Yamux = 1,
+    H2Mux = 2,
+}
+
+impl SingMuxProtocol {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Smux),
+            1 => Ok(Self::Yamux),
+            2 => Ok(Self::H2Mux),
+            other => Err(ZurvanError::Protocol(format!(
+                "unsupported sing-mux protocol byte: {other}"
+            ))),
+        }
+    }
+}
+
+/// `sing-mux` v1 connection handshake header (`version(1) || protocol(1) || padding(1)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingMuxRequest {
+    pub version: u8,
+    pub protocol: SingMuxProtocol,
+    pub padding: bool,
+}
+
+/// Encode a `sing-mux` v1 session header into 3 bytes.
+pub fn encode_sing_mux_request(req: SingMuxRequest) -> [u8; 3] {
+    [req.version, req.protocol as u8, u8::from(req.padding)]
+}
+
+/// Decode a `sing-mux` v1 session header from 3 bytes.
+pub fn decode_sing_mux_request(raw: &[u8]) -> Result<SingMuxRequest> {
+    if raw.len() < 3 {
+        return Err(ZurvanError::Protocol("truncated sing-mux request".into()));
+    }
+    if raw[0] != SING_MUX_VERSION {
+        return Err(ZurvanError::Protocol(format!(
+            "unsupported sing-mux version: {}",
+            raw[0]
+        )));
+    }
+    Ok(SingMuxRequest {
+        version: raw[0],
+        protocol: SingMuxProtocol::from_u8(raw[1])?,
+        padding: raw[2] != 0,
+    })
+}
+
+/// Per-stream metadata header sent at the start of each `sing-mux` sub-stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingMuxStreamRequest {
+    /// `1` = TCP, `2` = UDP.
+    pub network: u8,
+    /// Bit 0 = PacketAddr (UDP full-cone), Bit 1 = MultiStream.
+    pub flags: u16,
+    pub destination: zurvan_common::Address,
+}
+
+/// Encode a `sing-mux` sub-stream header (`network(1) || flags(2) || socks_addr`).
+pub fn encode_sing_mux_stream_request(req: &SingMuxStreamRequest) -> Result<Vec<u8>> {
+    use zurvan_common::Host;
+
+    let mut out = BytesMut::with_capacity(32);
+    out.put_u8(req.network);
+    out.put_u16(req.flags);
+    match &req.destination.host {
+        Host::Ip(std::net::IpAddr::V4(v4)) => {
+            out.put_u8(0x01);
+            out.put_slice(&v4.octets());
+        }
+        Host::Ip(std::net::IpAddr::V6(v6)) => {
+            out.put_u8(0x04);
+            out.put_slice(&v6.octets());
+        }
+        Host::Domain(dom) => {
+            let len = u8::try_from(dom.len())
+                .map_err(|_| ZurvanError::Protocol("sing-mux domain exceeds 255 bytes".into()))?;
+            out.put_u8(0x03);
+            out.put_u8(len);
+            out.put_slice(dom.as_bytes());
+        }
+    }
+    out.put_u16(req.destination.port);
+    Ok(out.to_vec())
+}
+
+/// Decode a `sing-mux` sub-stream header into `(request, bytes_consumed)`.
+pub fn decode_sing_mux_stream_request(raw: &[u8]) -> Result<(SingMuxStreamRequest, usize)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    if raw.len() < 4 {
+        return Err(ZurvanError::Protocol(
+            "truncated sing-mux stream request".into(),
+        ));
+    }
+    let network = raw[0];
+    let flags = u16::from_be_bytes([raw[1], raw[2]]);
+    let atyp = raw[3];
+    let (host, pos) = match atyp {
+        0x01 => {
+            if raw.len() < 10 {
+                return Err(ZurvanError::Protocol("truncated sing-mux IPv4".into()));
+            }
+            let ip = IpAddr::V4(Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]));
+            (zurvan_common::Host::Ip(ip), 8)
+        }
+        0x04 => {
+            if raw.len() < 22 {
+                return Err(ZurvanError::Protocol("truncated sing-mux IPv6".into()));
+            }
+            let mut oct = [0_u8; 16];
+            oct.copy_from_slice(&raw[4..20]);
+            (zurvan_common::Host::Ip(IpAddr::V6(Ipv6Addr::from(oct))), 20)
+        }
+        0x03 => {
+            if raw.len() < 5 {
+                return Err(ZurvanError::Protocol(
+                    "truncated sing-mux domain len".into(),
+                ));
+            }
+            let dlen = usize::from(raw[4]);
+            if raw.len() < 5 + dlen + 2 {
+                return Err(ZurvanError::Protocol("truncated sing-mux domain".into()));
+            }
+            let dom = String::from_utf8_lossy(&raw[5..5 + dlen]).into_owned();
+            (zurvan_common::Host::Domain(dom), 5 + dlen)
+        }
+        other => {
+            return Err(ZurvanError::Protocol(format!(
+                "unsupported sing-mux atyp: {other:#x}"
+            )));
+        }
+    };
+    let port = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
+    let destination = match host {
+        zurvan_common::Host::Ip(ip) => {
+            zurvan_common::Address::from_socket_addr(SocketAddr::new(ip, port))
+        }
+        zurvan_common::Host::Domain(d) => zurvan_common::Address::from_domain(d, port),
+    };
+    Ok((
+        SingMuxStreamRequest {
+            network,
+            flags,
+            destination,
+        },
+        pos + 2,
+    ))
+}
+
+#[cfg(test)]
+mod sing_mux_tests {
+    use super::*;
+
+    #[test]
+    fn sing_mux_v1_and_stream_request_roundtrip() {
+        let req = SingMuxRequest {
+            version: SING_MUX_VERSION,
+            protocol: SingMuxProtocol::H2Mux,
+            padding: true,
+        };
+        let wire = encode_sing_mux_request(req);
+        assert_eq!(decode_sing_mux_request(&wire).unwrap(), req);
+
+        let stream_req = SingMuxStreamRequest {
+            network: 1,
+            flags: 0x0003,
+            destination: zurvan_common::Address::from_domain("dns.google", 443),
+        };
+        let encoded = encode_sing_mux_stream_request(&stream_req).unwrap();
+        let (decoded, used) = decode_sing_mux_stream_request(&encoded).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(decoded, stream_req);
+    }
+}

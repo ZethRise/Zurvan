@@ -18,7 +18,12 @@ pub use mask::{
     FragmentedStream, TcpFragmentConfig, UdpWireMask, default_tcp_fragment, send_udp_noise,
     set_default_tcp_fragment, write_fragmented_tcp,
 };
-pub use mux::{MuxConfig, MuxSession, MuxStream};
+pub use mux::{
+    MuxConfig, MuxSession, MuxStream, SING_MUX_DESTINATION_HOST, SING_MUX_DESTINATION_PORT,
+    SING_MUX_VERSION, SingMuxProtocol, SingMuxRequest, SingMuxStreamRequest,
+    decode_sing_mux_request, decode_sing_mux_stream_request, encode_sing_mux_request,
+    encode_sing_mux_stream_request,
+};
 pub use quic::{
     BrutalConfig, BrutalController, QuicBiStream, QuicCongestionControl, QuicOptions,
     bind_quic_client, bind_quic_server, build_transport_config, migrate_quic_endpoint,

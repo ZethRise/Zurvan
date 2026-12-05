@@ -106,6 +106,7 @@ fn bench_zrs_and_router(c: &mut Criterion) {
         user_id: None,
         process_name: None,
         process_uid: None,
+        ..RouteContext::default()
     };
 
     let mut group = c.benchmark_group("routing");

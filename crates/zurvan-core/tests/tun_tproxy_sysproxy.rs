@@ -185,7 +185,7 @@ async fn tun_device_loop_relays_tcp_packets_to_live_upstream_echo() {
             assert_eq!(v.flags, tcp_flags::SYN | tcp_flags::ACK);
             v.seq
         }
-        ParsedPacket::Udp(_) => panic!("expected TCP SYN-ACK"),
+        ParsedPacket::Udp(_) | ParsedPacket::Icmp(_) => panic!("expected TCP SYN-ACK"),
     };
 
     // 2. Client sends PSH+ACK payload through TUN -> reaches live TCP echo server

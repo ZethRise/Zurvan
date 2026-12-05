@@ -12,8 +12,9 @@ pub use engine::{DnsEngine, DnsEngineBuilder, DnsRouteRule, SharedDnsResolver};
 pub use fakeip::{FakeIpPool, FakeIpPoolConfig};
 pub use hosts::HostsTable;
 pub use upstream::{
-    DnsUpstream, DoHUpstream, FakeIpUpstream, SystemUpstream, TcpUpstream, UdpUpstream,
-    answer_fakeip_dns_packet, build_query, extract_ips_and_ttl,
+    DnsUpstream, DoH3Upstream, DoHUpstream, DoQUpstream, DoTUpstream, FakeIpUpstream,
+    SystemUpstream, TcpUpstream, UdpUpstream, answer_fakeip_dns_packet, build_query,
+    extract_ips_and_ttl,
 };
 
 #[cfg(test)]

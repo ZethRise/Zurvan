@@ -140,6 +140,7 @@ async fn process_name_attribution_and_router_matching() {
             user_id: None,
             process_name: Some(&info.name),
             process_uid: Some(info.uid),
+            ..RouteContext::default()
         };
         let decision = router.route(&ctx);
         assert_eq!(decision.outbound.as_ref(), "proxy-by-app");

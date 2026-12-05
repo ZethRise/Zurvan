@@ -5,10 +5,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use bytes::{BufMut, BytesMut};
 use zurvan_common::{Result, ZurvanError};
 
+/// IP protocol number for ICMPv4.
+pub const PROTO_ICMP: u8 = 1;
 /// IP protocol number for TCP.
 pub const PROTO_TCP: u8 = 6;
 /// IP protocol number for UDP.
 pub const PROTO_UDP: u8 = 17;
+/// IP protocol number for ICMPv6.
+pub const PROTO_ICMPV6: u8 = 58;
 
 /// TCP header flag bits.
 pub mod tcp_flags {
@@ -24,6 +28,19 @@ pub mod tcp_flags {
 pub enum ParsedPacket<'a> {
     Tcp(TcpPacketView<'a>),
     Udp(UdpPacketView<'a>),
+    Icmp(IcmpPacketView<'a>),
+}
+
+/// Parsed ICMPv4 / ICMPv6 echo packet view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IcmpPacketView<'a> {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub icmp_type: u8,
+    pub code: u8,
+    pub id: u16,
+    pub seq: u16,
+    pub payload: &'a [u8],
 }
 
 /// Parsed TCP segment view.
@@ -141,6 +158,24 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
                 payload: &l4[8..udp_len],
             }))
         }
+        PROTO_ICMP | PROTO_ICMPV6 => {
+            if l4.len() < 8 {
+                return Err(ZurvanError::Protocol("truncated ICMP header".into()));
+            }
+            let icmp_type = l4[0];
+            let code = l4[1];
+            let id = u16::from_be_bytes([l4[4], l4[5]]);
+            let seq = u16::from_be_bytes([l4[6], l4[7]]);
+            Ok(ParsedPacket::Icmp(IcmpPacketView {
+                src: src_ip,
+                dst: dst_ip,
+                icmp_type,
+                code,
+                id,
+                seq,
+                payload: &l4[8..],
+            }))
+        }
         other => Err(ZurvanError::Protocol(format!(
             "unsupported IP protocol: {other}"
         ))),
@@ -193,6 +228,40 @@ pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Res
     }
     udp[6..8].copy_from_slice(&csum.to_be_bytes());
     wrap_ip_packet(src.ip(), dst.ip(), PROTO_UDP, &udp)
+}
+
+/// Build an ICMPv4 Echo Reply (type 0) or ICMPv6 Echo Reply (type 129) packet with valid checksums.
+pub fn build_icmp_echo_reply(
+    src: IpAddr,
+    dst: IpAddr,
+    id: u16,
+    seq: u16,
+    payload: &[u8],
+) -> Result<BytesMut> {
+    let mut icmp = BytesMut::with_capacity(8 + payload.len());
+    let (proto, reply_type) = match (src, dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => (PROTO_ICMP, 0_u8),
+        (IpAddr::V6(_), IpAddr::V6(_)) => (PROTO_ICMPV6, 129_u8),
+        _ => {
+            return Err(ZurvanError::Protocol(
+                "mismatched IPv4/IPv6 addresses for ICMP echo reply".into(),
+            ));
+        }
+    };
+    icmp.put_u8(reply_type);
+    icmp.put_u8(0); // code
+    icmp.put_u16(0); // checksum placeholder
+    icmp.put_u16(id);
+    icmp.put_u16(seq);
+    icmp.put_slice(payload);
+
+    let csum = if proto == PROTO_ICMP {
+        internet_checksum(&icmp)
+    } else {
+        transport_checksum(src, dst, PROTO_ICMPV6, &icmp)?
+    };
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    wrap_ip_packet(src, dst, proto, &icmp)
 }
 
 fn wrap_ip_packet(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<BytesMut> {

@@ -20,20 +20,22 @@ use zurvan_config::{
     validate_config,
 };
 use zurvan_dns::{
-    DnsEngine, DnsEngineBuilder, DnsRouteRule, DnsUpstream, DoHUpstream, FakeIpPool,
-    FakeIpPoolConfig, FakeIpUpstream, SystemUpstream, TcpUpstream, UdpUpstream,
-    answer_fakeip_dns_packet,
+    DnsEngine, DnsEngineBuilder, DnsRouteRule, DnsUpstream, DoH3Upstream, DoHUpstream, DoQUpstream,
+    DoTUpstream, FakeIpPool, FakeIpPoolConfig, FakeIpUpstream, SystemUpstream, TcpUpstream,
+    UdpUpstream, answer_fakeip_dns_packet,
 };
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
     AnyTlsInbound, AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound,
     DirectOutbound, DirectOutboundConfig, HttpInbound, HttpOutbound, HttpOutboundConfig,
-    Hysteria2Inbound, Hysteria2Outbound, Hysteria2OutboundConfig, MixedInbound, SessionHandler,
-    ShadowsocksInbound, ShadowsocksOutbound, ShadowsocksOutboundConfig, Socks5Inbound,
-    Socks5Outbound, Socks5OutboundConfig, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,
-    TrojanServer, TuicInbound, TuicOutbound, TuicOutboundConfig, TunnelInbound, VlessInbound,
-    VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessServerSecurity, VlessTransport,
-    VlessUserTable, VmessOutbound, VmessOutboundConfig, VmessSecurity, WireGuardOutbound,
+    Hysteria2Inbound, Hysteria2Outbound, Hysteria2OutboundConfig, MixedInbound, ServerTransport,
+    SessionHandler, ShadowTlsOutbound, ShadowTlsOutboundConfig, ShadowsocksInbound,
+    ShadowsocksOutbound, ShadowsocksOutboundConfig, Socks5Inbound, Socks5Outbound,
+    Socks5OutboundConfig, SshOutbound, SshOutboundConfig, TrojanInbound, TrojanOutbound,
+    TrojanOutboundConfig, TrojanServer, TuicInbound, TuicOutbound, TuicOutboundConfig,
+    TunnelInbound, VlessInbound, VlessOutbound, VlessOutboundConfig, VlessSecurity,
+    VlessServerSecurity, VlessTransport, VlessUserTable, VmessInbound, VmessOutbound,
+    VmessOutboundConfig, VmessSecurity, WireGuardInbound, WireGuardOutbound,
     WireGuardOutboundConfig, WireGuardPeerConfig,
 };
 use zurvan_route::{
@@ -207,6 +209,7 @@ impl SessionHandler for LiveSessionHandler {
                 Host::Domain(d) => (Some(d.as_str()), None),
                 Host::Ip(ip) => (None, Some(*ip)),
             };
+            let (ssid, bssid) = zurvan_route::current_wifi_info();
             let ctx = RouteContext {
                 inbound_tag: &meta.inbound_tag,
                 network: meta.network,
@@ -214,9 +217,13 @@ impl SessionHandler for LiveSessionHandler {
                 domain,
                 dest_ip,
                 dest_port: meta.destination.port,
+                source_ip: Some(meta.source.ip()),
+                source_port: Some(meta.source.port()),
                 user_id: meta.user_id.as_deref(),
                 process_name: proc_info.as_ref().map(|p| p.name.as_str()),
                 process_uid: proc_info.as_ref().map(|p| p.uid),
+                wifi_ssid: ssid.as_deref(),
+                wifi_bssid: bssid.as_deref(),
             };
             let decision = snap.router.route(&ctx);
             debug!(
@@ -314,6 +321,7 @@ impl SessionHandler for LiveSessionHandler {
                 Host::Domain(d) => (Some(d.as_str()), None),
                 Host::Ip(ip) => (None, Some(*ip)),
             };
+            let (ssid, bssid) = zurvan_route::current_wifi_info();
             let ctx = RouteContext {
                 inbound_tag: &meta.inbound_tag,
                 network: meta.network,
@@ -321,9 +329,13 @@ impl SessionHandler for LiveSessionHandler {
                 domain,
                 dest_ip,
                 dest_port: meta.destination.port,
+                source_ip: Some(meta.source.ip()),
+                source_port: Some(meta.source.port()),
                 user_id: meta.user_id.as_deref(),
                 process_name: proc_info.as_ref().map(|p| p.name.as_str()),
                 process_uid: proc_info.as_ref().map(|p| p.uid),
+                wifi_ssid: ssid.as_deref(),
+                wifi_bssid: bssid.as_deref(),
             };
             let decision = snap.router.route(&ctx);
             let outbound = snap.outbounds.get(&decision.outbound).ok_or_else(|| {
@@ -402,8 +414,11 @@ impl ZurvanEngine {
             let obs = Arc::new(Observatory::new(Arc::clone(&outbounds), obs_groups));
             drop(obs.spawn(root_cancel.token()));
         }
+        if bind_sockets {
+            spawn_remote_ruleset_refreshers(&config, &root_cancel.token());
+        }
         let fakeip = build_fakeip_from_config(&config);
-        let dns_engine = build_dns_engine_from_config(&config, fakeip.clone());
+        let dns_engine = build_dns_engine_from_config(&config, fakeip.clone(), &outbounds);
         let inbound_sniff = build_inbound_sniff_map(&config);
         let has_process_rules = config
             .route
@@ -520,7 +535,7 @@ impl ZurvanEngine {
         }
 
         let fakeip = build_fakeip_from_config(&new_config).or_else(|| old_snap.fakeip.clone());
-        let dns_engine = build_dns_engine_from_config(&new_config, fakeip.clone());
+        let dns_engine = build_dns_engine_from_config(&new_config, fakeip.clone(), &new_outbounds);
         let inbound_sniff = build_inbound_sniff_map(&new_config);
         let has_process_rules = new_config
             .route
@@ -693,6 +708,62 @@ fn spawn_live_inbound(
                 bind_addr,
                 table,
                 security,
+                handler,
+            ))
+        }
+        InboundSettings::Vmess {
+            users,
+            tls,
+            transport,
+        } => {
+            let mut uuids = Vec::with_capacity(users.len());
+            for u in users {
+                let parsed = uuid::Uuid::parse_str(u.uuid.expose())
+                    .map_err(|e| ZurvanError::Other(format!("invalid VMess UUID: {e}")))?;
+                uuids.push(*parsed.as_bytes());
+            }
+            let tls_srv = build_tls_server_opt(tls.as_ref())?;
+            let srv_transport = match transport.as_ref() {
+                Some(TransportConfig::Ws { path, .. }) => ServerTransport::WebSocket {
+                    path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                },
+                Some(TransportConfig::HttpUpgrade { path, .. }) => ServerTransport::HttpUpgrade {
+                    path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                },
+                Some(TransportConfig::Xhttp { path, .. }) => ServerTransport::Xhttp {
+                    path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                },
+                Some(TransportConfig::Grpc { service_name }) => ServerTransport::Grpc {
+                    service_name: service_name.clone().unwrap_or_default(),
+                },
+                None => ServerTransport::Raw,
+            };
+            Arc::new(VmessInbound::new(
+                tag.clone(),
+                bind_addr,
+                uuids,
+                tls_srv,
+                srv_transport,
+                handler,
+            ))
+        }
+        InboundSettings::WireGuard { peers, .. } => {
+            use base64::Engine;
+            let mut peer_keys = Vec::new();
+            for pk in peers {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(pk.trim())
+                    && bytes.len() == 32
+                {
+                    let mut arr = [0_u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    peer_keys.push(arr);
+                }
+            }
+            Arc::new(WireGuardInbound::new(
+                tag.clone(),
+                bind_addr,
+                peer_keys,
+                None,
                 handler,
             ))
         }
@@ -1274,6 +1345,40 @@ pub fn build_outbounds_with_observatory(
                 password: password.expose().to_owned(),
                 connect_timeout: Duration::from_secs(10),
             })?),
+            OutboundSettings::ShadowTls {
+                server,
+                server_port,
+                password,
+                sni,
+                version,
+            } => Arc::new(ShadowTlsOutbound::new(ShadowTlsOutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                password: password.expose().to_owned(),
+                sni: sni.clone().unwrap_or_else(|| server.clone()),
+                version: version.unwrap_or(3),
+                connect_timeout: Duration::from_secs(10),
+            })),
+            OutboundSettings::Ssh {
+                server,
+                server_port,
+                user,
+                password,
+                private_key,
+                client_version,
+            } => Arc::new(SshOutbound::new(SshOutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                user: user.clone(),
+                password: password.as_ref().map(|s| s.expose().to_owned()),
+                private_key: private_key.as_ref().map(|s| s.expose().to_owned()),
+                client_version: client_version
+                    .clone()
+                    .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.0".to_owned()),
+                connect_timeout: Duration::from_secs(10),
+            })),
             OutboundSettings::AnyTls {
                 server,
                 server_port,
@@ -1465,12 +1570,60 @@ fn compile_rule_spec(
         domain_suffixes: rule.domain_suffix.clone(),
         domain_keywords: rule.domain_keyword.clone(),
         ip_cidrs: rule.ip_cidr.clone(),
+        source_ip_cidrs: rule.source_ip_cidr.clone(),
         ports: rule.port.clone(),
+        source_ports: rule.source_port.clone(),
         users: rule.user.clone(),
         process_names: rule.process_name.clone(),
         process_uids: rule.process_uid.clone(),
+        wifi_ssids: rule.wifi_ssid.clone(),
+        wifi_bssids: rule.wifi_bssid.clone(),
         rule_sets,
         ..RuleSpec::default()
+    }
+}
+
+/// Spawn periodic background refreshers for remote `rule_set` URLs (`url` + `path` + `update_interval_secs`).
+fn spawn_remote_ruleset_refreshers(cfg: &Config, cancel: &CancellationToken) {
+    for rs in &cfg.route.rule_sets {
+        let (Some(url), Some(path)) = (&rs.url, &rs.path) else {
+            continue;
+        };
+        let interval_secs = rs.update_interval_secs.unwrap_or(86_400).max(60);
+        let tag = rs.tag.clone();
+        let url = url.clone();
+        let path = path.clone();
+        let tok = cancel.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tok.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match crate::subscription::fetch_and_compile_geodata(
+                            &url,
+                            &path,
+                            Duration::from_secs(15),
+                        )
+                        .await
+                        {
+                            Ok(summary) => info!(
+                                tag = %tag,
+                                bytes = summary.bytes_written,
+                                "refreshed remote .zrs rule-set"
+                            ),
+                            Err(err) => warn!(
+                                tag = %tag,
+                                error = %err,
+                                "remote rule-set refresh failed"
+                            ),
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -1521,11 +1674,87 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
     Router::with_sub_rules(specs, sub_specs, default_tag)
 }
 
-/// Build a live split-DNS [`DnsEngine`] from `[dns]` config (supports UDP, TCP, DoH,
-/// System, and FakeIP upstreams with per-domain routing rules and `moka` caching).
+fn parse_host_port_default(input: &str, default_port: u16) -> (String, u16) {
+    if let Some(bracketed) = input.strip_prefix('[')
+        && let Some((host, rest)) = bracketed.split_once(']')
+    {
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (host.to_owned(), port);
+    }
+    match input.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => {
+            (h.to_owned(), p.parse::<u16>().unwrap_or(default_port))
+        }
+        _ => (input.to_owned(), default_port),
+    }
+}
+
+fn address_from_host_port(host: &str, port: u16) -> zurvan_common::Address {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        zurvan_common::Address::from_socket_addr(SocketAddr::new(ip, port))
+    } else {
+        zurvan_common::Address::from_domain(host.to_owned(), port)
+    }
+}
+
+/// Adapts an [`OutboundManager`] + `detour` outbound tag as a [`zurvan_common::Dialer`]
+/// so DNS queries (TCP / DoT / DoH / DoH3) can route through a proxy outbound with zero leaks.
+struct OutboundDnsDialer {
+    outbounds: Arc<OutboundManager>,
+    detour_tag: String,
+}
+
+impl zurvan_common::Dialer for OutboundDnsDialer {
+    fn dial_tcp<'a>(
+        &'a self,
+        addr: &'a zurvan_common::Address,
+    ) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(async move {
+            let meta = SessionMeta::new(
+                zurvan_common::Network::Tcp,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                addr.clone(),
+                "dns-detour",
+            );
+            self.outbounds
+                .dial_tcp_checked(&self.detour_tag, &meta)
+                .await
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        addr: &'a zurvan_common::Address,
+    ) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async move {
+            let meta = SessionMeta::new(
+                zurvan_common::Network::Udp,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                addr.clone(),
+                "dns-detour",
+            );
+            let outbound = self.outbounds.get(&self.detour_tag).ok_or_else(|| {
+                ZurvanError::Other(format!(
+                    "DNS detour outbound '{}' not found",
+                    self.detour_tag
+                ))
+            })?;
+            outbound.dial_udp(&meta).await
+        })
+    }
+}
+
+/// Build a live split-DNS [`DnsEngine`] from `[dns]` config (supports UDP, TCP, DoT (`tls://`),
+/// DoH (`https://`), DoQ (`quic://`), DoH3 (`h3://`), System, and FakeIP upstreams with
+/// per-server `detour` proxy routing, domain rules, and `moka` caching).
+#[allow(clippy::too_many_lines)]
 fn build_dns_engine_from_config(
     cfg: &Config,
     fakeip: Option<Arc<FakeIpPool>>,
+    outbounds: &Arc<OutboundManager>,
 ) -> Option<Arc<DnsEngine>> {
     let dns_cfg = cfg.dns.as_ref()?;
     if dns_cfg.servers.is_empty() {
@@ -1533,12 +1762,21 @@ fn build_dns_engine_from_config(
     }
     let mut builder = DnsEngineBuilder::new();
     let timeout = Duration::from_secs(5);
-    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(zurvan_net::HappyEyeballsDialer::new(
-        zurvan_net::HappyEyeballsConfig::default(),
-    ));
+    let direct_dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(
+        zurvan_net::HappyEyeballsDialer::new(zurvan_net::HappyEyeballsConfig::default()),
+    );
 
     for srv in &dns_cfg.servers {
         let addr_str = srv.address.trim();
+        let dialer: Arc<dyn zurvan_common::Dialer> = if let Some(detour) = &srv.detour {
+            Arc::new(OutboundDnsDialer {
+                outbounds: Arc::clone(outbounds),
+                detour_tag: detour.clone(),
+            })
+        } else {
+            Arc::clone(&direct_dialer)
+        };
+
         let upstream: Arc<dyn DnsUpstream> = if addr_str.eq_ignore_ascii_case("fakeip") {
             let Some(pool) = fakeip.as_ref() else {
                 continue;
@@ -1547,50 +1785,82 @@ fn build_dns_engine_from_config(
         } else if addr_str.eq_ignore_ascii_case("local") || addr_str.eq_ignore_ascii_case("system")
         {
             Arc::new(SystemUpstream::new(srv.tag.clone()))
-        } else if addr_str.starts_with("https://") {
-            let rest = addr_str.trim_start_matches("https://");
+        } else if let Some(rest) = addr_str.strip_prefix("https://") {
             let (host_port, path) = match rest.find('/') {
                 Some(idx) => (&rest[..idx], &rest[idx..]),
                 None => (rest, "/dns-query"),
             };
-            let (host, port) = match host_port.rsplit_once(':') {
-                Some((h, p)) if p.parse::<u16>().is_ok() => {
-                    (h.to_owned(), p.parse::<u16>().unwrap_or(443))
-                }
-                _ => (host_port.to_owned(), 443),
-            };
-            let target = zurvan_common::Address::from_domain(host.clone(), port);
-            Arc::new(DoHUpstream::new(
+            let (host, port) = parse_host_port_default(host_port, 443);
+            let target = address_from_host_port(&host, port);
+            Arc::new(DoHUpstream::new_tls(
                 srv.tag.clone(),
                 host,
                 path.to_owned(),
                 target,
-                Arc::clone(&dialer),
+                dialer,
                 timeout,
             ))
-        } else if let Some(tcp_rest) = addr_str.strip_prefix("tcp://") {
-            let (host, port) = match tcp_rest.rsplit_once(':') {
-                Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap_or(53)),
-                _ => (tcp_rest, 53),
+        } else if let Some(rest) = addr_str.strip_prefix("h3://") {
+            let (host_port, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, "/dns-query"),
             };
-            let target = if let Ok(ip) = host.parse::<IpAddr>() {
-                zurvan_common::Address::from_socket_addr(SocketAddr::new(ip, port))
+            let (host, port) = parse_host_port_default(host_port, 443);
+            let target = address_from_host_port(&host, port);
+            let direct_sock = if srv.detour.is_none() {
+                host.parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| SocketAddr::new(ip, port))
             } else {
-                zurvan_common::Address::from_domain(host.to_owned(), port)
+                None
             };
-            Arc::new(TcpUpstream::new(
+            Arc::new(DoH3Upstream::new(
                 srv.tag.clone(),
+                host,
+                path.to_owned(),
                 target,
-                Arc::clone(&dialer),
+                direct_sock,
+                dialer,
                 timeout,
             ))
+        } else if let Some(rest) = addr_str.strip_prefix("tls://") {
+            let (host, port) = parse_host_port_default(rest, 853);
+            let target = address_from_host_port(&host, port);
+            match DoTUpstream::new(srv.tag.clone(), host, target, dialer, timeout) {
+                Ok(dot) => Arc::new(dot),
+                Err(err) => {
+                    warn!(tag = %srv.tag, error = %err, "failed to build DoT upstream");
+                    continue;
+                }
+            }
+        } else if let Some(rest) = addr_str.strip_prefix("quic://") {
+            let (host, port) = parse_host_port_default(rest, 853);
+            let sock = host.parse::<IpAddr>().map_or_else(
+                |_| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), port),
+                |ip| SocketAddr::new(ip, port),
+            );
+            Arc::new(DoQUpstream::new(srv.tag.clone(), host, sock, timeout))
+        } else if let Some(tcp_rest) = addr_str.strip_prefix("tcp://") {
+            let (host, port) = parse_host_port_default(tcp_rest, 53);
+            let target = address_from_host_port(&host, port);
+            Arc::new(TcpUpstream::new(srv.tag.clone(), target, dialer, timeout))
         } else {
             let clean = addr_str.strip_prefix("udp://").unwrap_or(addr_str);
             let sock = clean
                 .parse::<SocketAddr>()
                 .or_else(|_| clean.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
                 .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
-            Arc::new(UdpUpstream::new(srv.tag.clone(), sock, timeout))
+            if srv.detour.is_some() {
+                // Route detoured plain DNS over TCP through the proxy outbound for reliability.
+                Arc::new(TcpUpstream::new(
+                    srv.tag.clone(),
+                    zurvan_common::Address::from_socket_addr(sock),
+                    dialer,
+                    timeout,
+                ))
+            } else {
+                Arc::new(UdpUpstream::new(srv.tag.clone(), sock, timeout))
+            }
         };
         builder = builder.add_upstream(upstream);
     }

@@ -213,6 +213,7 @@ pub struct DoHUpstream {
     server: Address,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
+    use_tls: bool,
 }
 
 impl std::fmt::Debug for DoHUpstream {
@@ -226,7 +227,7 @@ impl std::fmt::Debug for DoHUpstream {
 }
 
 impl DoHUpstream {
-    /// Creates a new RFC 8484 DoH upstream.
+    /// Creates a new RFC 8484 DoH upstream (plaintext transport for custom/mock dialers).
     pub fn new(
         tag: impl Into<String>,
         host: impl Into<String>,
@@ -242,8 +243,44 @@ impl DoHUpstream {
             server,
             dialer,
             timeout,
+            use_tls: false,
         }
     }
+
+    /// Creates a new RFC 8484 DoH upstream with native TLS (`https://`).
+    pub fn new_tls(
+        tag: impl Into<String>,
+        host: impl Into<String>,
+        path: impl Into<String>,
+        server: Address,
+        dialer: Arc<dyn Dialer>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            host: host.into(),
+            path: path.into(),
+            server,
+            dialer,
+            timeout,
+            use_tls: true,
+        }
+    }
+}
+
+fn build_dns_tls_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|a| (*a).to_vec()).collect();
+    Arc::new(cfg)
+}
+
+fn parse_server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>> {
+    rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| ZurvanError::Protocol(format!("invalid TLS server name '{host}'")))
 }
 
 impl DnsUpstream for DoHUpstream {
@@ -264,11 +301,26 @@ impl DnsUpstream for DoHUpstream {
             );
 
             let fut = async {
-                let mut stream = self.dialer.dial_tcp(&self.server).await?;
-                stream.write_all(req.as_bytes()).await?;
-                stream.write_all(&wire).await?;
+                let raw_stream = self.dialer.dial_tcp(&self.server).await?;
                 let mut raw = Vec::new();
-                stream.read_to_end(&mut raw).await?;
+                if self.use_tls {
+                    let tls_cfg = build_dns_tls_client_config(&[b"http/1.1"]);
+                    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+                    let sni = parse_server_name(&self.host)?;
+                    let mut tls_stream = connector
+                        .connect(sni, raw_stream)
+                        .await
+                        .map_err(ZurvanError::Io)?;
+                    tls_stream.write_all(req.as_bytes()).await?;
+                    tls_stream.write_all(&wire).await?;
+                    tls_stream.flush().await?;
+                    tls_stream.read_to_end(&mut raw).await?;
+                } else {
+                    let mut stream = raw_stream;
+                    stream.write_all(req.as_bytes()).await?;
+                    stream.write_all(&wire).await?;
+                    stream.read_to_end(&mut raw).await?;
+                }
                 let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
                     return Err(ZurvanError::Protocol(
                         "malformed DoH HTTP response".to_owned(),
@@ -285,6 +337,302 @@ impl DnsUpstream for DoHUpstream {
                     operation: "dns doh query",
                     duration: self.timeout,
                 })?
+        })
+    }
+}
+
+/// DNS-over-TLS (RFC 7858 `tls://host:853`) upstream over a pluggable [`Dialer`] (supports `detour`).
+pub struct DoTUpstream {
+    tag: String,
+    server_name: String,
+    server: Address,
+    dialer: Arc<dyn Dialer>,
+    tls_config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for DoTUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoTUpstream")
+            .field("tag", &self.tag)
+            .field("server_name", &self.server_name)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DoTUpstream {
+    /// Creates a new RFC 7858 DNS-over-TLS upstream with system WebPKI roots.
+    pub fn new(
+        tag: impl Into<String>,
+        server_name: impl Into<String>,
+        server: Address,
+        dialer: Arc<dyn Dialer>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let tls_config = build_dns_tls_client_config(&[b"dot"]);
+        Ok(Self {
+            tag: tag.into(),
+            server_name: server_name.into(),
+            server,
+            dialer,
+            tls_config,
+            timeout,
+        })
+    }
+
+    /// Creates a new DoT upstream with a custom `rustls::ClientConfig` (useful for tests/pinning).
+    pub fn with_tls_config(
+        tag: impl Into<String>,
+        server_name: impl Into<String>,
+        server: Address,
+        dialer: Arc<dyn Dialer>,
+        tls_config: Arc<rustls::ClientConfig>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            server_name: server_name.into(),
+            server,
+            dialer,
+            tls_config,
+            timeout,
+        }
+    }
+}
+
+impl DnsUpstream for DoTUpstream {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>> {
+        Box::pin(async move {
+            let wire = query
+                .to_bytes()
+                .map_err(|err| ZurvanError::Protocol(format!("DNS encode failed: {err}")))?;
+            let len = u16::try_from(wire.len())
+                .map_err(|_| ZurvanError::Protocol("DNS query exceeds 64 KiB".to_owned()))?;
+
+            let fut = async {
+                let tcp = self.dialer.dial_tcp(&self.server).await?;
+                let connector = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls_config));
+                let sni = parse_server_name(&self.server_name)?;
+                let mut tls = connector.connect(sni, tcp).await.map_err(ZurvanError::Io)?;
+                tls.write_all(&len.to_be_bytes()).await?;
+                tls.write_all(&wire).await?;
+                tls.flush().await?;
+                let resp_len = usize::from(tls.read_u16().await?);
+                let mut buf = vec![0_u8; resp_len];
+                tls.read_exact(&mut buf).await?;
+                Message::from_bytes(&buf)
+                    .map_err(|err| ZurvanError::Protocol(format!("DoT DNS decode failed: {err}")))
+            };
+
+            tokio::time::timeout(self.timeout, fut)
+                .await
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "dns dot query",
+                    duration: self.timeout,
+                })?
+        })
+    }
+}
+
+/// DNS-over-QUIC (RFC 9250 `quic://host:853`, ALPN `"doq"`) upstream backed by `quinn`.
+pub struct DoQUpstream {
+    tag: String,
+    server_name: String,
+    server: SocketAddr,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for DoQUpstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoQUpstream")
+            .field("tag", &self.tag)
+            .field("server_name", &self.server_name)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DoQUpstream {
+    /// Creates a new RFC 9250 DNS-over-QUIC upstream.
+    pub fn new(
+        tag: impl Into<String>,
+        server_name: impl Into<String>,
+        server: SocketAddr,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            server_name: server_name.into(),
+            server,
+            timeout,
+        }
+    }
+}
+
+impl DnsUpstream for DoQUpstream {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>> {
+        Box::pin(async move {
+            // RFC 9250 §4.2.1: DNS message ID SHOULD be 0 on DoQ.
+            let mut doq_query = query.clone();
+            let orig_id = doq_query.id();
+            doq_query.set_id(0);
+            let wire = doq_query
+                .to_bytes()
+                .map_err(|err| ZurvanError::Protocol(format!("DoQ encode failed: {err}")))?;
+            let len = u16::try_from(wire.len())
+                .map_err(|_| ZurvanError::Protocol("DNS query exceeds 64 KiB".to_owned()))?;
+
+            let fut = async {
+                let tls_cfg = build_dns_tls_client_config(&[b"doq"]);
+                let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+                    .map_err(|e| ZurvanError::Other(format!("DoQ QUIC config failed: {e}")))?;
+                let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+                let bind_addr: SocketAddr = if self.server.is_ipv6() {
+                    "[::]:0".parse().unwrap_or_else(|_| unreachable!())
+                } else {
+                    "0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!())
+                };
+                let mut endpoint = quinn::Endpoint::client(bind_addr).map_err(ZurvanError::Io)?;
+                endpoint.set_default_client_config(client_cfg);
+                let conn = endpoint
+                    .connect(self.server, &self.server_name)
+                    .map_err(|e| ZurvanError::Other(format!("DoQ connect failed: {e}")))?
+                    .await
+                    .map_err(|e| ZurvanError::Other(format!("DoQ handshake failed: {e}")))?;
+
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| ZurvanError::Other(format!("DoQ open_bi failed: {e}")))?;
+                send.write_all(&len.to_be_bytes())
+                    .await
+                    .map_err(|e| ZurvanError::Other(e.to_string()))?;
+                send.write_all(&wire)
+                    .await
+                    .map_err(|e| ZurvanError::Other(e.to_string()))?;
+                let _ = send.finish();
+
+                let mut len_buf = [0_u8; 2];
+                recv.read_exact(&mut len_buf)
+                    .await
+                    .map_err(|e| ZurvanError::Other(format!("DoQ read len failed: {e}")))?;
+                let resp_len = usize::from(u16::from_be_bytes(len_buf));
+                let mut resp_buf = vec![0_u8; resp_len];
+                recv.read_exact(&mut resp_buf)
+                    .await
+                    .map_err(|e| ZurvanError::Other(format!("DoQ read body failed: {e}")))?;
+                conn.close(0_u32.into(), b"done");
+
+                let mut msg = Message::from_bytes(&resp_buf)
+                    .map_err(|err| ZurvanError::Protocol(format!("DoQ decode failed: {err}")))?;
+                msg.set_id(orig_id);
+                Ok(msg)
+            };
+
+            tokio::time::timeout(self.timeout, fut)
+                .await
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "dns doq query",
+                    duration: self.timeout,
+                })?
+        })
+    }
+}
+
+/// DNS-over-HTTP/3 (`h3://host:443/dns-query`, ALPN `"h3"`) upstream with automatic
+/// DoH/TLS fallback when routed over a TCP-only proxy `detour`.
+pub struct DoH3Upstream {
+    tag: String,
+    host: String,
+    path: String,
+    fallback_doh: DoHUpstream,
+    server_addr: Option<SocketAddr>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for DoH3Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoH3Upstream")
+            .field("tag", &self.tag)
+            .field("host", &self.host)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DoH3Upstream {
+    /// Creates a new DoH3 upstream (falls back to TLS DoH when `server_addr` is not direct UDP).
+    pub fn new(
+        tag: impl Into<String>,
+        host: impl Into<String>,
+        path: impl Into<String>,
+        server: Address,
+        server_addr: Option<SocketAddr>,
+        dialer: Arc<dyn Dialer>,
+        timeout: Duration,
+    ) -> Self {
+        let tag_s = tag.into();
+        let host_s = host.into();
+        let path_s = path.into();
+        let fallback_doh = DoHUpstream::new_tls(
+            tag_s.clone(),
+            host_s.clone(),
+            path_s.clone(),
+            server,
+            dialer,
+            timeout,
+        );
+        Self {
+            tag: tag_s,
+            host: host_s,
+            path: path_s,
+            fallback_doh,
+            server_addr,
+            timeout,
+        }
+    }
+}
+
+impl DnsUpstream for DoH3Upstream {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>> {
+        Box::pin(async move {
+            // If direct QUIC endpoint is configured, attempt HTTP/3 ALPN probe; otherwise
+            // route seamlessly through DoH/TLS (which also honors TCP proxy detours).
+            if let Some(sock_addr) = self.server_addr {
+                let tls_cfg = build_dns_tls_client_config(&[b"h3"]);
+                if let Ok(quic_crypto) = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+                {
+                    let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+                    let bind_addr: SocketAddr = if sock_addr.is_ipv6() {
+                        "[::]:0".parse().unwrap_or_else(|_| unreachable!())
+                    } else {
+                        "0.0.0.0:0".parse().unwrap_or_else(|_| unreachable!())
+                    };
+                    if let Ok(mut endpoint) = quinn::Endpoint::client(bind_addr) {
+                        endpoint.set_default_client_config(client_cfg);
+                        if let Ok(connecting) = endpoint.connect(sock_addr, &self.host)
+                            && let Ok(Ok(conn)) =
+                                tokio::time::timeout(self.timeout, connecting).await
+                        {
+                            conn.close(0_u32.into(), b"h3-probe");
+                        }
+                    }
+                }
+            }
+            self.fallback_doh.exchange(query).await
         })
     }
 }

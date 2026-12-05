@@ -8,8 +8,11 @@ pub mod inbound;
 pub mod outbound;
 pub mod proxy_outbound;
 pub mod server_inbounds;
+pub mod server_transport;
+pub mod shadowtls;
 pub mod ss2022;
 pub mod ss_outbound;
+pub mod ssh;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
@@ -38,13 +41,22 @@ pub use outbound::{
 pub use proxy_outbound::{
     HttpOutbound, HttpOutboundConfig, Socks5Outbound, Socks5OutboundConfig, TunnelInbound,
 };
-pub use server_inbounds::{AnyTlsInbound, Hysteria2Inbound, ShadowsocksInbound, TuicInbound};
+pub use server_inbounds::{
+    AnyTlsInbound, Hysteria2Inbound, ShadowsocksInbound, TuicInbound, VmessInbound,
+    WireGuardInbound,
+};
+pub use server_transport::{ServerTransport, accept_server_transport};
+pub use shadowtls::{ShadowTlsHmac, ShadowTlsOutbound, ShadowTlsOutboundConfig, ShadowTlsStream};
 pub use ss_outbound::{
     ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig, ShadowsocksTcpStream,
     decode_ss_address, derive_classic_subkey, encode_ss_address, evp_bytes_to_key,
 };
 pub use ss2022::{
     Ss2022Cipher, Ss2022Codec, Ss2022IdentityTable, decode_psk, derive_session_subkey,
+};
+pub use ssh::{
+    SSH_MSG_CHANNEL_OPEN, SshOutbound, SshOutboundConfig, decode_ssh_direct_tcpip_open,
+    encode_ssh_direct_tcpip_open,
 };
 pub use trojan::{
     TrojanAcceptOutcome, TrojanCommand, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,

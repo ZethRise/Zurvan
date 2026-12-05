@@ -147,6 +147,7 @@ outbound = "lb"
         user_id: None,
         process_name: None,
         process_uid: None,
+        ..RouteContext::default()
     });
     assert_eq!(d_ad.action, RouteActionKind::Reject);
 
@@ -161,6 +162,7 @@ outbound = "lb"
         user_id: None,
         process_name: None,
         process_uid: None,
+        ..RouteContext::default()
     });
     assert_eq!(d_zrs_dom.outbound.as_ref(), "direct");
 
@@ -174,6 +176,7 @@ outbound = "lb"
         user_id: None,
         process_name: None,
         process_uid: None,
+        ..RouteContext::default()
     });
     assert_eq!(d_zrs_ip.outbound.as_ref(), "direct");
 
@@ -188,6 +191,7 @@ outbound = "lb"
         user_id: None,
         process_name: None,
         process_uid: None,
+        ..RouteContext::default()
     });
     assert_eq!(d_sub.outbound.as_ref(), "lb");
 
