@@ -1,4 +1,5 @@
-//! Zero-downtime `arc-swap` hot reload, transactional listener diffing, and graceful shutdown.
+//! Zero-downtime `arc-swap` hot reload, transactional listener diffing, live inbound/outbound
+//! session orchestration, and graceful shutdown.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -6,12 +7,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
-use zurvan_common::{ConnectionTracker, Result, RootCancellation, ZurvanError};
-use zurvan_config::{Config, InboundConfig, validate_config};
-use zurvan_route::{Router, RuleSpec};
+use tracing::{debug, info, warn};
+use zurvan_common::{
+    BoxFuture, BoxedPacketConn, BoxedStream, ConnectionTracker, Host, Inbound, RelayConfig, Result,
+    RootCancellation, SessionMeta, ZurvanError, copy_bidirectional_with_hook,
+};
+use zurvan_config::{
+    BlockMode as CfgBlockMode, Config, InboundConfig, InboundSettings, OutboundSettings,
+    TransportConfig, validate_config,
+};
+use zurvan_net::LinuxSpliceFastPath;
+use zurvan_proto::{
+    AuthStore, BlockMode, BlockOutbound, DirectOutbound, DirectOutboundConfig, HttpInbound,
+    MixedInbound, SessionHandler, Socks5Inbound, VlessOutbound, VlessOutboundConfig, VlessSecurity,
+    VlessTransport,
+};
+use zurvan_route::{RouteContext, Router, RuleSpec};
 
 use crate::outbound::{CircuitBreakerConfig, GenerationCounter, OutboundManager};
 
@@ -93,7 +105,6 @@ impl std::fmt::Debug for CoreSnapshot {
 #[derive(Debug)]
 struct ActiveListener {
     cancel: CancellationToken,
-    _local_addr: SocketAddr,
 }
 
 /// OS signal events handled by the core lifecycle loop.
@@ -105,10 +116,117 @@ pub enum SignalEvent {
     Shutdown,
 }
 
+/// Live session handler wired to the engine's wait-free `ArcSwap<CoreSnapshot>` and `ConnectionTracker`.
+struct LiveSessionHandler {
+    snapshot: Arc<ArcSwap<CoreSnapshot>>,
+    tracker: Arc<ConnectionTracker>,
+    root_cancel: RootCancellation,
+}
+
+impl SessionHandler for LiveSessionHandler {
+    fn handle_tcp(
+        &self,
+        meta: SessionMeta,
+        mut inbound_stream: BoxedStream,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let snap = self.snapshot.load_full();
+            let (domain, dest_ip) = match &meta.destination.host {
+                Host::Domain(d) => (Some(d.as_str()), None),
+                Host::Ip(ip) => (None, Some(*ip)),
+            };
+            let ctx = RouteContext {
+                inbound_tag: &meta.inbound_tag,
+                network: meta.network,
+                protocol: meta.sniffed_protocol.as_deref(),
+                domain,
+                dest_ip,
+                dest_port: meta.destination.port,
+                user_id: meta.user_id.as_deref(),
+                process_name: None,
+                process_uid: None,
+            };
+            let decision = snap.router.route(&ctx);
+            debug!(
+                inbound = %meta.inbound_tag,
+                dest = %meta.destination,
+                outbound = %decision.outbound,
+                "routing TCP session"
+            );
+
+            let svc = self.root_cancel.child_service(meta.inbound_tag.as_ref());
+            let conn_cancel = svc.child_connection(meta.id);
+            let guard = self.tracker.try_register(meta.clone(), conn_cancel)?;
+
+            let mut outbound_stream = snap
+                .outbounds
+                .dial_tcp_checked(&decision.outbound, &meta)
+                .await?;
+
+            let _stats = copy_bidirectional_with_hook(
+                &mut inbound_stream,
+                &mut outbound_stream,
+                &guard.counters(),
+                &cancel,
+                RelayConfig::default(),
+                &LinuxSpliceFastPath::default(),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn handle_udp(
+        &self,
+        meta: SessionMeta,
+        client_pkt: BoxedPacketConn,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let snap = self.snapshot.load_full();
+            let ctx = RouteContext {
+                inbound_tag: &meta.inbound_tag,
+                network: meta.network,
+                protocol: None,
+                domain: None,
+                dest_ip: None,
+                dest_port: meta.destination.port,
+                user_id: meta.user_id.as_deref(),
+                process_name: None,
+                process_uid: None,
+            };
+            let decision = snap.router.route(&ctx);
+            let outbound = snap.outbounds.get(&decision.outbound).ok_or_else(|| {
+                ZurvanError::Other(format!("outbound '{}' not found", decision.outbound))
+            })?;
+            let outbound_pkt = outbound.dial_udp(&meta).await?;
+
+            let mut up_buf = vec![0_u8; 65_535];
+            let mut down_buf = vec![0_u8; 65_535];
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    res = client_pkt.recv_from(&mut up_buf) => {
+                        let (n, target) = res?;
+                        let _ = outbound_pkt.send_to(&up_buf[..n], &target).await?;
+                    }
+                    res = outbound_pkt.recv_from(&mut down_buf) => {
+                        let (n, src) = res?;
+                        let _ = client_pkt.send_to(&down_buf[..n], &src).await?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Unified Zurvan runtime engine supporting wait-free reads, zero-downtime transactional reloads,
-/// and bounded-deadline graceful shutdown.
+/// live inbound/outbound session relaying, and bounded-deadline graceful shutdown.
 pub struct ZurvanEngine {
-    snapshot: ArcSwap<CoreSnapshot>,
+    snapshot: Arc<ArcSwap<CoreSnapshot>>,
     generation: GenerationCounter,
     root_cancel: RootCancellation,
     tracker: Arc<ConnectionTracker>,
@@ -131,8 +249,9 @@ impl std::fmt::Debug for ZurvanEngine {
 impl ZurvanEngine {
     /// Create a new engine from an initial validated [`Config`].
     ///
-    /// Set `bind_sockets = true` to bind real TCP listeners for each inbound; set `false`
+    /// Set `bind_sockets = true` to start live inbound listeners; set `false`
     /// for control-plane-only or dry-run orchestration.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn start(
         config: Config,
         tracker: Arc<ConnectionTracker>,
@@ -142,7 +261,7 @@ impl ZurvanEngine {
         let generation = GenerationCounter::default();
         let gen_id = generation.next();
         let router = Arc::new(build_router_from_config(&config)?);
-        let outbounds = Arc::new(OutboundManager::new(CircuitBreakerConfig::default()));
+        let outbounds = Arc::new(build_outbounds_from_config(&config)?);
         let listeners: Vec<ListenerSpec> = config
             .inbounds
             .iter()
@@ -150,24 +269,36 @@ impl ZurvanEngine {
             .collect();
 
         let root_cancel = RootCancellation::new();
+        let snap = Arc::new(ArcSwap::from_pointee(CoreSnapshot {
+            generation: gen_id,
+            config: config.clone(),
+            router,
+            outbounds,
+            listeners: listeners.clone(),
+        }));
+
         let mut active_map = BTreeMap::new();
         if bind_sockets {
-            for spec in &listeners {
-                let bound = spawn_listener_stub(spec, root_cancel.token()).await?;
-                active_map.insert(spec.clone(), bound);
+            let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
+                snapshot: Arc::clone(&snap),
+                tracker: Arc::clone(&tracker),
+                root_cancel: root_cancel.clone(),
+            });
+            for inbound_cfg in &config.inbounds {
+                if let Some(spec) = ListenerSpec::from_inbound(inbound_cfg) {
+                    let active = spawn_live_inbound(
+                        inbound_cfg,
+                        &spec,
+                        Arc::clone(&handler),
+                        &root_cancel.token(),
+                    )?;
+                    active_map.insert(spec, active);
+                }
             }
         }
 
-        let snap = CoreSnapshot {
-            generation: gen_id,
-            config,
-            router,
-            outbounds,
-            listeners,
-        };
-
         Ok(Self {
-            snapshot: ArcSwap::from_pointee(snap),
+            snapshot: snap,
             generation,
             root_cancel,
             tracker,
@@ -186,13 +317,8 @@ impl ZurvanEngine {
         &self.tracker
     }
 
-    /// Transactionally reload the engine with `new_config`:
-    /// 1. Validate `new_config` (aborts immediately on error, leaving old state untouched).
-    /// 2. Build new `Router` and `OutboundManager`.
-    /// 3. Diff listeners: keep unchanged listeners bound, bind newly added listeners first
-    ///    (rolling back new binds if any fail).
-    /// 4. Atomically swap the `ArcSwap<CoreSnapshot>` pointer.
-    /// 5. Cancel and drain removed listeners without touching active sessions.
+    /// Transactionally reload the engine with `new_config`.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn reload(&self, new_config: Config) -> Result<ListenerDiff> {
         validate_config(&new_config).map_err(|e| ZurvanError::Other(e.to_string()))?;
 
@@ -204,25 +330,29 @@ impl ZurvanEngine {
             .collect();
         let diff = diff_listeners(&old_snap.listeners, &new_listeners);
 
-        // Bind newly added listeners before committing the swap.
+        let new_router = Arc::new(build_router_from_config(&new_config)?);
+        let new_outbounds = Arc::new(build_outbounds_from_config(&new_config)?);
+        let gen_id = self.generation.next();
+
         let mut newly_bound: Vec<(ListenerSpec, ActiveListener)> = Vec::new();
         if self.bind_sockets {
+            let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
+                snapshot: Arc::clone(&self.snapshot),
+                tracker: Arc::clone(&self.tracker),
+                root_cancel: self.root_cancel.clone(),
+            });
             for spec in &diff.added {
-                match spawn_listener_stub(spec, self.root_cancel.token()).await {
-                    Ok(active) => newly_bound.push((spec.clone(), active)),
-                    Err(err) => {
-                        for (_, bound) in newly_bound {
-                            bound.cancel.cancel();
-                        }
-                        return Err(err);
-                    }
+                if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
+                    let active = spawn_live_inbound(
+                        inbound_cfg,
+                        spec,
+                        Arc::clone(&handler),
+                        &self.root_cancel.token(),
+                    )?;
+                    newly_bound.push((spec.clone(), active));
                 }
             }
         }
-
-        let new_router = Arc::new(build_router_from_config(&new_config)?);
-        let new_outbounds = Arc::new(OutboundManager::new(CircuitBreakerConfig::default()));
-        let gen_id = self.generation.next();
 
         let new_snap = Arc::new(CoreSnapshot {
             generation: gen_id,
@@ -232,10 +362,8 @@ impl ZurvanEngine {
             listeners: new_listeners,
         });
 
-        // Atomic wait-free pointer swap.
         self.snapshot.store(new_snap);
 
-        // Commit newly bound listeners and gracefully cancel removed ones.
         if let Ok(mut map) = self.active_listeners.lock() {
             for (spec, active) in newly_bound {
                 map.insert(spec, active);
@@ -257,10 +385,7 @@ impl ZurvanEngine {
         Ok(diff)
     }
 
-    /// Gracefully shut down the engine: cancel all listeners and wait up to `drain_timeout`
-    /// for active sessions in `ConnectionTracker` to finish cleanly.
-    ///
-    /// Returns the number of sessions still open when the deadline expired (`0` = clean drain).
+    /// Gracefully shut down the engine and wait up to `drain_timeout` for active sessions.
     pub async fn shutdown(&self, drain_timeout: Duration) -> usize {
         self.root_cancel.cancel();
         if let Ok(mut map) = self.active_listeners.lock() {
@@ -285,32 +410,148 @@ impl ZurvanEngine {
     }
 }
 
-async fn spawn_listener_stub(
+fn spawn_live_inbound(
+    cfg: &InboundConfig,
     spec: &ListenerSpec,
-    parent_cancel: CancellationToken,
+    handler: Arc<dyn SessionHandler>,
+    parent_cancel: &CancellationToken,
 ) -> Result<ActiveListener> {
-    let listener = TcpListener::bind(spec.bind_addr)
-        .await
-        .map_err(ZurvanError::Io)?;
-    let local_addr = listener.local_addr().map_err(ZurvanError::Io)?;
     let child_cancel = parent_cancel.child_token();
-    let loop_cancel = child_cancel.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = loop_cancel.cancelled() => break,
-                res = listener.accept() => {
-                    if res.is_err() {
-                        break;
-                    }
-                }
+    let run_cancel = child_cancel.clone();
+    let tag = cfg.tag.clone();
+    let bind_addr = spec.bind_addr;
+
+    let inbound: Arc<dyn Inbound> = match &cfg.settings {
+        InboundSettings::Mixed { users } => {
+            let mut auth = AuthStore::new();
+            for u in users {
+                auth.insert(u.username.clone(), u.password.expose());
             }
+            Arc::new(MixedInbound::new(tag.clone(), bind_addr, auth, handler))
+        }
+        InboundSettings::Socks { users } => {
+            let mut auth = AuthStore::new();
+            for u in users {
+                auth.insert(u.username.clone(), u.password.expose());
+            }
+            Arc::new(Socks5Inbound::new(tag.clone(), bind_addr, auth, handler))
+        }
+        InboundSettings::Http { users } => {
+            let mut auth = AuthStore::new();
+            for u in users {
+                auth.insert(u.username.clone(), u.password.expose());
+            }
+            Arc::new(HttpInbound::new(tag.clone(), bind_addr, auth, handler))
+        }
+        other => {
+            return Err(ZurvanError::Other(format!(
+                "inbound '{}' ({other:?}) live listener wiring is not yet enabled",
+                cfg.tag
+            )));
+        }
+    };
+
+    tokio::spawn(async move {
+        if let Err(err) = inbound.start(run_cancel).await {
+            warn!(tag = %tag, addr = %bind_addr, error = %err, "inbound listener exited with error");
         }
     });
+
     Ok(ActiveListener {
         cancel: child_cancel,
-        _local_addr: local_addr,
     })
+}
+
+fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
+    let mut mgr = OutboundManager::new(CircuitBreakerConfig::default());
+    for ob in &cfg.outbounds {
+        let built: Arc<dyn zurvan_common::Outbound> = match &ob.settings {
+            OutboundSettings::Direct { .. } => {
+                Arc::new(DirectOutbound::new(DirectOutboundConfig {
+                    tag: ob.tag.clone(),
+                    ..DirectOutboundConfig::default()
+                }))
+            }
+            OutboundSettings::Block { mode } => {
+                let m = match mode {
+                    CfgBlockMode::Silent => BlockMode::Silent,
+                    CfgBlockMode::Rst => BlockMode::Rst,
+                    CfgBlockMode::Nxdomain => BlockMode::Nxdomain,
+                };
+                Arc::new(BlockOutbound::new(ob.tag.clone(), m))
+            }
+            OutboundSettings::Vless {
+                server,
+                server_port,
+                uuid,
+                flow,
+                encryption,
+                tls,
+                transport,
+            } => {
+                let parsed_uuid = uuid::Uuid::parse_str(uuid.expose()).map_err(|e| {
+                    ZurvanError::Other(format!("invalid VLESS UUID in '{}': {e}", ob.tag))
+                })?;
+                let security = match tls {
+                    Some(t) if t.enabled => {
+                        if let Some(r) = &t.reality
+                            && r.enabled
+                        {
+                            VlessSecurity::Reality {
+                                server_name: t
+                                    .server_name
+                                    .clone()
+                                    .unwrap_or_else(|| server.clone()),
+                                public_key_b64: r.public_key.clone(),
+                                short_id_hex: r
+                                    .short_id
+                                    .as_ref()
+                                    .map(|s| s.expose().to_owned())
+                                    .unwrap_or_default(),
+                            }
+                        } else {
+                            VlessSecurity::Tls {
+                                server_name: t
+                                    .server_name
+                                    .clone()
+                                    .unwrap_or_else(|| server.clone()),
+                                alpn: t.alpn.clone(),
+                            }
+                        }
+                    }
+                    _ => VlessSecurity::None,
+                };
+                let tr = match transport {
+                    Some(TransportConfig::Ws { path, .. }) => VlessTransport::Ws {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: None,
+                    },
+                    Some(TransportConfig::HttpUpgrade { path, host }) => {
+                        VlessTransport::HttpUpgrade {
+                            path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                            host: host.clone(),
+                        }
+                    }
+                    _ => VlessTransport::Raw,
+                };
+                let vless_ob = VlessOutbound::new(VlessOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    uuid: *parsed_uuid.as_bytes(),
+                    flow: flow.clone(),
+                    encryption: encryption.as_ref().map(|e| e.expose().to_owned()),
+                    security,
+                    transport: tr,
+                    connect_timeout: Duration::from_secs(10),
+                })?;
+                Arc::new(vless_ob)
+            }
+            _ => continue,
+        };
+        mgr.register(built, ob.detour.clone());
+    }
+    Ok(mgr)
 }
 
 fn build_router_from_config(cfg: &Config) -> Result<Router> {

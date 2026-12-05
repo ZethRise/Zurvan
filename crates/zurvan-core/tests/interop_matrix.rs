@@ -38,7 +38,7 @@ async fn interop_matrix_xray_singbox_share_uris_and_protocol_codecs() {
       "streamSettings": {
         "network": "xhttp",
         "security": "reality",
-        "realitySettings": { "serverName": "www.example.com", "fingerprint": "chrome", "publicKey": "PUBKEY", "shortId": "1a2b" },
+        "realitySettings": { "serverName": "www.example.com", "fingerprint": "chrome", "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "shortId": "1a2b" },
         "xhttpSettings": { "path": "/api", "mode": "auto" }
       }
     },

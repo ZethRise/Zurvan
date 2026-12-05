@@ -1,0 +1,353 @@
+//! Live VLESS v0 client outbound supporting TCP, TLS 1.3, REALITY, `xtls-rprx-vision`,
+//! WebSocket, and HTTPUpgrade transports.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tracing::warn;
+use zurvan_common::{
+    BoxFuture, BoxedPacketConn, BoxedStream, Outbound, ProxyStream, Result, SessionMeta,
+    ZurvanError,
+};
+use zurvan_tls::{
+    BrowserProfile, RealityClient, RealityClientConfig, TlsClient, TlsClientOptions,
+    parse_short_id_hex,
+};
+use zurvan_transport::{HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect};
+
+use crate::vless::codec::{VlessAddons, VlessCommand, VlessRequest, write_vless_request};
+use crate::vless::vision::VisionStream;
+
+/// TLS or REALITY security mode for [`VlessOutbound`].
+#[derive(Debug, Clone)]
+pub enum VlessSecurity {
+    None,
+    Tls {
+        server_name: String,
+        alpn: Vec<String>,
+    },
+    Reality {
+        server_name: String,
+        public_key_b64: String,
+        short_id_hex: String,
+    },
+}
+
+/// Optional L7 transport for [`VlessOutbound`].
+#[derive(Debug, Clone)]
+pub enum VlessTransport {
+    Raw,
+    Ws { path: String, host: Option<String> },
+    HttpUpgrade { path: String, host: Option<String> },
+}
+
+/// Configuration for [`VlessOutbound`].
+#[derive(Debug, Clone)]
+pub struct VlessOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub uuid: [u8; 16],
+    pub flow: Option<String>,
+    pub encryption: Option<String>,
+    pub security: VlessSecurity,
+    pub transport: VlessTransport,
+    pub connect_timeout: Duration,
+}
+
+/// Live VLESS v0 outbound dialer.
+#[derive(Debug)]
+pub struct VlessOutbound {
+    config: VlessOutboundConfig,
+    tls_client: Option<TlsClient>,
+    reality_client: Option<RealityClient>,
+}
+
+impl VlessOutbound {
+    /// Construct and validate a [`VlessOutbound`] from configuration.
+    pub fn new(config: VlessOutboundConfig) -> Result<Self> {
+        let mut tls_client = None;
+        let mut reality_client = None;
+
+        match &config.security {
+            VlessSecurity::None => {}
+            VlessSecurity::Tls { alpn, .. } => {
+                // Filter out `h3` on TCP TLS connections so servers negotiate h2 / http/1.1.
+                let tcp_alpn: Vec<Vec<u8>> = alpn
+                    .iter()
+                    .filter(|a| !a.eq_ignore_ascii_case("h3"))
+                    .map(|a| a.as_bytes().to_vec())
+                    .collect();
+                tls_client = Some(TlsClient::new(TlsClientOptions {
+                    alpn: tcp_alpn,
+                    ..TlsClientOptions::default()
+                })?);
+            }
+            VlessSecurity::Reality {
+                server_name,
+                public_key_b64,
+                short_id_hex,
+            } => {
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(public_key_b64.trim())
+                    .or_else(|_| URL_SAFE.decode(public_key_b64.trim()))
+                    .or_else(|_| STANDARD.decode(public_key_b64.trim()))
+                    .map_err(|e| {
+                        ZurvanError::Protocol(format!("invalid REALITY public_key base64: {e}"))
+                    })?;
+                let server_public_key: [u8; 32] = decoded.try_into().map_err(|_| {
+                    ZurvanError::Protocol("REALITY public_key must decode to 32 bytes".to_owned())
+                })?;
+                let short_id = if short_id_hex.is_empty() {
+                    [0_u8; 8]
+                } else {
+                    parse_short_id_hex(short_id_hex)?
+                };
+                reality_client = Some(RealityClient::new(RealityClientConfig {
+                    server_name: server_name.clone(),
+                    public_key: server_public_key,
+                    short_id,
+                    fingerprint: BrowserProfile::ChromeLatest,
+                    handshake_timeout: Duration::from_secs(10),
+                }));
+            }
+        }
+
+        if let Some(enc) = &config.encryption
+            && !enc.is_empty()
+            && enc != "none"
+        {
+            warn!(
+                tag = %config.tag,
+                encryption = %enc,
+                "VLESS outbound has custom encryption configured; note that Xray v26 0rtt wire format requires matching server framing"
+            );
+        }
+
+        Ok(Self {
+            config,
+            tls_client,
+            reality_client,
+        })
+    }
+
+    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+        let tcp = tokio::time::timeout(
+            self.config.connect_timeout,
+            TcpStream::connect((self.config.server.as_str(), self.config.server_port)),
+        )
+        .await
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "vless tcp connect",
+            duration: self.config.connect_timeout,
+        })??;
+        let _ = tcp.set_nodelay(true);
+
+        // 1. Security layer (TLS 1.3 or REALITY)
+        let secured: BoxedStream = match &self.config.security {
+            VlessSecurity::None => Box::new(tcp),
+            VlessSecurity::Tls { server_name, .. } => {
+                let client = self
+                    .tls_client
+                    .as_ref()
+                    .ok_or_else(|| ZurvanError::Other("missing TLS client".to_owned()))?;
+                let sni = if server_name.is_empty() {
+                    self.config.server.as_str()
+                } else {
+                    server_name.as_str()
+                };
+                Box::new(client.connect(tcp, sni).await?)
+            }
+            VlessSecurity::Reality { .. } => {
+                let client = self
+                    .reality_client
+                    .as_ref()
+                    .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
+                client.connect(tcp).await?
+            }
+        };
+
+        // 2. Optional L7 transport layer (WS / HTTPUpgrade)
+        let mut transport_stream: BoxedStream = match &self.config.transport {
+            VlessTransport::Raw => secured,
+            VlessTransport::Ws { path, host } => {
+                let ws_cfg = WsConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                    ..WsConfig::default()
+                };
+                Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+            }
+            VlessTransport::HttpUpgrade { path, host } => {
+                let hu_cfg = HttpUpgradeConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                    ..HttpUpgradeConfig::default()
+                };
+                Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
+            }
+        };
+
+        // 3. Send VLESS v0 request header
+        let flow = self.config.flow.clone().unwrap_or_default();
+        let req = VlessRequest {
+            uuid: self.config.uuid,
+            addons: VlessAddons {
+                flow: flow.clone(),
+                seed: Vec::new(),
+            },
+            command: VlessCommand::Tcp,
+            destination: Some(meta.destination.clone()),
+        };
+        write_vless_request(&mut transport_stream, &req).await?;
+
+        // 4. Wrap with lazy VLESS response header stripper (and optional Vision)
+        let vless_stream = VlessClientStream::new(transport_stream);
+        if flow == "xtls-rprx-vision" {
+            Ok(Box::new(VisionStream::new(vless_stream, self.config.uuid)))
+        } else {
+            Ok(Box::new(vless_stream))
+        }
+    }
+}
+
+impl Outbound for VlessOutbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(async move { self.dial_tcp_inner(meta).await })
+    }
+
+    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async move {
+            Err(ZurvanError::Other(
+                "VLESS UDP-over-TCP outbound is not yet enabled in this handler".to_owned(),
+            ))
+        })
+    }
+}
+
+#[derive(Debug)]
+enum RespHeaderState {
+    /// Reading the 2-byte `[version, addons_len]` prefix.
+    HeaderPrefix { buf: [u8; 2], read: usize },
+    /// Skipping `remaining` addon bytes.
+    SkipAddons { remaining: usize },
+    /// Header stripped; passing raw payload straight through.
+    Streaming,
+}
+
+/// Client-side VLESS stream that lazily strips the server's `[0x00, addons_len, ...]`
+/// response header on the first read without blocking `dial_tcp`.
+#[derive(Debug)]
+pub struct VlessClientStream<S> {
+    inner: S,
+    state: RespHeaderState,
+}
+
+impl<S> VlessClientStream<S> {
+    /// Wraps `inner` after the VLESS request header has been written.
+    pub const fn new(inner: S) -> Self {
+        Self {
+            inner,
+            state: RespHeaderState::HeaderPrefix {
+                buf: [0; 2],
+                read: 0,
+            },
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for VlessClientStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                RespHeaderState::HeaderPrefix { buf: hbuf, read } => {
+                    let mut tmp = ReadBuf::new(&mut hbuf[*read..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            *read += n;
+                            if *read == 2 {
+                                if hbuf[0] != 0x00 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!("invalid VLESS response version: {:#x}", hbuf[0]),
+                                    )));
+                                }
+                                let addons_len = usize::from(hbuf[1]);
+                                this.state = if addons_len == 0 {
+                                    RespHeaderState::Streaming
+                                } else {
+                                    RespHeaderState::SkipAddons {
+                                        remaining: addons_len,
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+                RespHeaderState::SkipAddons { remaining } => {
+                    let mut discard = [0_u8; 256];
+                    let take = (*remaining).min(discard.len());
+                    let mut tmp = ReadBuf::new(&mut discard[..take]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            *remaining -= n;
+                            if *remaining == 0 {
+                                this.state = RespHeaderState::Streaming;
+                            }
+                        }
+                    }
+                }
+                RespHeaderState::Streaming => {
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: ProxyStream> ProxyStream for VlessClientStream<S> {}

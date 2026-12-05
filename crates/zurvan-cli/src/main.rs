@@ -6,7 +6,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use zurvan_config::{
-    CompatSource, ConfigFormat, convert_compat_json, load_from_file, serialize_config,
+    CompatSource, Config, ConfigFormat, InboundConfig, InboundSettings, OutboundConfig,
+    OutboundSettings, RouteConfig, convert_compat_json, load_from_file, parse_share_uri,
+    serialize_config,
 };
 use zurvan_route::{RuleSetCompiler, compile_to_zrs_file};
 
@@ -52,6 +54,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the Zurvan proxy core from a config file or a share URI (`vless://`, etc.).
+    Run {
+        /// Path to a TOML/JSON/YAML configuration file.
+        #[arg(short = 'c', long = "config", conflicts_with = "uri")]
+        config: Option<PathBuf>,
+
+        /// Quick-start directly from a share URI (e.g. `vless://...`).
+        #[arg(long = "uri", conflicts_with = "config")]
+        uri: Option<String>,
+
+        /// Local SOCKS5/HTTP mixed listen address when using `--uri`.
+        #[arg(long = "listen", default_value = "127.0.0.1:1080")]
+        listen: String,
+
+        /// Explicitly override config format auto-detection.
+        #[arg(long = "format", value_enum)]
+        format: Option<FormatArg>,
+    },
+
     /// Parse and cross-validate a configuration file without starting the proxy.
     Check {
         /// Path to the configuration file (.toml, .json, .yaml, .yml).
@@ -165,6 +186,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Run {
+            config,
+            uri,
+            listen,
+            format,
+        } => cmd_run(config.as_ref(), uri.as_deref(), &listen, format),
         Command::Check {
             config,
             format,
@@ -196,6 +223,140 @@ fn main() -> ExitCode {
         Command::Doctor => cmd_doctor(),
         Command::Keygen { kind } => cmd_keygen(kind),
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_run(
+    config_path: Option<&PathBuf>,
+    uri: Option<&str>,
+    listen: &str,
+    format: Option<FormatArg>,
+) -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let cfg = if let Some(path) = config_path {
+        match load_from_file(path, format.map(Into::into)) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("error: failed to load config '{}': {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(raw_uri) = uri {
+        let parsed_outbound = match parse_share_uri(raw_uri) {
+            Ok(ob) => ob,
+            Err(err) => {
+                eprintln!("error: invalid share URI: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let listen_addr: std::net::SocketAddr = match listen.parse() {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("error: invalid --listen address '{listen}': {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let proxy_tag = parsed_outbound.tag.clone();
+        Config {
+            inbounds: vec![InboundConfig {
+                tag: "mixed-in".to_owned(),
+                listen: listen_addr.ip().to_string(),
+                listen_port: listen_addr.port(),
+                sniff: true,
+                sniff_override_destination: false,
+                settings: InboundSettings::Mixed { users: Vec::new() },
+            }],
+            outbounds: vec![
+                parsed_outbound,
+                OutboundConfig {
+                    tag: "direct".to_owned(),
+                    detour: None,
+                    settings: OutboundSettings::Direct {
+                        bind_interface: None,
+                        routing_mark: None,
+                        domain_strategy: None,
+                    },
+                },
+            ],
+            route: RouteConfig {
+                final_outbound: Some(proxy_tag),
+                ..RouteConfig::default()
+            },
+            ..Config::default()
+        }
+    } else {
+        eprintln!("error: pass either `-c <config>` or `--uri <share-uri>`");
+        return ExitCode::FAILURE;
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to create async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    rt.block_on(async move {
+        let tracker =
+            zurvan_common::ConnectionTracker::new(zurvan_common::TrackerConfig::default());
+        let engine = match zurvan_core::ZurvanEngine::start(cfg.clone(), tracker, true).await {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("error: failed to start Zurvan engine: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        for ib in &cfg.inbounds {
+            println!(
+                "Zurvan v{} listening on {}:{} [{}]",
+                env!("CARGO_PKG_VERSION"),
+                ib.listen,
+                ib.listen_port,
+                ib.tag
+            );
+        }
+        if let Some(final_ob) = &cfg.route.final_outbound {
+            println!("Default outbound: {final_ob}");
+        }
+        println!("Press Ctrl+C to stop (send SIGHUP to hot-reload when using -c).");
+
+        loop {
+            match zurvan_core::wait_for_signal().await {
+                Ok(zurvan_core::SignalEvent::Reload) => {
+                    if let Some(path) = config_path {
+                        match load_from_file(path, format.map(Into::into)) {
+                            Ok(new_cfg) => match engine.reload(new_cfg).await {
+                                Ok(diff) => println!(
+                                    "Reloaded '{}' (+{} -{} listeners).",
+                                    path.display(),
+                                    diff.added.len(),
+                                    diff.removed.len()
+                                ),
+                                Err(err) => eprintln!("error: hot reload failed: {err}"),
+                            },
+                            Err(err) => eprintln!("error: failed to parse reloaded config: {err}"),
+                        }
+                    }
+                }
+                Ok(zurvan_core::SignalEvent::Shutdown) | Err(_) => {
+                    let remaining = engine.shutdown(std::time::Duration::from_secs(5)).await;
+                    println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
+                    return ExitCode::SUCCESS;
+                }
+            }
+        }
+    })
 }
 
 fn cmd_check(config: &PathBuf, format: Option<FormatArg>, dump_redacted: bool) -> ExitCode {

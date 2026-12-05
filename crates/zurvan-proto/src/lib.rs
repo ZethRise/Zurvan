@@ -44,8 +44,9 @@ pub use tuic::{
     verify_tuic_auth,
 };
 pub use vless::{
-    FLOW_XTLS_RPRX_VISION, VisionStream, VlessAddons, VlessCommand, VlessEncryptedStream,
-    VlessEncryptionClientConfig, VlessEncryptionServer, VlessRequest, VlessResponse,
+    FLOW_XTLS_RPRX_VISION, VisionStream, VlessAddons, VlessClientStream, VlessCommand,
+    VlessEncryptedStream, VlessEncryptionClientConfig, VlessEncryptionServer, VlessOutbound,
+    VlessOutboundConfig, VlessRequest, VlessResponse, VlessSecurity, VlessTransport,
     VlessUserTable, WireAppearance, read_vless_request, read_vless_response,
     validate_vision_transport, write_vless_request, write_vless_response,
 };

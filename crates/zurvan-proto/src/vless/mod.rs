@@ -1,18 +1,19 @@
-//! VLESS v0 protocol, native post-quantum `mlkem768x25519plus` encryption, and XTLS-Vision flow.
+//! VLESS v0 wire protocol, Protobuf `Addons`, `mlkem768x25519plus` post-quantum encryption,
+//! `xtls-rprx-vision` anti-TLS-in-TLS flow, and live [`VlessOutbound`].
 
 pub mod codec;
 pub mod encryption;
+pub mod outbound;
 pub mod vision;
 
 pub use codec::{
-    VLESS_VERSION, VlessAddons, VlessCommand, VlessRequest, VlessResponse, VlessUserEntry,
-    VlessUserTable, read_vless_request, read_vless_response, write_vless_request,
-    write_vless_response,
+    VLESS_VERSION, VlessAddons, VlessCommand, VlessRequest, VlessResponse, VlessUserTable,
+    read_vless_request, read_vless_response, write_vless_request, write_vless_response,
 };
 pub use encryption::{
     VlessEncryptedStream, VlessEncryptionClientConfig, VlessEncryptionServer, WireAppearance,
 };
-pub use vision::{
-    FLOW_XTLS_RPRX_VISION, InnerTlsState, VisionCommand, VisionStream, inspect_inner_tls,
-    validate_vision_transport,
+pub use outbound::{
+    VlessClientStream, VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessTransport,
 };
+pub use vision::{FLOW_XTLS_RPRX_VISION, VisionStream, validate_vision_transport};
