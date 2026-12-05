@@ -55,6 +55,7 @@ impl TproxyInbound {
         bind_addr: SocketAddr,
         mode: TransparentMode,
         auto_nftables: bool,
+        extra_bypass_cidrs: Vec<String>,
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
         let (enable_tcp, enable_udp) = match mode {
@@ -64,12 +65,17 @@ impl TproxyInbound {
             } => (enable_tcp, enable_udp),
             TransparentMode::Redirect => (true, false),
         };
-        let tproxy_cfg = TproxyConfig {
+        let mut tproxy_cfg = TproxyConfig {
             tproxy_port: bind_addr.port(),
             enable_tcp,
             enable_udp,
             ..TproxyConfig::default()
         };
+        for cidr in extra_bypass_cidrs {
+            if !tproxy_cfg.bypass_cidrs.contains(&cidr) {
+                tproxy_cfg.bypass_cidrs.push(cidr);
+            }
+        }
         Self {
             tag,
             bind_addr,

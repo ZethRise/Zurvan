@@ -298,11 +298,13 @@ impl ZurvanEngine {
                 tracker: Arc::clone(&tracker),
                 root_cancel: root_cancel.clone(),
             });
+            let upstream_ips = resolve_outbound_server_ips(&config);
             for inbound_cfg in &config.inbounds {
                 if let Some(spec) = ListenerSpec::from_inbound(inbound_cfg) {
                     let active = spawn_live_inbound(
                         inbound_cfg,
                         &spec,
+                        &upstream_ips,
                         Arc::clone(&handler),
                         &root_cancel.token(),
                     )?;
@@ -355,11 +357,13 @@ impl ZurvanEngine {
                 tracker: Arc::clone(&self.tracker),
                 root_cancel: self.root_cancel.clone(),
             });
+            let upstream_ips = resolve_outbound_server_ips(&new_config);
             for spec in &diff.added {
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
                     let active = spawn_live_inbound(
                         inbound_cfg,
                         spec,
+                        &upstream_ips,
                         Arc::clone(&handler),
                         &self.root_cancel.token(),
                     )?;
@@ -424,10 +428,64 @@ impl ZurvanEngine {
     }
 }
 
+/// Resolve all configured remote outbound server hostnames to IP addresses so
+/// TUN and TPROXY automatically exclude them from capture and prevent routing loops.
+fn resolve_outbound_server_ips(cfg: &Config) -> Vec<IpAddr> {
+    use std::net::ToSocketAddrs;
+
+    let mut seen = BTreeSet::new();
+    for ob in &cfg.outbounds {
+        let host_port: Option<(&str, u16)> = match &ob.settings {
+            OutboundSettings::Vless {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Trojan {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Shadowsocks {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::AnyTls {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Hysteria2 {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Tuic {
+                server,
+                server_port,
+                ..
+            } => Some((server.as_str(), *server_port)),
+            _ => None,
+        };
+        if let Some((host, port)) = host_port {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                seen.insert(ip);
+            } else if let Ok(addrs) = (host, port).to_socket_addrs() {
+                for sa in addrs {
+                    seen.insert(sa.ip());
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
 #[allow(clippy::too_many_lines)]
 fn spawn_live_inbound(
     cfg: &InboundConfig,
     spec: &ListenerSpec,
+    upstream_ips: &[IpAddr],
     handler: Arc<dyn SessionHandler>,
     parent_cancel: &CancellationToken,
 ) -> Result<ActiveListener> {
@@ -512,18 +570,42 @@ fn spawn_live_inbound(
             if let Some(IpNet::V6(v6)) = inet6_address {
                 tun_cfg.inet6_address = Some(*v6);
             }
-            let route_cfg = TunRouteConfig {
+            let mut route_cfg = TunRouteConfig {
                 interface: tun_cfg.name.clone(),
                 auto_route: *auto_route,
                 strict_route: *strict_route,
                 ..TunRouteConfig::default()
             };
+            for lan in [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+            ] {
+                if let Ok(net) = lan.parse::<IpNet>() {
+                    route_cfg.excluded_subnets.push(net);
+                }
+            }
+            for &ip in upstream_ips {
+                let net = IpNet::from(ip);
+                if !route_cfg.excluded_subnets.contains(&net) {
+                    route_cfg.excluded_subnets.push(net);
+                }
+            }
             Arc::new(TunInbound::new(tag.clone(), tun_cfg, route_cfg, handler))
         }
         InboundSettings::Tproxy { network } => {
             let net = network.as_deref().unwrap_or("tcp,udp").to_ascii_lowercase();
             let enable_tcp = net.contains("tcp") || net == "both" || net.is_empty();
             let enable_udp = net.contains("udp") || net == "both" || net.is_empty();
+            let extra_bypass: Vec<String> = upstream_ips
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(format!("{v4}/32")),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
             Arc::new(TproxyInbound::new(
                 tag.clone(),
                 bind_addr,
@@ -532,6 +614,7 @@ fn spawn_live_inbound(
                     enable_udp,
                 },
                 true,
+                extra_bypass,
                 handler,
             ))
         }
@@ -540,6 +623,7 @@ fn spawn_live_inbound(
             bind_addr,
             TransparentMode::Redirect,
             false,
+            Vec::new(),
             handler,
         )),
         other => {
