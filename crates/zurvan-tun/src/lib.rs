@@ -1,7 +1,11 @@
-#![forbid(unsafe_code)]
 //! Native cross-platform TUN engine, userspace L3→L4 packet stack, and RAII route rollback.
+//!
+//! Inherits workspace `deny(unsafe_code)` with narrowly scoped `unsafe` isolated to
+//! Linux `/dev/net/tun` `TUNSETIFF` ioctl and raw fd I/O in [`linux`].
 
 pub mod device;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod packet;
 pub mod route;
 pub mod stack;
@@ -9,6 +13,8 @@ pub mod stack;
 pub use device::{
     ChannelTunDevice, ChannelTunPeer, TunConfig, TunDevice, is_tun_local_ip, validate_tun_config,
 };
+#[cfg(target_os = "linux")]
+pub use linux::LinuxTunDevice;
 pub use packet::{
     PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView, UdpPacketView, build_tcp_packet,
     build_udp_packet, parse_ip_packet, tcp_flags,

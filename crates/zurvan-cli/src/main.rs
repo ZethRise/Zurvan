@@ -68,6 +68,26 @@ enum Command {
         #[arg(long = "listen", default_value = "127.0.0.1:1080")]
         listen: String,
 
+        /// Automatically configure the OS desktop System Proxy (GNOME/KDE/macOS) and restore on exit.
+        #[arg(long = "system-proxy")]
+        system_proxy: bool,
+
+        /// Enable full-system TUN mode (`/dev/net/tun` + auto-route; requires root / CAP_NET_ADMIN).
+        #[arg(long = "tun")]
+        tun: bool,
+
+        /// TUN interface name when using `--tun`.
+        #[arg(long = "tun-name", default_value = "zurvan0")]
+        tun_name: String,
+
+        /// Enable Linux kernel TPROXY transparent proxy + auto-nftables (requires root / CAP_NET_ADMIN).
+        #[arg(long = "tproxy")]
+        tproxy: bool,
+
+        /// Listen port for `--tproxy`.
+        #[arg(long = "tproxy-port", default_value_t = 12345)]
+        tproxy_port: u16,
+
         /// Explicitly override config format auto-detection.
         #[arg(long = "format", value_enum)]
         format: Option<FormatArg>,
@@ -190,8 +210,23 @@ fn main() -> ExitCode {
             config,
             uri,
             listen,
+            system_proxy,
+            tun,
+            tun_name,
+            tproxy,
+            tproxy_port,
             format,
-        } => cmd_run(config.as_ref(), uri.as_deref(), &listen, format),
+        } => cmd_run(RunOptions {
+            config_path: config.as_ref(),
+            uri: uri.as_deref(),
+            listen: &listen,
+            system_proxy,
+            tun,
+            tun_name: &tun_name,
+            tproxy,
+            tproxy_port,
+            format,
+        }),
         Command::Check {
             config,
             format,
@@ -225,13 +260,32 @@ fn main() -> ExitCode {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn cmd_run(
-    config_path: Option<&PathBuf>,
-    uri: Option<&str>,
-    listen: &str,
+#[derive(Clone, Copy)]
+struct RunOptions<'a> {
+    config_path: Option<&'a PathBuf>,
+    uri: Option<&'a str>,
+    listen: &'a str,
+    system_proxy: bool,
+    tun: bool,
+    tun_name: &'a str,
+    tproxy: bool,
+    tproxy_port: u16,
     format: Option<FormatArg>,
-) -> ExitCode {
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
+    let RunOptions {
+        config_path,
+        uri,
+        listen,
+        system_proxy,
+        tun,
+        tun_name,
+        tproxy,
+        tproxy_port,
+        format,
+    } = opts;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -239,7 +293,7 @@ fn cmd_run(
         )
         .try_init();
 
-    let cfg = if let Some(path) = config_path {
+    let mut cfg = if let Some(path) = config_path {
         match load_from_file(path, format.map(Into::into)) {
             Ok(c) => c,
             Err(err) => {
@@ -294,6 +348,47 @@ fn cmd_run(
         eprintln!("error: pass either `-c <config>` or `--uri <share-uri>`");
         return ExitCode::FAILURE;
     };
+
+    if tun
+        && !cfg
+            .inbounds
+            .iter()
+            .any(|ib| matches!(ib.settings, InboundSettings::Tun { .. }))
+    {
+        cfg.inbounds.push(InboundConfig {
+            tag: "tun-in".to_owned(),
+            listen: "0.0.0.0".to_owned(),
+            listen_port: 0,
+            sniff: true,
+            sniff_override_destination: false,
+            settings: InboundSettings::Tun {
+                interface_name: Some(tun_name.to_owned()),
+                inet4_address: "172.19.0.1/30".parse().ok(),
+                inet6_address: "fdfe:dcba:9876::1/126".parse().ok(),
+                mtu: Some(1500),
+                auto_route: true,
+                strict_route: false,
+            },
+        });
+    }
+
+    if tproxy
+        && !cfg
+            .inbounds
+            .iter()
+            .any(|ib| matches!(ib.settings, InboundSettings::Tproxy { .. }))
+    {
+        cfg.inbounds.push(InboundConfig {
+            tag: "tproxy-in".to_owned(),
+            listen: "0.0.0.0".to_owned(),
+            listen_port: tproxy_port,
+            sniff: true,
+            sniff_override_destination: false,
+            settings: InboundSettings::Tproxy {
+                network: Some("tcp,udp".to_owned()),
+            },
+        });
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -353,14 +448,67 @@ fn cmd_run(
             }
         }
 
+        let _sysproxy_guard = if system_proxy {
+            let local_proxy = cfg.inbounds.iter().find(|ib| {
+                matches!(
+                    ib.settings,
+                    InboundSettings::Mixed { .. }
+                        | InboundSettings::Socks { .. }
+                        | InboundSettings::Http { .. }
+                )
+            });
+            if let Some(ib) = local_proxy {
+                let host = if ib.listen == "0.0.0.0" || ib.listen == "::" {
+                    "127.0.0.1"
+                } else {
+                    ib.listen.as_str()
+                };
+                let sp_cfg = zurvan_core::SystemProxyConfig::local_mixed(host, ib.listen_port);
+                match zurvan_core::SystemProxyGuard::enable(&sp_cfg) {
+                    Ok(guard) => {
+                        println!(
+                            "System proxy enabled ({:?}) -> {}:{} (auto-restored on exit)",
+                            guard.backend(),
+                            host,
+                            ib.listen_port
+                        );
+                        Some(guard)
+                    }
+                    Err(err) => {
+                        eprintln!("warning: failed to enable system proxy: {err}");
+                        None
+                    }
+                }
+            } else {
+                eprintln!(
+                    "warning: --system-proxy requested but no mixed/socks/http inbound is configured"
+                );
+                None
+            }
+        } else {
+            None
+        };
+
         for ib in &cfg.inbounds {
-            println!(
-                "Zurvan v{} listening on {}:{} [{}]",
-                env!("CARGO_PKG_VERSION"),
-                ib.listen,
-                ib.listen_port,
-                ib.tag
-            );
+            match &ib.settings {
+                InboundSettings::Tun { interface_name, .. } => {
+                    println!(
+                        "Zurvan v{} TUN active on {} [{}]",
+                        env!("CARGO_PKG_VERSION"),
+                        interface_name.as_deref().unwrap_or("zurvan0"),
+                        ib.tag
+                    );
+                }
+                _ => {
+                    println!(
+                        "Zurvan v{} listening on {}:{} [{}]",
+                        env!("CARGO_PKG_VERSION"),
+                        ib.listen,
+                        ib.listen_port,
+                        ib.tag
+                    );
+                }
+            }
         }
         if let Some(final_ob) = &cfg.route.final_outbound {
             println!("Default outbound: {final_ob}");

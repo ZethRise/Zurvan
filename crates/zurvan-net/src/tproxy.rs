@@ -1,6 +1,8 @@
 //! Linux transparent proxying (`TPROXY` TCP+UDP, `REDIRECT` `SO_ORIGINAL_DST`, and auto-`nftables`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpStream, UdpSocket};
 use zurvan_common::{Result, ZurvanError};
@@ -80,6 +82,28 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
         );
     }
     let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  chain output {{");
+    let _ = writeln!(
+        out,
+        "    type route hook output priority mangle; policy accept;"
+    );
+    let _ = writeln!(out, "    meta mark {:#x} return", cfg.bypass_fwmark);
+    let _ = writeln!(out, "    ip daddr @bypass_v4 return");
+    if cfg.enable_tcp {
+        let _ = writeln!(
+            out,
+            "    meta l4proto tcp meta mark set {:#x} accept",
+            cfg.tproxy_fwmark
+        );
+    }
+    if cfg.enable_udp {
+        let _ = writeln!(
+            out,
+            "    meta l4proto udp meta mark set {:#x} accept",
+            cfg.tproxy_fwmark
+        );
+    }
+    let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}");
     out
 }
@@ -124,6 +148,131 @@ pub fn generate_tproxy_ip_rules(cfg: &TproxyConfig) -> (Vec<String>, Vec<String>
         ),
     ];
     (apply, teardown)
+}
+
+/// Callback invoked for each teardown command when [`TproxyGuard`] drops.
+pub type TproxyRollbackExecutor = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// RAII guard that installs Linux `nftables` + `ip rule`/`ip route` TPROXY rules
+/// and guarantees full cleanup on drop or partial failure.
+pub struct TproxyGuard {
+    teardown_cmds: Mutex<Vec<String>>,
+    rollback_exec: TproxyRollbackExecutor,
+}
+
+impl std::fmt::Debug for TproxyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.teardown_cmds.lock().map_or(0, |v| v.len());
+        f.debug_struct("TproxyGuard")
+            .field("pending_teardown_cmds", &count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TproxyGuard {
+    /// Apply `nftables` + `ip rule`/`ip route` rules directly on the live Linux host.
+    pub fn apply_system(cfg: &TproxyConfig) -> Result<Self> {
+        let nft_ruleset = generate_nftables_ruleset(cfg);
+        let (apply_ip, teardown_ip) = generate_tproxy_ip_rules(cfg);
+        let rollback_exec: TproxyRollbackExecutor = Arc::new(|cmd: &str| {
+            let _ = run_shell_free_cmd(cmd);
+        });
+        Self::apply_with(
+            &nft_ruleset,
+            &apply_ip,
+            teardown_ip,
+            run_nft_stdin,
+            run_shell_free_cmd,
+            rollback_exec,
+        )
+    }
+
+    /// Apply TPROXY rules with injectable executors (for deterministic unit testing).
+    pub fn apply_with<FNft, FIp>(
+        nft_ruleset: &str,
+        apply_ip_cmds: &[String],
+        teardown_cmds: Vec<String>,
+        mut apply_nft: FNft,
+        mut apply_ip: FIp,
+        rollback_exec: TproxyRollbackExecutor,
+    ) -> Result<Self>
+    where
+        FNft: FnMut(&str) -> Result<()>,
+        FIp: FnMut(&str) -> Result<()>,
+    {
+        apply_nft(nft_ruleset)?;
+        for cmd in apply_ip_cmds {
+            if let Err(err) = apply_ip(cmd) {
+                for td in &teardown_cmds {
+                    (rollback_exec)(td);
+                }
+                return Err(err);
+            }
+        }
+        Ok(Self {
+            teardown_cmds: Mutex::new(teardown_cmds),
+            rollback_exec,
+        })
+    }
+
+    /// Tear down all TPROXY rules immediately (idempotent).
+    pub fn teardown_now(&self) {
+        if let Ok(mut cmds) = self.teardown_cmds.lock() {
+            for cmd in cmds.drain(..) {
+                (self.rollback_exec)(&cmd);
+            }
+        }
+    }
+}
+
+impl Drop for TproxyGuard {
+    fn drop(&mut self) {
+        self.teardown_now();
+    }
+}
+
+fn run_nft_stdin(ruleset: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ZurvanError::Io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(ruleset.as_bytes())
+            .map_err(ZurvanError::Io)?;
+    }
+    let output = child.wait_with_output().map_err(ZurvanError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ZurvanError::Other(format!(
+            "nftables apply failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn run_shell_free_cmd(cmd: &str) -> Result<()> {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    let Some((prog, args)) = parts.split_first() else {
+        return Ok(());
+    };
+    let output = Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(ZurvanError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ZurvanError::Other(format!(
+            "TPROXY command `{cmd}` failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Retrieve the original destination address for a Linux `REDIRECT` (`DNAT`) TCP connection

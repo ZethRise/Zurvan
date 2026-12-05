@@ -23,8 +23,8 @@ pub use offload::{
 };
 pub use options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
 pub use tproxy::{
-    TproxyConfig, enable_udp_recv_origdstaddr, generate_nftables_ruleset, generate_tproxy_ip_rules,
-    get_original_dst, recv_tproxy_udp,
+    TproxyConfig, TproxyGuard, TproxyRollbackExecutor, enable_udp_recv_origdstaddr,
+    generate_nftables_ruleset, generate_tproxy_ip_rules, get_original_dst, recv_tproxy_udp,
 };
 
 #[cfg(test)]

@@ -81,9 +81,13 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
             ),
         });
         for subnet in &cfg.excluded_subnets {
+            let ip_cmd = match subnet {
+                IpNet::V4(_) => "ip",
+                IpNet::V6(_) => "ip -6",
+            };
             actions.push(RouteAction {
-                apply_cmd: format!("ip rule add to {subnet} lookup main pref 8900"),
-                rollback_cmd: format!("ip rule del to {subnet} lookup main pref 8900"),
+                apply_cmd: format!("{ip_cmd} rule add to {subnet} lookup main pref 8900"),
+                rollback_cmd: format!("{ip_cmd} rule del to {subnet} lookup main pref 8900"),
             });
         }
         if cfg.strict_route {
@@ -157,6 +161,15 @@ impl RouteGuard {
         })
     }
 
+    /// Apply a [`TunRouteConfig`] directly to the live OS routing table with RAII rollback.
+    pub fn apply_system(cfg: &TunRouteConfig) -> zurvan_common::Result<Self> {
+        let plan = build_route_plan(cfg);
+        let rollback_exec: RollbackExecutor = Arc::new(|cmd: &str| {
+            let _ = run_route_cmd(cmd);
+        });
+        Self::apply_with(plan, run_route_cmd, rollback_exec)
+    }
+
     /// Manually roll back all routes immediately (idempotent).
     pub fn rollback_now(&self) {
         if let Ok(mut applied) = self.applied.lock() {
@@ -172,4 +185,23 @@ impl Drop for RouteGuard {
     fn drop(&mut self) {
         self.rollback_now();
     }
+}
+
+fn run_route_cmd(cmd: &str) -> zurvan_common::Result<()> {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    let Some((prog, args)) = parts.split_first() else {
+        return Ok(());
+    };
+    let output = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(zurvan_common::ZurvanError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(zurvan_common::ZurvanError::Other(format!(
+            "route command `{cmd}` failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }

@@ -5,6 +5,9 @@
 pub mod lifecycle;
 pub mod outbound;
 pub mod security;
+pub mod sysproxy;
+pub mod tproxy_inbound;
+pub mod tun_inbound;
 
 pub use lifecycle::{
     CoreSnapshot, ListenerDiff, ListenerSpec, SignalEvent, ZurvanEngine, diff_listeners,
@@ -18,6 +21,12 @@ pub use outbound::{
 pub use security::{
     AntiDosConfig, AntiDosGuard, IpConnPermit, SandboxConfig, generate_systemd_unit,
 };
+pub use sysproxy::{
+    SysProxyCommand, SysProxyExecutor, SystemProxyBackend, SystemProxyConfig, SystemProxyGuard,
+    build_system_proxy_plan,
+};
+pub use tproxy_inbound::{TproxyInbound, TransparentMode};
+pub use tun_inbound::{TunInbound, run_tun_device_loop};
 
 #[cfg(test)]
 mod tests {

@@ -2,11 +2,12 @@
 //! session orchestration, and graceful shutdown.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use ipnet::IpNet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use zurvan_common::{
@@ -27,8 +28,11 @@ use zurvan_proto::{
     VlessTransport, VlessUserTable,
 };
 use zurvan_route::{RouteContext, Router, RuleSpec};
+use zurvan_tun::{TunConfig, TunRouteConfig};
 
 use crate::outbound::{CircuitBreakerConfig, GenerationCounter, OutboundManager};
+use crate::tproxy_inbound::{TproxyInbound, TransparentMode};
+use crate::tun_inbound::TunInbound;
 
 /// Canonical bind identity of an inbound listener used for transactional diffing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,8 +42,15 @@ pub struct ListenerSpec {
 }
 
 impl ListenerSpec {
-    /// Extract a [`ListenerSpec`] from an [`InboundConfig`] if it has a valid IP + non-zero port.
+    /// Extract a [`ListenerSpec`] from an [`InboundConfig`] if it has a valid IP + port,
+    /// or a virtual `0.0.0.0:0` spec for interface-based `TUN` inbounds.
     pub fn from_inbound(inbound: &InboundConfig) -> Option<Self> {
+        if matches!(inbound.settings, InboundSettings::Tun { .. }) {
+            return Some(Self {
+                tag: inbound.tag.clone(),
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            });
+        }
         let ip: IpAddr = inbound.listen.parse().ok()?;
         Some(Self {
             tag: inbound.tag.clone(),
@@ -413,6 +424,7 @@ impl ZurvanEngine {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_live_inbound(
     cfg: &InboundConfig,
     spec: &ListenerSpec,
@@ -479,6 +491,57 @@ fn spawn_live_inbound(
                 handler,
             ))
         }
+        InboundSettings::Tun {
+            interface_name,
+            inet4_address,
+            inet6_address,
+            mtu,
+            auto_route,
+            strict_route,
+        } => {
+            let mut tun_cfg = TunConfig::default();
+            if let Some(name) = interface_name {
+                tun_cfg.name.clone_from(name);
+            }
+            if let Some(m) = mtu {
+                tun_cfg.mtu = *m;
+            }
+            if let Some(IpNet::V4(v4)) = inet4_address {
+                tun_cfg.inet4_address = Some(*v4);
+            }
+            if let Some(IpNet::V6(v6)) = inet6_address {
+                tun_cfg.inet6_address = Some(*v6);
+            }
+            let route_cfg = TunRouteConfig {
+                interface: tun_cfg.name.clone(),
+                auto_route: *auto_route,
+                strict_route: *strict_route,
+                ..TunRouteConfig::default()
+            };
+            Arc::new(TunInbound::new(tag.clone(), tun_cfg, route_cfg, handler))
+        }
+        InboundSettings::Tproxy { network } => {
+            let net = network.as_deref().unwrap_or("tcp,udp").to_ascii_lowercase();
+            let enable_tcp = net.contains("tcp") || net == "both" || net.is_empty();
+            let enable_udp = net.contains("udp") || net == "both" || net.is_empty();
+            Arc::new(TproxyInbound::new(
+                tag.clone(),
+                bind_addr,
+                TransparentMode::Tproxy {
+                    enable_tcp,
+                    enable_udp,
+                },
+                true,
+                handler,
+            ))
+        }
+        InboundSettings::Redirect => Arc::new(TproxyInbound::new(
+            tag.clone(),
+            bind_addr,
+            TransparentMode::Redirect,
+            false,
+            handler,
+        )),
         other => {
             return Err(ZurvanError::Other(format!(
                 "inbound '{}' ({other:?}) live listener wiring is not yet enabled",
