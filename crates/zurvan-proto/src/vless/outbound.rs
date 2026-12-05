@@ -10,7 +10,6 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tracing::warn;
 use zurvan_common::{
     BoxFuture, BoxedPacketConn, BoxedStream, Outbound, ProxyStream, Result, SessionMeta,
     ZurvanError,
@@ -23,6 +22,7 @@ use zurvan_transport::{HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connec
 
 use crate::vless::codec::{VlessAddons, VlessCommand, VlessRequest, write_vless_request};
 use crate::vless::vision::VisionStream;
+use crate::vless::xray_enc::{XrayVlessEncConfig, XrayVlessEncStream};
 
 /// TLS or REALITY security mode for [`VlessOutbound`].
 #[derive(Debug, Clone)]
@@ -67,6 +67,7 @@ pub struct VlessOutbound {
     config: VlessOutboundConfig,
     tls_client: Option<TlsClient>,
     reality_client: Option<RealityClient>,
+    xray_enc: Option<XrayVlessEncConfig>,
 }
 
 impl VlessOutbound {
@@ -119,21 +120,16 @@ impl VlessOutbound {
             }
         }
 
-        if let Some(enc) = &config.encryption
-            && !enc.is_empty()
-            && enc != "none"
-        {
-            warn!(
-                tag = %config.tag,
-                encryption = %enc,
-                "VLESS outbound has custom encryption configured; note that Xray v26 0rtt wire format requires matching server framing"
-            );
-        }
+        let xray_enc = match &config.encryption {
+            Some(enc) if !enc.is_empty() && enc != "none" => Some(XrayVlessEncConfig::parse(enc)?),
+            _ => None,
+        };
 
         Ok(Self {
             config,
             tls_client,
             reality_client,
+            xray_enc,
         })
     }
 
@@ -174,7 +170,7 @@ impl VlessOutbound {
         };
 
         // 2. Optional L7 transport layer (WS / HTTPUpgrade)
-        let mut transport_stream: BoxedStream = match &self.config.transport {
+        let transport_stream: BoxedStream = match &self.config.transport {
             VlessTransport::Raw => secured,
             VlessTransport::Ws { path, host } => {
                 let ws_cfg = WsConfig {
@@ -192,6 +188,13 @@ impl VlessOutbound {
                 };
                 Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
             }
+        };
+
+        // 2b. Optional Xray-core VLESS Encryption (`mlkem768x25519plus`) layer
+        let mut transport_stream: BoxedStream = if let Some(enc_cfg) = &self.xray_enc {
+            Box::new(XrayVlessEncStream::connect(transport_stream, enc_cfg).await?)
+        } else {
+            transport_stream
         };
 
         // 3. Send VLESS v0 request header

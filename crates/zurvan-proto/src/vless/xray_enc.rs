@@ -1,0 +1,729 @@
+//! Wire-compatible Xray-core v26 VLESS Encryption (`mlkem768x25519plus`) client.
+//!
+//! Matches `XTLS/Xray-core/proxy/vless/encryption/{client.go, common.go}` byte-for-byte:
+//! - BLAKE3 `derive_key` with arbitrary raw context bytes (`DERIVE_KEY_CONTEXT` + `DERIVE_KEY_MATERIAL`)
+//! - AES-256-GCM record framing with TLS-like 5-byte headers (`[23, 3, 3, len_hi, len_lo]`) as AAD
+//! - Hybrid ML-KEM-768 + X25519 PFS handshake (`native` appearance)
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use bytes::BytesMut;
+use rand::RngCore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use zurvan_common::{ProxyStream, Result, ZurvanError};
+use zurvan_crypto::{AeadAlgorithm, AeadCipher, MlKem768Keypair, X25519Keypair};
+
+const MAX_NONCE: [u8; 12] = [0xFF; 12];
+const MAX_WRITE_CHUNK: usize = 8192;
+
+/// Server relay key in a parsed Xray `mlkem768x25519plus` client config.
+#[derive(Debug, Clone)]
+pub enum XrayRelayKey {
+    X25519([u8; 32]),
+    MlKem768(Vec<u8>),
+}
+
+/// Parsed Xray-core `mlkem768x25519plus` client encryption config.
+#[derive(Debug, Clone)]
+pub struct XrayVlessEncConfig {
+    pub xor_mode: u8,
+    pub allow_0rtt: bool,
+    pub keys: Vec<XrayRelayKey>,
+}
+
+impl XrayVlessEncConfig {
+    /// Parse an Xray-core VLESS `encryption` string, e.g.:
+    /// `mlkem768x25519plus.native.0rtt.<b64url_key>`
+    pub fn parse(spec: &str) -> Result<Self> {
+        let parts: Vec<&str> = spec.trim().split('.').collect();
+        if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+            return Err(ZurvanError::Protocol(format!(
+                "unsupported VLESS encryption format: '{spec}'"
+            )));
+        }
+        let xor_mode = match parts[1] {
+            "native" => 0,
+            "xorpub" => 1,
+            "random" => 2,
+            other => {
+                return Err(ZurvanError::Protocol(format!(
+                    "unsupported VLESS encryption appearance: '{other}'"
+                )));
+            }
+        };
+        if xor_mode != 0 {
+            return Err(ZurvanError::Protocol(format!(
+                "Xray VLESS encryption mode '{}' is not yet enabled (currently supports 'native')",
+                parts[1]
+            )));
+        }
+        let allow_0rtt = parts[2] == "0rtt";
+        let mut keys = Vec::new();
+        for &part in &parts[3..] {
+            // Skip optional padding specs like `100-111-1111` (all digits + hyphens)
+            if part.contains('-') && part.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                continue;
+            }
+            let decoded = URL_SAFE_NO_PAD
+                .decode(part)
+                .or_else(|_| URL_SAFE.decode(part))
+                .or_else(|_| STANDARD.decode(part))
+                .map_err(|e| {
+                    ZurvanError::Protocol(format!("invalid base64 key in VLESS encryption: {e}"))
+                })?;
+            match decoded.len() {
+                32 => {
+                    let mut arr = [0_u8; 32];
+                    arr.copy_from_slice(&decoded);
+                    keys.push(XrayRelayKey::X25519(arr));
+                }
+                1184 => keys.push(XrayRelayKey::MlKem768(decoded)),
+                other => {
+                    return Err(ZurvanError::Protocol(format!(
+                        "unexpected VLESS encryption key length: {other} bytes (expected 32 or 1184)"
+                    )));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Err(ZurvanError::Protocol(
+                "VLESS encryption config contains no server public keys".to_owned(),
+            ));
+        }
+        Ok(Self {
+            xor_mode,
+            allow_0rtt,
+            keys,
+        })
+    }
+}
+
+struct XrayAead {
+    cipher: AeadCipher,
+    nonce: [u8; 12],
+}
+
+impl std::fmt::Debug for XrayAead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XrayAead").finish_non_exhaustive()
+    }
+}
+
+impl XrayAead {
+    fn new(ctx: &[u8], key: &[u8]) -> Result<Self> {
+        let derived = blake3_derive_key_raw(ctx, key);
+        let cipher = AeadCipher::new(AeadAlgorithm::Aes256Gcm, &derived)?;
+        Ok(Self {
+            cipher,
+            nonce: [0_u8; 12],
+        })
+    }
+
+    fn inc_nonce(&mut self) -> [u8; 12] {
+        for i in (0..12).rev() {
+            self.nonce[i] = self.nonce[i].wrapping_add(1);
+            if self.nonce[i] != 0 {
+                break;
+            }
+        }
+        self.nonce
+    }
+
+    fn seal(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let n = self.inc_nonce();
+        let mut buf = Vec::with_capacity(plaintext.len() + 16);
+        buf.extend_from_slice(plaintext);
+        self.cipher.encrypt_in_place(&n, aad, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn open(&mut self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let n = self.inc_nonce();
+        let mut buf = ciphertext.to_vec();
+        self.cipher.decrypt_in_place(&n, aad, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn open_with_nonce(&self, nonce: &[u8; 12], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = ciphertext.to_vec();
+        self.cipher.decrypt_in_place(nonce, aad, &mut buf)?;
+        Ok(buf)
+    }
+}
+
+#[derive(Debug)]
+enum ReadPhase {
+    PeerPadding {
+        buf: Vec<u8>,
+        pos: usize,
+    },
+    Header {
+        hdr: [u8; 5],
+        pos: usize,
+    },
+    Body {
+        hdr: [u8; 5],
+        buf: Vec<u8>,
+        pos: usize,
+    },
+}
+
+/// Xray-core wire-compatible `mlkem768x25519plus` encrypted stream.
+#[derive(Debug)]
+pub struct XrayVlessEncStream<S> {
+    inner: S,
+    write_aead: XrayAead,
+    read_aead: XrayAead,
+    read_phase: ReadPhase,
+    plain_read_buf: BytesMut,
+    wire_write_buf: BytesMut,
+    pending_write_plain: usize,
+}
+
+impl<S: ProxyStream> XrayVlessEncStream<S> {
+    /// Perform the Xray-core 1-RTT `mlkem768x25519plus` client handshake over `stream`.
+    #[allow(clippy::too_many_lines)]
+    pub async fn connect(mut stream: S, config: &XrayVlessEncConfig) -> Result<Self> {
+        if config.keys.len() != 1 {
+            return Err(ZurvanError::Protocol(
+                "multi-relay Xray VLESS encryption keys are not yet supported".to_owned(),
+            ));
+        }
+
+        let mut iv = [0_u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut iv);
+
+        let (relay_bytes, nfs_key): (Vec<u8>, [u8; 32]) = match &config.keys[0] {
+            XrayRelayKey::X25519(server_pub) => {
+                let kp = X25519Keypair::generate();
+                let ss = kp.diffie_hellman(server_pub);
+                (kp.public_bytes().to_vec(), *ss.as_bytes())
+            }
+            XrayRelayKey::MlKem768(server_ek) => {
+                let (ct, ss) = MlKem768Keypair::encapsulate(server_ek)?;
+                (ct, *ss.as_bytes())
+            }
+        };
+
+        let mut nfs_aead = XrayAead::new(&iv, &nfs_key)?;
+
+        // Ephemeral PFS keypair: ML-KEM-768 (1184B ek) || X25519 (32B pub)
+        let mlkem_kp = MlKem768Keypair::generate();
+        let x25519_kp = X25519Keypair::generate();
+        let mut pfs_public_key = Vec::with_capacity(1184 + 32);
+        pfs_public_key.extend_from_slice(&mlkem_kp.encapsulation_key_bytes());
+        pfs_public_key.extend_from_slice(x25519_kp.public_bytes());
+
+        let pfs_body_len: u16 = 1184 + 32 + 16; // 1232
+        let pfs_len_ct = nfs_aead.seal(&pfs_body_len.to_be_bytes(), &[])?;
+        let pfs_pub_ct = nfs_aead.seal(&pfs_public_key, &[])?;
+
+        // Client padding (>= 35 bytes total: 18B encrypted len + >= 17B encrypted body)
+        let pad_plain_len: usize = 128;
+        let pad_body_len = (pad_plain_len + 16) as u16;
+        let mut pad_plain = vec![0_u8; pad_plain_len];
+        rand::rngs::OsRng.fill_bytes(&mut pad_plain);
+        let pad_len_ct = nfs_aead.seal(&pad_body_len.to_be_bytes(), &[])?;
+        let pad_body_ct = nfs_aead.seal(&pad_plain, &[])?;
+
+        let mut client_hello = Vec::with_capacity(
+            iv.len()
+                + relay_bytes.len()
+                + pfs_len_ct.len()
+                + pfs_pub_ct.len()
+                + pad_len_ct.len()
+                + pad_body_ct.len(),
+        );
+        client_hello.extend_from_slice(&iv);
+        client_hello.extend_from_slice(&relay_bytes);
+        client_hello.extend_from_slice(&pfs_len_ct);
+        client_hello.extend_from_slice(&pfs_pub_ct);
+        client_hello.extend_from_slice(&pad_len_ct);
+        client_hello.extend_from_slice(&pad_body_ct);
+
+        stream.write_all(&client_hello).await?;
+        stream.flush().await?;
+
+        // Read server's encrypted PFS response: 1088 (ML-KEM ct) + 32 (X25519 pub) + 16 (GCM tag)
+        let mut enc_pfs_resp = vec![0_u8; 1088 + 32 + 16];
+        stream.read_exact(&mut enc_pfs_resp).await?;
+        let pfs_resp = nfs_aead.open_with_nonce(&MAX_NONCE, &enc_pfs_resp, &[])?;
+        if pfs_resp.len() != 1088 + 32 {
+            return Err(ZurvanError::Protocol(
+                "unexpected Xray PFS response length".to_owned(),
+            ));
+        }
+
+        let mlkem_ss = mlkem_kp.decapsulate(&pfs_resp[..1088])?;
+        let mut peer_x25519 = [0_u8; 32];
+        peer_x25519.copy_from_slice(&pfs_resp[1088..1120]);
+        let x25519_ss = x25519_kp.diffie_hellman(&peer_x25519);
+
+        let mut united_key = Vec::with_capacity(96);
+        united_key.extend_from_slice(mlkem_ss.as_bytes());
+        united_key.extend_from_slice(x25519_ss.as_bytes());
+        united_key.extend_from_slice(&nfs_key);
+
+        let write_aead = XrayAead::new(&pfs_public_key, &united_key)?;
+        let mut read_aead = XrayAead::new(&pfs_resp[..1120], &united_key)?;
+
+        // Read encrypted ticket (32B) and decrypt with read_aead (nonce = 1)
+        let mut enc_ticket = [0_u8; 32];
+        stream.read_exact(&mut enc_ticket).await?;
+        let _ticket_plain = read_aead.open(&enc_ticket, &[])?;
+
+        // Read encrypted peer padding length (18B) and decrypt with read_aead (nonce = 2)
+        let mut enc_pad_len = [0_u8; 18];
+        stream.read_exact(&mut enc_pad_len).await?;
+        let pad_len_plain = read_aead.open(&enc_pad_len, &[])?;
+        if pad_len_plain.len() != 2 {
+            return Err(ZurvanError::Protocol(
+                "invalid Xray peer padding length".to_owned(),
+            ));
+        }
+        let peer_pad_len = usize::from(u16::from_be_bytes([pad_len_plain[0], pad_len_plain[1]]));
+
+        let read_phase = if peer_pad_len > 0 {
+            ReadPhase::PeerPadding {
+                buf: vec![0_u8; peer_pad_len],
+                pos: 0,
+            }
+        } else {
+            ReadPhase::Header {
+                hdr: [0_u8; 5],
+                pos: 0,
+            }
+        };
+
+        Ok(Self {
+            inner: stream,
+            write_aead,
+            read_aead,
+            read_phase,
+            plain_read_buf: BytesMut::new(),
+            wire_write_buf: BytesMut::new(),
+            pending_write_plain: 0,
+        })
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for XrayVlessEncStream<S> {
+    #[allow(clippy::too_many_lines)]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if !this.plain_read_buf.is_empty() {
+                let take = this.plain_read_buf.len().min(buf.remaining());
+                let chunk = this.plain_read_buf.split_to(take);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+
+            match &mut this.read_phase {
+                ReadPhase::PeerPadding { buf: pbuf, pos } => {
+                    let mut tmp = ReadBuf::new(&mut pbuf[*pos..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            *pos += n;
+                            if *pos == pbuf.len() {
+                                let padding_ct = std::mem::take(pbuf);
+                                if let Err(e) = this.read_aead.open(&padding_ct, &[]) {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        e.to_string(),
+                                    )));
+                                }
+                                this.read_phase = ReadPhase::Header {
+                                    hdr: [0_u8; 5],
+                                    pos: 0,
+                                };
+                            }
+                        }
+                    }
+                }
+                ReadPhase::Header { hdr, pos } => {
+                    let mut tmp = ReadBuf::new(&mut hdr[*pos..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            *pos += n;
+                            if *pos == 5 {
+                                let h = *hdr;
+                                let len = usize::from(u16::from_be_bytes([h[3], h[4]]));
+                                if h[0] != 23
+                                    || h[1] != 3
+                                    || h[2] != 3
+                                    || !(17..=16640).contains(&len)
+                                {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!("invalid Xray VLESS record header: {h:?}"),
+                                    )));
+                                }
+                                this.read_phase = ReadPhase::Body {
+                                    hdr: h,
+                                    buf: vec![0_u8; len],
+                                    pos: 0,
+                                };
+                            }
+                        }
+                    }
+                }
+                ReadPhase::Body {
+                    hdr,
+                    buf: body_buf,
+                    pos,
+                } => {
+                    let mut tmp = ReadBuf::new(&mut body_buf[*pos..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated Xray VLESS encrypted record",
+                                )));
+                            }
+                            *pos += n;
+                            if *pos == body_buf.len() {
+                                let h = *hdr;
+                                let body_ct = std::mem::take(body_buf);
+                                let plain = match this.read_aead.open(&body_ct, &h) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            e.to_string(),
+                                        )));
+                                    }
+                                };
+                                this.plain_read_buf.extend_from_slice(&plain);
+                                this.read_phase = ReadPhase::Header {
+                                    hdr: [0_u8; 5],
+                                    pos: 0,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for XrayVlessEncStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if this.wire_write_buf.is_empty() {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let chunk_len = buf.len().min(MAX_WRITE_CHUNK);
+            let rec_len = (chunk_len + 16) as u16;
+            let hdr = [23_u8, 3, 3, (rec_len >> 8) as u8, rec_len as u8];
+            let ct = match this.write_aead.seal(&buf[..chunk_len], &hdr) {
+                Ok(c) => c,
+                Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+            };
+            this.wire_write_buf.reserve(5 + ct.len());
+            this.wire_write_buf.extend_from_slice(&hdr);
+            this.wire_write_buf.extend_from_slice(&ct);
+            this.pending_write_plain = chunk_len;
+        }
+
+        while !this.wire_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.wire_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on XrayVlessEncStream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.wire_write_buf.split_to(n);
+                }
+            }
+        }
+
+        let written = this.pending_write_plain;
+        this.pending_write_plain = 0;
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: ProxyStream> ProxyStream for XrayVlessEncStream<S> {}
+
+// ---------------------------------------------------------------------------
+// Pure-safe BLAKE3 `derive_key` accepting arbitrary non-UTF-8 raw context bytes
+// (matches Go's `lukechampine.com/blake3.DeriveKey(out, string(rawBytes), key)`).
+// ---------------------------------------------------------------------------
+
+const B3_IV: [u32; 8] = [
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
+];
+
+const B3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const FLAG_CHUNK_START: u32 = 1 << 0;
+const FLAG_CHUNK_END: u32 = 1 << 1;
+const FLAG_PARENT: u32 = 1 << 2;
+const FLAG_ROOT: u32 = 1 << 3;
+const FLAG_DERIVE_KEY_CONTEXT: u32 = 1 << 5;
+const FLAG_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
+
+/// BLAKE3 `derive_key` accepting arbitrary raw (potentially non-UTF-8) context bytes.
+pub fn blake3_derive_key_raw(context: &[u8], key_material: &[u8]) -> [u8; 32] {
+    let ctx_key_bytes = b3_hash_with_flags(B3_IV, context, FLAG_DERIVE_KEY_CONTEXT);
+    let mut ctx_key_words = [0_u32; 8];
+    let (chunks, _) = ctx_key_bytes.as_chunks::<4>();
+    for (w, &chunk) in ctx_key_words.iter_mut().zip(chunks) {
+        *w = u32::from_le_bytes(chunk);
+    }
+    b3_hash_with_flags(ctx_key_words, key_material, FLAG_DERIVE_KEY_MATERIAL)
+}
+
+fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(state, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(state, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(state, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(state, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(state, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(state, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(state, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(state, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn b3_compress(
+    cv: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut state = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        B3_IV[0],
+        B3_IV[1],
+        B3_IV[2],
+        B3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    let mut m = *block_words;
+    for r in 0..7 {
+        b3_round(&mut state, &m);
+        if r < 6 {
+            let mut permuted = [0_u32; 16];
+            for i in 0..16 {
+                permuted[i] = m[B3_MSG_PERM[i]];
+            }
+            m = permuted;
+        }
+    }
+    for i in 0..8 {
+        state[i] ^= state[i + 8];
+        state[i + 8] ^= cv[i];
+    }
+    state
+}
+
+fn b3_first_8(out: [u32; 16]) -> [u32; 8] {
+    [
+        out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+    ]
+}
+
+fn b3_words_from_block(block: &[u8]) -> [u32; 16] {
+    let mut padded = [0_u8; 64];
+    padded[..block.len()].copy_from_slice(block);
+    let mut words = [0_u32; 16];
+    let (chunks, _) = padded.as_chunks::<4>();
+    for (w, &c) in words.iter_mut().zip(chunks) {
+        *w = u32::from_le_bytes(c);
+    }
+    words
+}
+
+fn b3_chunk_cv(
+    key: [u32; 8],
+    chunk: &[u8],
+    chunk_counter: u64,
+    base_flags: u32,
+    is_root: bool,
+) -> [u32; 8] {
+    let mut cv = key;
+    if chunk.is_empty() {
+        let mut flags = base_flags | FLAG_CHUNK_START | FLAG_CHUNK_END;
+        if is_root {
+            flags |= FLAG_ROOT;
+        }
+        return b3_first_8(b3_compress(&cv, &[0_u32; 16], chunk_counter, 0, flags));
+    }
+    let blocks: Vec<&[u8]> = chunk.chunks(64).collect();
+    for (idx, block) in blocks.iter().enumerate() {
+        let mut flags = base_flags;
+        if idx == 0 {
+            flags |= FLAG_CHUNK_START;
+        }
+        if idx + 1 == blocks.len() {
+            flags |= FLAG_CHUNK_END;
+            if is_root {
+                flags |= FLAG_ROOT;
+            }
+        }
+        let words = b3_words_from_block(block);
+        cv = b3_first_8(b3_compress(
+            &cv,
+            &words,
+            chunk_counter,
+            block.len() as u32,
+            flags,
+        ));
+    }
+    cv
+}
+
+fn b3_parent_cv(
+    left: [u32; 8],
+    right: [u32; 8],
+    key: [u32; 8],
+    base_flags: u32,
+    is_root: bool,
+) -> [u32; 8] {
+    let mut words = [0_u32; 16];
+    words[..8].copy_from_slice(&left);
+    words[8..].copy_from_slice(&right);
+    let mut flags = base_flags | FLAG_PARENT;
+    if is_root {
+        flags |= FLAG_ROOT;
+    }
+    b3_first_8(b3_compress(&key, &words, 0, 64, flags))
+}
+
+fn b3_hash_with_flags(key: [u32; 8], input: &[u8], base_flags: u32) -> [u8; 32] {
+    let final_cv = if input.len() <= 1024 {
+        b3_chunk_cv(key, input, 0, base_flags, true)
+    } else {
+        let mut cv_stack: Vec<[u32; 8]> = Vec::new();
+        let chunks: Vec<&[u8]> = input.chunks(1024).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let mut new_cv = b3_chunk_cv(key, chunk, idx as u64, base_flags, false);
+            let mut total_chunks = (idx + 1) as u64;
+            if idx + 1 < chunks.len() {
+                while (total_chunks & 1) == 0 {
+                    if let Some(left) = cv_stack.pop() {
+                        new_cv = b3_parent_cv(left, new_cv, key, base_flags, false);
+                    }
+                    total_chunks >>= 1;
+                }
+            }
+            cv_stack.push(new_cv);
+        }
+        while cv_stack.len() > 1 {
+            let right = cv_stack.pop().unwrap_or([0; 8]);
+            let left = cv_stack.pop().unwrap_or([0; 8]);
+            let is_root = cv_stack.is_empty();
+            cv_stack.push(b3_parent_cv(left, right, key, base_flags, is_root));
+        }
+        cv_stack.pop().unwrap_or([0; 8])
+    };
+
+    let mut out = [0_u8; 32];
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    for (chunk, word) in out_chunks.iter_mut().zip(final_cv.iter()) {
+        *chunk = word.to_le_bytes();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake3_derive_key_raw_matches_official_crate_short_and_multichunk() {
+        let short_ctx = "zurvan-test-context";
+        let key = b"super-secret-united-key-material-0123456789";
+        assert_eq!(
+            blake3_derive_key_raw(short_ctx.as_bytes(), key),
+            zurvan_crypto::blake3_derive_key(short_ctx, key)
+        );
+
+        // Multi-chunk context (1216 bytes, exact size of Xray pfsPublicKey!)
+        let long_ctx = "A".repeat(1216);
+        assert_eq!(
+            blake3_derive_key_raw(long_ctx.as_bytes(), key),
+            zurvan_crypto::blake3_derive_key(&long_ctx, key)
+        );
+    }
+
+    #[test]
+    fn parses_real_world_xray_mlkem768x25519plus_string() {
+        let spec = "mlkem768x25519plus.native.0rtt.MzHz6zah_WN5IXz6x0TzeurCF9Bw81GLi69h9wzH_DA";
+        let cfg = XrayVlessEncConfig::parse(spec).unwrap();
+        assert_eq!(cfg.xor_mode, 0);
+        assert!(cfg.allow_0rtt);
+        assert_eq!(cfg.keys.len(), 1);
+    }
+}

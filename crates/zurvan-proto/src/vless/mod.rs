@@ -5,6 +5,7 @@ pub mod codec;
 pub mod encryption;
 pub mod outbound;
 pub mod vision;
+pub mod xray_enc;
 
 pub use codec::{
     VLESS_VERSION, VlessAddons, VlessCommand, VlessRequest, VlessResponse, VlessUserTable,
@@ -17,3 +18,4 @@ pub use outbound::{
     VlessClientStream, VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessTransport,
 };
 pub use vision::{FLOW_XTLS_RPRX_VISION, VisionStream, validate_vision_transport};
+pub use xray_enc::{XrayRelayKey, XrayVlessEncConfig, XrayVlessEncStream, blake3_derive_key_raw};
