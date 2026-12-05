@@ -5,14 +5,13 @@
 </p>
 
 <p align="center">
-  Clean-slate, memory-safe, ultra-fast universal proxy core in Rust with post-quantum TLS, REALITY, XHTTP, Hysteria 2, TUIC v5, and zero-copy routing.
+  Clean-slate, memory-safe, cross-platform universal proxy core in Rust for Linux, Windows, macOS, and Android — with post-quantum TLS, REALITY, XHTTP, Hysteria 2, TUIC v5, and zero-copy routing.
 </p>
 
 <p align="center">
   <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.0-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.0"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024-000000?style=for-the-badge&logo=rust" alt="Rust Edition 2024"></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/unsafe-forbid%20(core)-00b894?style=for-the-badge" alt="Memory Safe"></a>
-  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/steady--state%20allocs-0-0984e3?style=for-the-badge" alt="Zero Steady-State Allocations"></a>
+  <a href="https://github.com/ZethRise/Zurvan/releases"><img src="https://img.shields.io/github/downloads/ZethRise/Zurvan/total?style=for-the-badge&color=00b894" alt="Downloads"></a>
+  <a href="https://github.com/ZethRise/Zurvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Zurvan?style=for-the-badge&color=0984e3" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-6c5ce7?style=for-the-badge" alt="MPL-2.0 License"></a>
 </p>
 
@@ -20,37 +19,37 @@
 
 ## What Zurvan does
 
-Zurvan unifies client, gateway, and server proxying in a single memory-safe binary. It combines a thread-local zero-allocation relay engine with Linux kernel offloads (`splice`, kTLS, `io_uring`), memory-mapped zero-copy `.zrs` rule-sets, browser-accurate TLS/H2 fingerprint impersonation, and wait-free `arc-swap` hot reloads.
+Zurvan unifies client, gateway, and server proxying across **Linux, Windows, macOS, and Android** in a single memory-safe binary (and mobile `libzurvan.so` SDK). It combines a thread-local zero-allocation relay engine with native OS TUN & System Proxy drivers, Linux kernel offloads (`splice`, kTLS, `io_uring`), memory-mapped zero-copy `.zrs` rule-sets, browser-accurate TLS/H2 fingerprint impersonation, and wait-free `arc-swap` hot reloads.
 
 ```text
-Clients / TUN / TPROXY / SOCKS5 / HTTP / Mixed
-                     │
-                     ▼
-     Sniffer (TLS / QUIC Initial / HTTP / DNS)
-                     │
-                     ▼
-    Zero-Copy Router (mmap .zrs + Prefix/Domain Tries)
-                     │
-                     ▼
-   Outbound Groups (Selector / URLTest / Fallback / LB)
-                     │
-                     ▼
-  Protocols & Transports (VLESS+REALITY / XHTTP / Hy2 / TUIC / WG)
-                     │
-                     ▼
-    Zero-Alloc Slab Relay & Linux splice(2) Fast Path
+Clients / TUN (Linux · Wintun · utun · VpnService) / TPROXY / SOCKS5 / HTTP / Mixed
+                                     │
+                                     ▼
+          Sniffer (TLS / QUIC Initial / HTTP / DNS / SSH / RDP / STUN / DTLS)
+                                     │
+                                     ▼
+        Zero-Copy Router (mmap .zrs + Process / Source / Wi-Fi / Domain Tries)
+                                     │
+                                     ▼
+               Outbound Groups (Selector / URLTest / Fallback / LB)
+                                     │
+                                     ▼
+   Protocols & Transports (VLESS+REALITY / XHTTP / Hy2 / TUIC / WG / ShadowTLS / SSH)
+                                     │
+                                     ▼
+        Zero-Alloc Slab Relay (epoll / IOCP / kqueue + Linux splice(2) Fast Path)
 ```
 
 ## Highlights
 
-- **Zero-Allocation Data Plane**: Thread-local bounded slab buffer pool (`4–64 KiB`), stack-pinned bidirectional relay with **0 steady-state heap allocations**, and zero-dup Linux `splice(2)` / kTLS / `io_uring` offload support.
+- **Zero-Allocation Data Plane**: Cross-platform `tokio` (`epoll` / `IOCP` / `kqueue`) runtime with a thread-local bounded slab buffer pool (`4–64 KiB`), stack-pinned bidirectional relay with **0 steady-state heap allocations**, and zero-dup Linux `splice(2)` / kTLS / `io_uring` offload support.
 - **Post-Quantum & Anti-DPI TLS**: Pure-Rust Chrome 131+ uTLS 1.3 (`X25519MLKEM768` + GREASE + ECH GREASE + ALPS + PSK session resumption), `rustls` + `aws-lc-rs` hardware-accelerated AEAD, ECH, browser JA3/JA4/Akamai H2 profiles, and probe-proof **REALITY** with transparent camouflage fallback.
 - **Complete Protocol Matrix**:
-  - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus` (0-RTT), anti-leak XHTTP, AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), VMess AEAD, WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, Tunnel, and Mixed.
-  - **UDP, QUIC & VPN**: Live UDP relay across VLESS, Trojan, and Shadowsocks; `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
-- **Zero-Copy Routing & Split-DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`), native Xray `.dat` (GeoSite/GeoIP), sing-box `.srs`, and Clash/Mihomo YAML importers, RFC 9001 QUIC Initial SNI sniffer, live split-DNS (`DoH`/`UDP`/`TCP`/`FakeIP`) with `moka` SWR cache, and lock-free persistent FakeIP pool.
-- **TUN, TPROXY & Zero-Downtime Reloads**: Full native TUN on **Linux** (`/dev/net/tun` + `ip -batch`), **Windows** (**Wintun** 4 MiB ring + IP Helper API), and **macOS** (native Darwin **`utun`** + `ifconfig`/`route`/`networksetup`) with RAII route/DNS rollback, OS System Proxy (Windows WinINet, macOS dynamic `networksetup`, GNOME, KDE), per-application process routing (Linux `/proc`, Windows IP Helper, macOS `libproc`), Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
-- **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`--features mobile` tuned for iOS 50 MB ceiling), and `zurvan-lite` embedded builds.
+  - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus` (0-RTT), anti-leak XHTTP, AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), VMess AEAD (inbound & outbound), ShadowTLS v3, SSH, WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, server-side CDN transport termination, `sing-mux` v1 (`smux`/`yamux`/`h2mux`), SOCKS5, HTTP/1.1, Tunnel, and Mixed.
+  - **UDP, QUIC & VPN**: Live UDP relay across VLESS (including Xray `XUDP` GlobalID), Trojan, and Shadowsocks; `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard (inbound & outbound) / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
+- **Zero-Copy Routing & Split-DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`) with remote auto-refresh, native Xray `.dat` (GeoSite/GeoIP), sing-box `.srs`, and Clash/Mihomo YAML importers, multi-protocol sniffer (TLS, RFC 9001 QUIC Initial, HTTP, DNS, SSH, RDP, STUN, DTLS, BitTorrent), source IP/port & Wi-Fi SSID/BSSID rules, live split-DNS (`DoH`/`DoT`/`DoQ`/`DoH3`/`UDP`/`TCP`/`FakeIP`) with per-server `detour` proxy routing and `moka` SWR cache, and lock-free persistent FakeIP pool.
+- **Cross-Platform TUN, TPROXY & Zero-Downtime Reloads**: Full native TUN on **Linux** (`/dev/net/tun` + `ip -batch`), **Windows** (**Wintun** 4 MiB ring + IP Helper API), **macOS** (native Darwin **`utun`** + `ifconfig`/`route`/`networksetup`), and **Android** (zero-root **`VpnService` FD handoff** + automatic `protect(fd)`) backed by a userspace L3→L4 stack with TCP out-of-order reassembly/retransmission, UDP, and ICMPv4/v6 echo; RAII route/DNS rollback; OS System Proxy (Windows WinINet, macOS dynamic `networksetup`, GNOME, KDE); per-application process routing (Linux `/proc`, Windows IP Helper, macOS `libproc`, Android `ProcessLookupHook`/`/proc` UID); Linux `TPROXY`/`REDIRECT` + auto-`nftables`; outbound `detour` chaining; circuit breakers; and `arc-swap` transactional hot reload (`SIGHUP` / API / FFI) with 0 dropped active sessions plus Windows `SetConsoleCtrlHandler` graceful shutdown.
+- **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`libzurvan.so`, `zurvan.h`, Kotlin `ZurvanCore`/`ZurvanVpnService`, `--features mobile` `< 25 MB` RSS profile tuned for Android and the iOS 50 MB `NEPacketTunnelProvider` ceiling), and `zurvan-lite` embedded builds.
 
 ## Cross-Platform Support
 
@@ -87,7 +86,7 @@ cargo build --profile embedded -p zurvan-cli --no-default-features --features li
 ### Everyday CLI commands
 
 ```bash
-# Inspect host kernel capabilities (splice, kTLS, io_uring, BBR, TUN, IPv6, HW crypto)
+# Inspect host capabilities (Linux splice/kTLS/io_uring/BBR, Windows Wintun/UAC/WinINet, macOS utun/SystemProxy, Android VpnService, IPv6, HW crypto)
 ./target/release/zurvan doctor
 
 # Generate credentials (UUID, X25519, WireGuard, REALITY shortId, ML-KEM-768, SS-2022 PSK)
@@ -188,7 +187,7 @@ Hardware-independent footprint and runtime invariants verified on Linux `x86_64`
 
 | Metric | **Zurvan `0.1.0`** (Rust) | **Xray `26.12.1`** (Go 1.27) | **sing-box `1.14.7`** (Go 1.26, full tags) |
 | --- | ---: | ---: | ---: |
-| **Release binary size** | **12.72 MiB** | 34.44 MiB (2.7×) | 78.09 MiB (6.1×) |
+| **Release binary size** | **13.03 MiB** | 34.44 MiB (2.6×) | 78.09 MiB (6.0×) |
 | **Idle memory (RSS)** | **~17 MiB** | ~32 MiB (1.9×) | ~59 MiB (3.4×) |
 | **Peak memory under load** (1 GiB + 100 conns) | **~26 MiB** | ~40 MiB (1.5×) | ~64 MiB (2.5×) |
 
@@ -209,24 +208,24 @@ Zurvan ships with built-in importers and share URI codecs (`vless://`, `hy2://`,
 | Config format | JSON | **TOML / JSON / YAML** |
 | Rule-sets | JSON / `.srs` / `.dat` | Zero-copy mmap **`.zrs`** (`compile-rules`) |
 | Config import | — | `zurvan convert -i <file> --from auto` |
-| Hot reload | Restart / partial | Wait-free **`arc-swap`** (`SIGHUP`, 0 drops) |
+| Hot reload | Restart / partial | Wait-free **`arc-swap`** (`SIGHUP` / API / FFI, 0 drops) |
 | Post-quantum TLS | Optional | **`X25519MLKEM768`** default |
-| Memory safety | Go GC | **Rust** (`forbid(unsafe_code)` core) |
+| Memory safety | Go GC | **Rust** (workspace `deny(unsafe_code)`, scoped OS FFI only) |
 
 ## Project layout
 
 ```text
 crates/zurvan-common/     Core traits, cancellation tree, connection tracker, slab pool, relay
 crates/zurvan-config/     TOML/JSON/YAML schema, validator, SecretString, compat & share URIs
-crates/zurvan-net/        Socket factory, Happy Eyeballs v2, splice/kTLS/io_uring, TPROXY/REDIRECT
+crates/zurvan-net/        Socket factory, Happy Eyeballs v2, Linux splice/kTLS/io_uring/TPROXY, Win/macOS/Android loop prevention
 crates/zurvan-crypto/     AEAD, X25519, ML-KEM-768, BLAKE3, replay filter, HW caps
 crates/zurvan-tls/        rustls/aws-lc-rs PQC TLS, ECH, JA3/JA4/H2 profiles, REALITY
-crates/zurvan-dns/        DNS router, moka SWR cache, EDNS0 ECS, persistent FakeIP pool
-crates/zurvan-route/      Protocol sniffer, trie router, zero-copy mmap .zrs rule-sets
-crates/zurvan-transport/  XHTTP, WebSocket, HTTPUpgrade, gRPC, Mux, QUIC/Brutal, FinalMask
-crates/zurvan-proto/      VLESS/Vision/PQ, AnyTLS, Trojan, SS-2022, Hy2, TUIC v5, WG/AWG, Mixed
-crates/zurvan-tun/        Cross-platform TUN abstraction, userspace L3->L4 stack, RAII routes
-crates/zurvan-core/       Outbound chaining/groups/circuit breakers, hot reload, anti-DoS
+crates/zurvan-dns/        DNS router (DoH/DoT/DoQ/DoH3/UDP/TCP + detour), moka SWR cache, EDNS0 ECS, FakeIP
+crates/zurvan-route/      Protocol sniffer (TLS/QUIC/HTTP/DNS/SSH/RDP/STUN/DTLS), cross-platform process lookup, trie router, mmap .zrs
+crates/zurvan-transport/  XHTTP, WebSocket, HTTPUpgrade, gRPC, sing-mux v1, QUIC/Brutal, FinalMask
+crates/zurvan-proto/      VLESS/Vision/PQ/XUDP, AnyTLS, Trojan, SS-2022, VMess, ShadowTLS v3, SSH, Hy2, TUIC v5, WG/AWG, Mixed
+crates/zurvan-tun/        Native TUN (Linux/Wintun/macOS utun/Android VpnService), L3->L4 TCP/UDP/ICMP stack, RAII routes & DNS
+crates/zurvan-core/       Outbound chaining/groups/circuit breakers, OS System Proxy, remote rule-set refresh, hot reload, anti-DoS
 crates/zurvan-api/        Control plane user/billing API, Clash REST/WS API, Prometheus /metrics
 crates/zurvan-ffi/        C ABI & mobile SDK (cdylib/staticlib, --features mobile, zurvan.h)
 crates/zurvan-cli/        Unified zurvan CLI binary (full & lite profiles)
