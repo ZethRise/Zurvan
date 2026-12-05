@@ -33,16 +33,15 @@ pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-/// Returns a `rustls` [`CryptoProvider`] prioritizing classical `X25519` first (with
-/// `X25519MLKEM768` still offered as fallback) so the initial TLS 1.3 `ClientHello` fits
-/// inside a single TCP MSS packet (~300 bytes) instead of splitting across two segments.
+/// Returns a `rustls` [`CryptoProvider`] using classical ECDHE groups (`X25519` primary)
+/// so the initial TLS 1.3 `ClientHello` fits inside a single TCP MSS packet (~260 bytes)
+/// and never triggers a server-side `HelloRetryRequest` for `X25519MLKEM768`.
 pub fn compact_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc::default_provider();
     provider.kx_groups = vec![
         aws_lc::kx_group::X25519,
         aws_lc::kx_group::SECP256R1,
         aws_lc::kx_group::SECP384R1,
-        aws_lc::kx_group::X25519MLKEM768,
     ];
     Arc::new(provider)
 }

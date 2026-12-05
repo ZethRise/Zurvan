@@ -22,7 +22,9 @@ use zurvan_transport::{
     httpupgrade_connect,
 };
 
-use crate::vless::codec::{VlessAddons, VlessCommand, VlessRequest, write_vless_request};
+use crate::vless::codec::{
+    VlessAddons, VlessCommand, VlessRequest, encode_vless_request, write_vless_request,
+};
 use crate::vless::vision::VisionStream;
 use crate::vless::xray_enc::{XrayVlessEncConfig, XrayVlessEncStream};
 
@@ -151,13 +153,16 @@ impl VlessOutbound {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+        let t0 = std::time::Instant::now();
         let tcp = zurvan_net::connect_tcp_host(
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
         )
         .await?;
+        let t_tcp = t0.elapsed();
         let base_io: BoxedStream = if let Some(frag_cfg) = zurvan_transport::default_tcp_fragment()
         {
             Box::new(zurvan_transport::FragmentedStream::new(tcp, frag_cfg))
@@ -188,6 +193,7 @@ impl VlessOutbound {
                 client.connect(base_io).await?
             }
         };
+        let t_tls = t0.elapsed();
 
         // 2. Optional L7 transport layer (WS / HTTPUpgrade)
         let transport_stream: BoxedStream = match &self.config.transport {
@@ -225,8 +231,11 @@ impl VlessOutbound {
         } else {
             transport_stream
         };
+        let t_enc = t0.elapsed();
 
-        // 3. Send VLESS v0 request header
+        // 3. Build VLESS v0 request header (coalesced onto the first payload write for
+        // non-Vision streams so 0-RTT ClientHello + VLESS header + first HTTP/TLS flight
+        // go out in a single encrypted packet, matching Xray-core's prewrite behavior).
         let flow = self.config.flow.clone().unwrap_or_default();
         let req = VlessRequest {
             uuid: self.config.uuid,
@@ -237,14 +246,25 @@ impl VlessOutbound {
             command: VlessCommand::Tcp,
             destination: Some(meta.destination.clone()),
         };
-        write_vless_request(&mut transport_stream, &req).await?;
+        tracing::debug!(
+            tcp_ms = t_tcp.as_millis(),
+            tls_ms = t_tls.saturating_sub(t_tcp).as_millis(),
+            enc_ms = t_enc.saturating_sub(t_tls).as_millis(),
+            total_dial_ms = t0.elapsed().as_millis(),
+            "VLESS dial_tcp timings"
+        );
 
         // 4. Wrap with lazy VLESS response header stripper (and optional Vision)
-        let vless_stream = VlessClientStream::new(transport_stream);
         if flow == "xtls-rprx-vision" {
+            write_vless_request(&mut transport_stream, &req).await?;
+            let vless_stream = VlessClientStream::new(transport_stream);
             Ok(Box::new(VisionStream::new(vless_stream, self.config.uuid)))
         } else {
-            Ok(Box::new(vless_stream))
+            let req_bytes = encode_vless_request(&req)?;
+            Ok(Box::new(VlessClientStream::with_pending_header(
+                transport_stream,
+                req_bytes,
+            )))
         }
     }
 }
@@ -278,11 +298,16 @@ enum RespHeaderState {
 }
 
 /// Client-side VLESS stream that lazily strips the server's `[0x00, addons_len, ...]`
-/// response header on the first read without blocking `dial_tcp`.
+/// response header on the first read and optionally coalesces the VLESS request header
+/// onto the first payload write.
 #[derive(Debug)]
 pub struct VlessClientStream<S> {
     inner: S,
     state: RespHeaderState,
+    pending_req: Option<Vec<u8>>,
+    coalesce_buf: Vec<u8>,
+    coalesce_pos: usize,
+    coalesce_payload_len: usize,
 }
 
 impl<S> VlessClientStream<S> {
@@ -294,6 +319,26 @@ impl<S> VlessClientStream<S> {
                 buf: [0; 2],
                 read: 0,
             },
+            pending_req: None,
+            coalesce_buf: Vec::new(),
+            coalesce_pos: 0,
+            coalesce_payload_len: 0,
+        }
+    }
+
+    /// Wraps `inner` with an unsent VLESS request header that will be coalesced onto the
+    /// first `poll_write` payload (or flushed if `poll_flush` is called first).
+    pub const fn with_pending_header(inner: S, req_header: Vec<u8>) -> Self {
+        Self {
+            inner,
+            state: RespHeaderState::HeaderPrefix {
+                buf: [0; 2],
+                read: 0,
+            },
+            pending_req: Some(req_header),
+            coalesce_buf: Vec::new(),
+            coalesce_pos: 0,
+            coalesce_payload_len: 0,
         }
     }
 }
@@ -370,11 +415,64 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = &mut *self;
+        if let Some(hdr) = this.pending_req.take() {
+            this.coalesce_buf.clear();
+            this.coalesce_buf.reserve(hdr.len() + buf.len());
+            this.coalesce_buf.extend_from_slice(&hdr);
+            this.coalesce_buf.extend_from_slice(buf);
+            this.coalesce_pos = 0;
+            this.coalesce_payload_len = buf.len();
+        }
+        if !this.coalesce_buf.is_empty() {
+            while this.coalesce_pos < this.coalesce_buf.len() {
+                match Pin::new(&mut this.inner)
+                    .poll_write(cx, &this.coalesce_buf[this.coalesce_pos..])
+                {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero flushing VLESS request header",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.coalesce_pos += n,
+                }
+            }
+            this.coalesce_buf.clear();
+            this.coalesce_pos = 0;
+            let reported = this.coalesce_payload_len;
+            this.coalesce_payload_len = 0;
+            return Poll::Ready(Ok(reported));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if let Some(hdr) = this.pending_req.take() {
+            this.coalesce_buf = hdr;
+            this.coalesce_pos = 0;
+            this.coalesce_payload_len = 0;
+        }
+        while this.coalesce_pos < this.coalesce_buf.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf[this.coalesce_pos..])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing VLESS request header",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.coalesce_pos += n,
+            }
+        }
+        this.coalesce_buf.clear();
+        this.coalesce_pos = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

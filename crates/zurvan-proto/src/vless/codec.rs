@@ -112,11 +112,8 @@ pub struct VlessResponse {
     pub addons: VlessAddons,
 }
 
-/// Encodes and writes a VLESS v0 request header to `writer`.
-pub async fn write_vless_request<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    req: &VlessRequest,
-) -> Result<()> {
+/// Encodes a VLESS v0 request header into a contiguous byte vector.
+pub fn encode_vless_request(req: &VlessRequest) -> Result<Vec<u8>> {
     let addons_bytes = req.addons.encode();
     let addons_len = u8::try_from(addons_bytes.len())
         .map_err(|_| ZurvanError::Protocol("VLESS addons exceed 255 bytes".to_owned()))?;
@@ -153,6 +150,15 @@ pub async fn write_vless_request<W: AsyncWrite + Unpin>(
         }
     }
 
+    Ok(buf)
+}
+
+/// Encodes and writes a VLESS v0 request header to `writer`.
+pub async fn write_vless_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    req: &VlessRequest,
+) -> Result<()> {
+    let buf = encode_vless_request(req)?;
     writer.write_all(&buf).await?;
     Ok(())
 }
