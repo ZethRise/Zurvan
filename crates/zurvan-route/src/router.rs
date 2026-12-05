@@ -27,11 +27,24 @@ pub struct RouteContext<'a> {
     pub process_uid: Option<u32>,
 }
 
+/// Terminal action produced by [`Router::route`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RouteActionKind {
+    /// Forward traffic to [`RouteDecision::outbound`].
+    #[default]
+    Route,
+    /// Immediately reject the connection (TCP RST / error).
+    Reject,
+    /// Silently drop the connection.
+    RejectDrop,
+}
+
 /// Result of routing a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteDecision {
     pub outbound: Arc<str>,
     pub matched_rule: Option<Arc<str>>,
+    pub action: RouteActionKind,
 }
 
 /// Declarative rule specification compiled into a high-speed [`CompiledRule`].
@@ -39,6 +52,8 @@ pub struct RouteDecision {
 pub struct RuleSpec {
     pub name: Option<String>,
     pub outbound: String,
+    pub action: RouteActionKind,
+    pub sub_rule: Option<String>,
     pub inbounds: Vec<String>,
     pub networks: Vec<Network>,
     pub protocols: Vec<String>,
@@ -59,6 +74,8 @@ pub struct RuleSpec {
 pub struct CompiledRule {
     name: Option<Arc<str>>,
     outbound: Arc<str>,
+    action: RouteActionKind,
+    sub_rule: Option<String>,
     inbounds: Vec<String>,
     networks: Vec<Network>,
     protocols: Vec<String>,
@@ -137,6 +154,8 @@ impl CompiledRule {
         Ok(Self {
             name: spec.name.map(Arc::from),
             outbound: Arc::from(spec.outbound),
+            action: spec.action,
+            sub_rule: spec.sub_rule,
             inbounds: spec.inbounds,
             networks: spec.networks,
             protocols: spec.protocols,
@@ -279,40 +298,84 @@ impl CompiledRule {
     }
 }
 
-/// High-speed compiled routing engine.
+/// High-speed compiled routing engine supporting nested `sub_rules` and rule actions.
 #[derive(Debug)]
 pub struct Router {
     rules: Vec<CompiledRule>,
+    sub_rules: std::collections::BTreeMap<String, Vec<CompiledRule>>,
     final_outbound: Arc<str>,
 }
 
 impl Router {
     /// Compiles `specs` into an immutable [`Router`] with `final_outbound` fallback.
     pub fn new(specs: Vec<RuleSpec>, final_outbound: impl Into<Arc<str>>) -> Result<Self> {
+        Self::with_sub_rules(specs, std::collections::BTreeMap::new(), final_outbound)
+    }
+
+    /// Compiles top-level `specs` and named nested `sub_rule_specs` into an immutable [`Router`].
+    pub fn with_sub_rules(
+        specs: Vec<RuleSpec>,
+        sub_rule_specs: std::collections::BTreeMap<String, Vec<RuleSpec>>,
+        final_outbound: impl Into<Arc<str>>,
+    ) -> Result<Self> {
         let mut rules = Vec::with_capacity(specs.len());
         for spec in specs {
             rules.push(CompiledRule::compile(spec)?);
         }
+        let mut sub_rules = std::collections::BTreeMap::new();
+        for (name, sub_specs) in sub_rule_specs {
+            let mut compiled = Vec::with_capacity(sub_specs.len());
+            for spec in sub_specs {
+                compiled.push(CompiledRule::compile(spec)?);
+            }
+            sub_rules.insert(name, compiled);
+        }
         Ok(Self {
             rules,
+            sub_rules,
             final_outbound: final_outbound.into(),
         })
     }
 
-    /// Evaluates `ctx` against all rules in order, returning the matched outbound tag.
+    /// Evaluates `ctx` against all rules (and any matched `sub_rule` blocks) in order.
     #[inline]
     pub fn route(&self, ctx: &RouteContext<'_>) -> RouteDecision {
-        for rule in &self.rules {
-            if rule.matches(ctx) {
-                return RouteDecision {
-                    outbound: Arc::clone(&rule.outbound),
-                    matched_rule: rule.name.clone(),
-                };
-            }
+        if let Some(decision) = self.eval_rules(&self.rules, ctx, 0) {
+            return decision;
         }
         RouteDecision {
             outbound: Arc::clone(&self.final_outbound),
             matched_rule: None,
+            action: RouteActionKind::Route,
         }
+    }
+
+    fn eval_rules(
+        &self,
+        rules: &[CompiledRule],
+        ctx: &RouteContext<'_>,
+        depth: u8,
+    ) -> Option<RouteDecision> {
+        const MAX_SUB_RULE_DEPTH: u8 = 8;
+        for rule in rules {
+            if !rule.matches(ctx) {
+                continue;
+            }
+            if let Some(sub_name) = &rule.sub_rule
+                && depth < MAX_SUB_RULE_DEPTH
+                && let Some(nested) = self.sub_rules.get(sub_name)
+            {
+                if let Some(sub_decision) = self.eval_rules(nested, ctx, depth + 1) {
+                    return Some(sub_decision);
+                }
+                continue;
+            }
+            return Some(RouteDecision {
+                outbound: Arc::clone(&rule.outbound),
+                matched_rule: rule.name.clone(),
+                action: rule.action,
+            });
+        }
+        None
     }
 }

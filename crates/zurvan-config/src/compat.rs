@@ -230,7 +230,7 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             rules: parse_sb_rules(route.get("rules")),
-            rule_sets: Vec::new(),
+            ..RouteConfig::default()
         };
     }
 

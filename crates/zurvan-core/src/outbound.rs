@@ -131,17 +131,17 @@ impl CircuitBreaker {
 
 /// Central registry of named outbounds, per-tag circuit breakers, and `detour` chains.
 pub struct OutboundManager {
-    outbounds: HashMap<String, Arc<dyn Outbound>>,
-    breakers: HashMap<String, Arc<CircuitBreaker>>,
-    detours: HashMap<String, String>,
+    outbounds: dashmap::DashMap<String, Arc<dyn Outbound>>,
+    breakers: dashmap::DashMap<String, Arc<CircuitBreaker>>,
+    detours: dashmap::DashMap<String, String>,
     breaker_cfg: CircuitBreakerConfig,
 }
 
 impl std::fmt::Debug for OutboundManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tags: Vec<String> = self.outbounds.iter().map(|e| e.key().clone()).collect();
         f.debug_struct("OutboundManager")
-            .field("tags", &self.outbounds.keys().collect::<Vec<_>>())
-            .field("detours", &self.detours)
+            .field("tags", &tags)
             .finish_non_exhaustive()
     }
 }
@@ -150,15 +150,20 @@ impl OutboundManager {
     /// Create an empty outbound manager with the given default circuit-breaker policy.
     pub fn new(breaker_cfg: CircuitBreakerConfig) -> Self {
         Self {
-            outbounds: HashMap::new(),
-            breakers: HashMap::new(),
-            detours: HashMap::new(),
+            outbounds: dashmap::DashMap::new(),
+            breakers: dashmap::DashMap::new(),
+            detours: dashmap::DashMap::new(),
             breaker_cfg,
         }
     }
 
     /// Register an outbound under its tag, with an optional `detour` next-hop tag.
     pub fn register(&mut self, outbound: Arc<dyn Outbound>, detour: Option<String>) {
+        self.register_shared(outbound, detour);
+    }
+
+    /// Register an outbound through a shared reference (used for 2-pass group registration).
+    pub fn register_shared(&self, outbound: Arc<dyn Outbound>, detour: Option<String>) {
         let tag = outbound.tag().to_owned();
         self.outbounds.insert(tag.clone(), outbound);
         self.breakers
@@ -170,12 +175,12 @@ impl OutboundManager {
 
     /// Look up an outbound by tag.
     pub fn get(&self, tag: &str) -> Option<Arc<dyn Outbound>> {
-        self.outbounds.get(tag).cloned()
+        self.outbounds.get(tag).map(|e| Arc::clone(e.value()))
     }
 
     /// Look up the circuit breaker for a tag.
     pub fn breaker(&self, tag: &str) -> Option<Arc<CircuitBreaker>> {
-        self.breakers.get(tag).cloned()
+        self.breakers.get(tag).map(|e| Arc::clone(e.value()))
     }
 
     /// Resolve the ordered `detour` hop chain starting at `tag`, guarding against cycles.
@@ -191,7 +196,7 @@ impl OutboundManager {
             }
             chain.push(current.clone());
             if let Some(next) = self.detours.get(&current) {
-                current = next.clone();
+                current.clone_from(next.value());
             } else {
                 return Ok(chain);
             }

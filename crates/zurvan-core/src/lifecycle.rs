@@ -16,7 +16,7 @@ use zurvan_common::{
 };
 use zurvan_config::{
     BlockMode as CfgBlockMode, Config, InboundConfig, InboundSettings, OutboundSettings,
-    TransportConfig, validate_config,
+    RouteRuleConfig, RuleAction as CfgRuleAction, TransportConfig, validate_config,
 };
 use zurvan_dns::{FakeIpPool, FakeIpPoolConfig, answer_fakeip_dns_packet};
 use zurvan_net::LinuxSpliceFastPath;
@@ -29,11 +29,17 @@ use zurvan_proto::{
     VlessTransport, VlessUserTable,
 };
 use zurvan_route::{
-    RouteContext, Router, RuleSpec, SniffConfig, lookup_process_by_socket, sniff_stream,
+    MmapRuleSet, RouteActionKind, RouteContext, Router, RuleSpec, SniffConfig,
+    lookup_process_by_socket, sniff_stream,
 };
 use zurvan_tun::{TunConfig, TunRouteConfig};
 
-use crate::outbound::{CircuitBreakerConfig, GenerationCounter, OutboundManager};
+use crate::observatory::{Observatory, ObservatoryGroupSpec};
+use crate::outbound::{
+    CircuitBreakerConfig, FallbackOutbound, GenerationCounter, LoadBalanceOutbound,
+    LoadBalanceStrategy, OutboundManager, SelectorOutbound, UrlTestOutbound,
+};
+use crate::ping::DEFAULT_PING_URL;
 use crate::tproxy_inbound::{TproxyInbound, TransparentMode};
 use crate::tun_inbound::TunInbound;
 
@@ -208,9 +214,23 @@ impl SessionHandler for LiveSessionHandler {
                 inbound = %meta.inbound_tag,
                 dest = %meta.destination,
                 outbound = %decision.outbound,
+                action = ?decision.action,
                 process = ?proc_info.as_ref().map(|p| p.name.as_str()),
                 "routing TCP session"
             );
+
+            match decision.action {
+                RouteActionKind::Reject => {
+                    return Err(ZurvanError::Other(format!(
+                        "connection to {} rejected by routing rule",
+                        meta.destination
+                    )));
+                }
+                RouteActionKind::RejectDrop => {
+                    return Ok(());
+                }
+                RouteActionKind::Route => {}
+            }
 
             let svc = self.root_cancel.child_service(meta.inbound_tag.as_ref());
             let conn_cancel = svc.child_connection(meta.id);
@@ -357,7 +377,7 @@ impl ZurvanEngine {
         let generation = GenerationCounter::default();
         let gen_id = generation.next();
         let router = Arc::new(build_router_from_config(&config)?);
-        let outbounds = Arc::new(build_outbounds_from_config(&config)?);
+        let (outbounds, obs_groups) = build_outbounds_with_observatory(&config)?;
         let listeners: Vec<ListenerSpec> = config
             .inbounds
             .iter()
@@ -365,6 +385,10 @@ impl ZurvanEngine {
             .collect();
 
         let root_cancel = RootCancellation::new();
+        if bind_sockets && !obs_groups.is_empty() {
+            let obs = Arc::new(Observatory::new(Arc::clone(&outbounds), obs_groups));
+            drop(obs.spawn(root_cancel.token()));
+        }
         let fakeip = build_fakeip_from_config(&config);
         let inbound_sniff = build_inbound_sniff_map(&config);
         let has_process_rules = config
@@ -445,7 +469,11 @@ impl ZurvanEngine {
         let diff = diff_listeners(&old_snap.listeners, &new_listeners);
 
         let new_router = Arc::new(build_router_from_config(&new_config)?);
-        let new_outbounds = Arc::new(build_outbounds_from_config(&new_config)?);
+        let (new_outbounds, obs_groups) = build_outbounds_with_observatory(&new_config)?;
+        if self.bind_sockets && !obs_groups.is_empty() {
+            let obs = Arc::new(Observatory::new(Arc::clone(&new_outbounds), obs_groups));
+            drop(obs.spawn(self.root_cancel.token()));
+        }
         let gen_id = self.generation.next();
 
         let mut newly_bound: Vec<(ListenerSpec, ActiveListener)> = Vec::new();
@@ -724,9 +752,20 @@ fn spawn_live_inbound(
     })
 }
 
+/// Build an [`OutboundManager`] from `cfg` (including 2-pass `Selector`, `UrlTest`, `Fallback`,
+/// and `LoadBalance` outbound groups).
+pub fn build_outbounds_from_config(cfg: &Config) -> Result<Arc<OutboundManager>> {
+    let (mgr, _groups) = build_outbounds_with_observatory(cfg)?;
+    Ok(mgr)
+}
+
+/// Build an [`OutboundManager`] plus [`ObservatoryGroupSpec`] entries for all `urltest` groups.
 #[allow(clippy::too_many_lines)]
-pub fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
-    let mut mgr = OutboundManager::new(CircuitBreakerConfig::default());
+pub fn build_outbounds_with_observatory(
+    cfg: &Config,
+) -> Result<(Arc<OutboundManager>, Vec<ObservatoryGroupSpec>)> {
+    let mgr = Arc::new(OutboundManager::new(CircuitBreakerConfig::default()));
+    // Pass 1: register all leaf/remote outbounds.
     for ob in &cfg.outbounds {
         let built: Arc<dyn zurvan_common::Outbound> = match &ob.settings {
             OutboundSettings::Direct { .. } => {
@@ -972,9 +1011,81 @@ pub fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
             }
             _ => continue,
         };
-        mgr.register(built, ob.detour.clone());
+        mgr.register_shared(built, ob.detour.clone());
     }
-    Ok(mgr)
+
+    // Pass 2: register group outbounds (`UrlTest`, `Fallback`, `LoadBalance`, `Selector`)
+    // in dependency-friendly order (`UrlTest`/`Fallback`/`LoadBalance` before `Selector`).
+    let mut obs_groups = Vec::new();
+    for ob in &cfg.outbounds {
+        match &ob.settings {
+            OutboundSettings::UrlTest {
+                outbounds,
+                url,
+                interval_secs,
+                tolerance_ms,
+            } => {
+                let tol = Duration::from_millis(tolerance_ms.unwrap_or(50));
+                let group = Arc::new(UrlTestOutbound::new(
+                    ob.tag.clone(),
+                    outbounds.clone(),
+                    tol,
+                    Arc::clone(&mgr),
+                )?);
+                obs_groups.push(ObservatoryGroupSpec {
+                    tag: ob.tag.clone(),
+                    members: outbounds.clone(),
+                    url: url.clone().unwrap_or_else(|| DEFAULT_PING_URL.to_owned()),
+                    interval: Duration::from_secs(interval_secs.unwrap_or(180)),
+                    timeout: Duration::from_secs(5),
+                    group: Arc::clone(&group),
+                });
+                mgr.register_shared(group, ob.detour.clone());
+            }
+            OutboundSettings::Fallback { outbounds } => {
+                let group = Arc::new(FallbackOutbound::new(
+                    ob.tag.clone(),
+                    outbounds.clone(),
+                    Arc::clone(&mgr),
+                ));
+                mgr.register_shared(group, ob.detour.clone());
+            }
+            OutboundSettings::LoadBalance {
+                outbounds,
+                strategy,
+            } => {
+                let strat = match strategy.as_deref() {
+                    Some("round-robin" | "round_robin") => LoadBalanceStrategy::RoundRobin,
+                    _ => LoadBalanceStrategy::ConsistentHash,
+                };
+                let group = Arc::new(LoadBalanceOutbound::new(
+                    ob.tag.clone(),
+                    outbounds.clone(),
+                    strat,
+                    Arc::clone(&mgr),
+                ));
+                mgr.register_shared(group, ob.detour.clone());
+            }
+            _ => {}
+        }
+    }
+    for ob in &cfg.outbounds {
+        if let OutboundSettings::Selector { outbounds, default } = &ob.settings {
+            let initial = default
+                .as_deref()
+                .or_else(|| outbounds.first().map(String::as_str))
+                .unwrap_or("direct");
+            let group = Arc::new(SelectorOutbound::new(
+                ob.tag.clone(),
+                outbounds.clone(),
+                initial,
+                Arc::clone(&mgr),
+            )?);
+            mgr.register_shared(group, ob.detour.clone());
+        }
+    }
+
+    Ok((mgr, obs_groups))
 }
 
 fn build_fakeip_from_config(cfg: &Config) -> Option<Arc<FakeIpPool>> {
@@ -1000,32 +1111,86 @@ fn build_inbound_sniff_map(cfg: &Config) -> BTreeMap<String, (bool, bool)> {
         .collect()
 }
 
+fn compile_rule_spec(
+    rule: &RouteRuleConfig,
+    loaded_rule_sets: &BTreeMap<String, Arc<MmapRuleSet>>,
+) -> RuleSpec {
+    let action = match rule.action {
+        CfgRuleAction::Reject => RouteActionKind::Reject,
+        CfgRuleAction::RejectDrop => RouteActionKind::RejectDrop,
+        CfgRuleAction::Route | CfgRuleAction::Sniff | CfgRuleAction::Resolve => {
+            RouteActionKind::Route
+        }
+    };
+    let rule_sets: Vec<Arc<MmapRuleSet>> = rule
+        .rule_set
+        .iter()
+        .filter_map(|tag| loaded_rule_sets.get(tag).cloned())
+        .collect();
+    RuleSpec {
+        outbound: rule.outbound.clone(),
+        action,
+        sub_rule: rule.sub_rule.clone(),
+        inbounds: rule.inbound.clone(),
+        protocols: rule.protocol.clone(),
+        domains: rule.domain.clone(),
+        domain_suffixes: rule.domain_suffix.clone(),
+        domain_keywords: rule.domain_keyword.clone(),
+        ip_cidrs: rule.ip_cidr.clone(),
+        ports: rule.port.clone(),
+        users: rule.user.clone(),
+        process_names: rule.process_name.clone(),
+        process_uids: rule.process_uid.clone(),
+        rule_sets,
+        ..RuleSpec::default()
+    }
+}
+
 fn build_router_from_config(cfg: &Config) -> Result<Router> {
     let default_tag = cfg
         .route
         .final_outbound
         .clone()
         .unwrap_or_else(|| "direct".to_owned());
+
+    let mut loaded_rule_sets: BTreeMap<String, Arc<MmapRuleSet>> = BTreeMap::new();
+    for rs_cfg in &cfg.route.rule_sets {
+        if let Some(path) = &rs_cfg.path {
+            match MmapRuleSet::open(path) {
+                Ok(rs) => {
+                    loaded_rule_sets.insert(rs_cfg.tag.clone(), Arc::new(rs));
+                }
+                Err(err) => {
+                    warn!(
+                        tag = %rs_cfg.tag,
+                        path = %path.display(),
+                        error = %err,
+                        "failed to mmap .zrs rule-set (continuing without it)"
+                    );
+                }
+            }
+        }
+    }
+
     let specs: Vec<RuleSpec> = cfg
         .route
         .rules
         .iter()
-        .map(|rule| RuleSpec {
-            outbound: rule.outbound.clone(),
-            inbounds: rule.inbound.clone(),
-            protocols: rule.protocol.clone(),
-            domains: rule.domain.clone(),
-            domain_suffixes: rule.domain_suffix.clone(),
-            domain_keywords: rule.domain_keyword.clone(),
-            ip_cidrs: rule.ip_cidr.clone(),
-            ports: rule.port.clone(),
-            users: rule.user.clone(),
-            process_names: rule.process_name.clone(),
-            process_uids: rule.process_uid.clone(),
-            ..RuleSpec::default()
-        })
+        .map(|r| compile_rule_spec(r, &loaded_rule_sets))
         .collect();
-    Router::new(specs, default_tag)
+
+    let mut sub_specs: BTreeMap<String, Vec<RuleSpec>> = BTreeMap::new();
+    for (name, rules) in &cfg.route.sub_rules {
+        sub_specs.insert(
+            name.clone(),
+            rules
+                .iter()
+                .map(|r| compile_rule_spec(r, &loaded_rule_sets))
+                .collect(),
+        );
+    }
+
+    Router::with_sub_rules(specs, sub_specs, default_tag)
 }
 
 /// Wait for the next OS lifecycle signal (`SIGHUP` -> Reload, `SIGINT`/`SIGTERM` -> Shutdown).

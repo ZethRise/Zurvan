@@ -191,6 +191,38 @@ enum Command {
         json: bool,
     },
 
+    /// Fetch a remote subscription URL and generate a ready-to-run Zurvan config with auto-fastest `urltest`.
+    Sub {
+        /// Remote HTTP/HTTPS subscription URL.
+        url: String,
+
+        /// Output TOML/JSON/YAML config file (prints to stdout if omitted).
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+
+        /// Local mixed proxy listen address for the generated config.
+        #[arg(long = "listen", default_value = "127.0.0.1:1080")]
+        listen: String,
+
+        /// Fetch timeout in milliseconds.
+        #[arg(long = "timeout", default_value_t = 10000)]
+        timeout_ms: u64,
+    },
+
+    /// Download a remote GeoIP/GeoSite rule-set (sing-box JSON or CIDR/domain list) and compile to `.zrs`.
+    Geodata {
+        /// Remote HTTP/HTTPS URL of the rule-set / GeoIP / GeoSite list.
+        url: String,
+
+        /// Output `.zrs` binary archive path.
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+
+        /// Fetch timeout in milliseconds.
+        #[arg(long = "timeout", default_value_t = 15000)]
+        timeout_ms: u64,
+    },
+
     /// Display version, allocator, and build metadata.
     Version,
 
@@ -319,6 +351,17 @@ fn main() -> ExitCode {
             concurrency,
             json,
         ),
+        Command::Sub {
+            url,
+            output,
+            listen,
+            timeout_ms,
+        } => cmd_sub(&url, output.as_ref(), &listen, timeout_ms),
+        Command::Geodata {
+            url,
+            output,
+            timeout_ms,
+        } => cmd_geodata(&url, &output, timeout_ms),
         Command::Version => {
             println!(
                 "zurvan {} (allocator: {}, profile: {}, target: {}/{})",
@@ -918,7 +961,7 @@ fn cmd_ping(
 
         let real_results = if matches!(mode, PingModeArg::Both | PingModeArg::Real) {
             let mgr = match zurvan_core::build_outbounds_from_config(&cfg) {
-                Ok(m) => std::sync::Arc::new(m),
+                Ok(m) => m,
                 Err(err) => {
                     eprintln!("error: failed to build outbounds for real-delay probe: {err}");
                     return ExitCode::FAILURE;
@@ -1000,6 +1043,100 @@ fn cmd_ping(
 
     rt.shutdown_background();
     exit_code
+}
+
+fn cmd_sub(url: &str, output: Option<&PathBuf>, listen: &str, timeout_ms: u64) -> ExitCode {
+    let listen_addr: std::net::SocketAddr = match listen.parse() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: invalid --listen address '{listen}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to create async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let timeout = std::time::Duration::from_millis(timeout_ms.max(500));
+    let nodes = match rt.block_on(zurvan_core::fetch_subscription_outbounds(url, timeout)) {
+        Ok(n) if !n.is_empty() => n,
+        Ok(_) => {
+            eprintln!("error: subscription '{url}' contained no valid proxy nodes");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("error: failed to fetch subscription '{url}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let count = nodes.len();
+    let cfg = zurvan_core::build_subscription_config(
+        nodes,
+        &listen_addr.ip().to_string(),
+        listen_addr.port(),
+    );
+    let rendered = match serialize_config(&cfg, ConfigFormat::Toml) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to serialize config: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(out_path) = output {
+        if let Err(err) = std::fs::write(out_path, rendered) {
+            eprintln!("error: failed to write '{}': {err}", out_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "Fetched {count} node(s) from subscription -> '{}' (with `auto` urltest + `proxy` selector).",
+            out_path.display()
+        );
+    } else {
+        println!("{rendered}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_geodata(url: &str, output: &std::path::Path, timeout_ms: u64) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to create async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let timeout = std::time::Duration::from_millis(timeout_ms.max(500));
+    match rt.block_on(zurvan_core::fetch_and_compile_geodata(url, output, timeout)) {
+        Ok(summary) => {
+            println!(
+                "Updated geodata '{}' -> '{}' ({} bytes: {} IPv4, {} IPv6, {} exact, {} suffix, {} keyword).",
+                url,
+                output.display(),
+                summary.bytes_written,
+                summary.v4_ranges,
+                summary.v6_ranges,
+                summary.exact_domains,
+                summary.suffix_domains,
+                summary.keywords,
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: geodata update failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_doctor() -> ExitCode {

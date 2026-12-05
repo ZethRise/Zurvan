@@ -343,18 +343,20 @@ fn validate_outbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> Has
                     ));
                 }
             }
-            OutboundSettings::UrlTest { outbounds, .. } => {
+            OutboundSettings::UrlTest { outbounds, .. }
+            | OutboundSettings::Fallback { outbounds }
+            | OutboundSettings::LoadBalance { outbounds, .. } => {
                 if outbounds.is_empty() {
                     issues.push(ValidationIssue::new(
                         format!("{prefix}.outbounds"),
-                        "url-test outbound must contain at least one member",
+                        "group outbound must contain at least one member",
                     ));
                 }
                 for (m_idx, member) in outbounds.iter().enumerate() {
                     if !tags.contains(member) {
                         issues.push(ValidationIssue::new(
                             format!("{prefix}.outbounds[{m_idx}]"),
-                            format!("dangling url-test member outbound '{member}'"),
+                            format!("dangling group member outbound '{member}'"),
                         ));
                     }
                 }
@@ -477,7 +479,9 @@ fn validate_outbound_settings(
         OutboundSettings::Direct { .. }
         | OutboundSettings::Block { .. }
         | OutboundSettings::Selector { .. }
-        | OutboundSettings::UrlTest { .. } => {}
+        | OutboundSettings::UrlTest { .. }
+        | OutboundSettings::Fallback { .. }
+        | OutboundSettings::LoadBalance { .. } => {}
     }
 }
 
@@ -545,7 +549,18 @@ fn validate_route(
     for (idx, rule) in config.route.rules.iter().enumerate() {
         let prefix = format!("route.rules[{idx}]");
 
-        if !outbound_tags.contains(&rule.outbound) {
+        let is_reject = matches!(
+            rule.action,
+            crate::schema::RuleAction::Reject | crate::schema::RuleAction::RejectDrop
+        );
+        if let Some(sub) = &rule.sub_rule {
+            if !config.route.sub_rules.contains_key(sub) {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.sub_rule"),
+                    format!("dangling sub_rule reference '{sub}'"),
+                ));
+            }
+        } else if !is_reject && !outbound_tags.contains(&rule.outbound) {
             issues.push(ValidationIssue::new(
                 format!("{prefix}.outbound"),
                 format!("dangling outbound reference '{}'", rule.outbound),

@@ -105,12 +105,40 @@ impl RuleSetCompiler {
         }
     }
 
-    /// Parses a plain-text rule list (CIDRs, `full:`, `domain:`, `suffix:`, `keyword:`, or bare domains).
+    /// Parses a plain-text or Clash/Mihomo CSV rule list (`DOMAIN,`, `DOMAIN-SUFFIX,`,
+    /// `DOMAIN-KEYWORD,`, `IP-CIDR,`, `IP-CIDR6,`, `full:`, `domain:`, `suffix:`, `keyword:`, CIDRs, or bare domains).
     pub fn parse_text_list(&mut self, content: &str) {
         for raw_line in content.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
+            }
+            // Clash / Mihomo CSV rule-provider format: `TYPE,value[,no-resolve]`
+            if let Some((kind, rest)) = line.split_once(',') {
+                let value = rest.split(',').next().unwrap_or("").trim();
+                match kind.trim().to_ascii_uppercase().as_str() {
+                    "DOMAIN" => {
+                        self.add_exact_domain(value);
+                        continue;
+                    }
+                    "DOMAIN-SUFFIX" => {
+                        self.add_suffix_domain(value);
+                        continue;
+                    }
+                    "DOMAIN-KEYWORD" => {
+                        self.add_keyword(value);
+                        continue;
+                    }
+                    "IP-CIDR" | "IP-CIDR6" => {
+                        if let Ok(net) = value.parse::<IpNet>() {
+                            self.add_cidr(net);
+                        } else if let Ok(ip) = value.parse::<IpAddr>() {
+                            self.add_cidr(IpNet::from(ip));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             if let Ok(net) = line.parse::<IpNet>() {
                 self.add_cidr(net);

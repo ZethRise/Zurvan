@@ -3,17 +3,20 @@
 //! zero-downtime `arc-swap` hot reload, and graceful lifecycle orchestration.
 
 pub mod lifecycle;
+pub mod observatory;
 pub mod outbound;
 pub mod ping;
 pub mod security;
+pub mod subscription;
 pub mod sysproxy;
 pub mod tproxy_inbound;
 pub mod tun_inbound;
 
 pub use lifecycle::{
     CoreSnapshot, ListenerDiff, ListenerSpec, SignalEvent, ZurvanEngine,
-    build_outbounds_from_config, diff_listeners, wait_for_signal,
+    build_outbounds_from_config, build_outbounds_with_observatory, diff_listeners, wait_for_signal,
 };
+pub use observatory::{Observatory, ObservatoryGroupSpec, ObservatoryNodeStatus};
 pub use outbound::{
     CircuitBreaker, CircuitBreakerConfig, CircuitState, DetourDialer, FallbackOutbound,
     GenerationCounter, LoadBalanceOutbound, LoadBalanceStrategy, OutboundManager, SelectorOutbound,
@@ -25,6 +28,10 @@ pub use ping::{
 };
 pub use security::{
     AntiDosConfig, AntiDosGuard, IpConnPermit, SandboxConfig, generate_systemd_unit,
+};
+pub use subscription::{
+    build_subscription_config, fetch_and_compile_geodata, fetch_subscription_outbounds,
+    fetch_url_bytes,
 };
 pub use sysproxy::{
     SysProxyCommand, SysProxyExecutor, SystemProxyBackend, SystemProxyConfig, SystemProxyGuard,

@@ -487,6 +487,14 @@ pub enum OutboundSettings {
         #[serde(default)]
         tolerance_ms: Option<u64>,
     },
+    Fallback {
+        outbounds: Vec<String>,
+    },
+    LoadBalance {
+        outbounds: Vec<String>,
+        #[serde(default)]
+        strategy: Option<String>,
+    },
 }
 
 /// Server-side TLS / REALITY settings.
@@ -586,12 +594,32 @@ pub enum TransportConfig {
     },
 }
 
+/// Pre-match or terminal routing action (`sing-box` 1.11+ / Mihomo style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleAction {
+    /// Route traffic to `outbound` (default).
+    #[default]
+    Route,
+    /// Reject connection immediately (TCP RST / error).
+    Reject,
+    /// Silently drop connection.
+    RejectDrop,
+    /// Force protocol sniffing before continuing.
+    Sniff,
+    /// Force DNS resolution before continuing.
+    Resolve,
+}
+
 /// Routing table configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     #[serde(default)]
     pub rules: Vec<RouteRuleConfig>,
+
+    #[serde(default)]
+    pub sub_rules: std::collections::BTreeMap<String, Vec<RouteRuleConfig>>,
 
     #[serde(default)]
     pub rule_sets: Vec<RuleSetConfig>,
@@ -633,6 +661,11 @@ pub struct RouteRuleConfig {
     pub process_uid: Vec<u32>,
     #[serde(default)]
     pub rule_set: Vec<String>,
+    #[serde(default)]
+    pub action: RuleAction,
+    #[serde(default)]
+    pub sub_rule: Option<String>,
+    #[serde(default)]
     pub outbound: String,
 }
 
