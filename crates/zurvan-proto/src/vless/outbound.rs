@@ -14,7 +14,7 @@ use zurvan_common::{
     ZurvanError,
 };
 use zurvan_tls::{
-    BrowserProfile, RealityClient, RealityClientConfig, TlsClient, TlsClientOptions,
+    BrowserProfile, RealityClient, RealityClientConfig, UtlsClient, UtlsClientOptions,
     parse_short_id_hex,
 };
 use zurvan_transport::{
@@ -84,7 +84,7 @@ pub struct VlessOutboundConfig {
 #[derive(Debug)]
 pub struct VlessOutbound {
     config: VlessOutboundConfig,
-    tls_client: Option<TlsClient>,
+    utls_client: Option<UtlsClient>,
     reality_client: Option<RealityClient>,
     xray_enc: Option<XrayVlessEncConfig>,
 }
@@ -92,7 +92,7 @@ pub struct VlessOutbound {
 impl VlessOutbound {
     /// Construct and validate a [`VlessOutbound`] from configuration.
     pub fn new(config: VlessOutboundConfig) -> Result<Self> {
-        let mut tls_client = None;
+        let mut utls_client = None;
         let mut reality_client = None;
 
         match &config.security {
@@ -104,11 +104,12 @@ impl VlessOutbound {
                     .filter(|a| !a.eq_ignore_ascii_case("h3"))
                     .map(|a| a.as_bytes().to_vec())
                     .collect();
-                tls_client = Some(TlsClient::new(TlsClientOptions {
-                    alpn: tcp_alpn,
-                    prefer_pq_kx: false,
-                    ..TlsClientOptions::default()
-                })?);
+                let opts = if tcp_alpn.is_empty() {
+                    UtlsClientOptions::default()
+                } else {
+                    UtlsClientOptions { alpn: tcp_alpn }
+                };
+                utls_client = Some(UtlsClient::new(opts));
             }
             VlessSecurity::Reality {
                 server_name,
@@ -147,7 +148,7 @@ impl VlessOutbound {
 
         Ok(Self {
             config,
-            tls_client,
+            utls_client,
             reality_client,
             xray_enc,
         })
@@ -175,9 +176,9 @@ impl VlessOutbound {
             VlessSecurity::None => base_io,
             VlessSecurity::Tls { server_name, .. } => {
                 let client = self
-                    .tls_client
+                    .utls_client
                     .as_ref()
-                    .ok_or_else(|| ZurvanError::Other("missing TLS client".to_owned()))?;
+                    .ok_or_else(|| ZurvanError::Other("missing uTLS client".to_owned()))?;
                 let sni = if server_name.is_empty() {
                     self.config.server.as_str()
                 } else {

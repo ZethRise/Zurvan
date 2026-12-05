@@ -5,11 +5,13 @@
 pub mod core;
 pub mod fingerprint;
 pub mod reality;
+pub mod utls;
 
 pub use core::{
     SniCertResolver, TlsClient, TlsClientOptions, TlsClientStream, TlsServer, TlsServerOptions,
-    TlsServerStream, extract_ech_config_from_svcb_params, generate_self_signed_pem,
-    load_certified_key_from_files, load_certified_key_from_pem, pq_crypto_provider,
+    TlsServerStream, compact_crypto_provider, extract_ech_config_from_svcb_params,
+    generate_self_signed_pem, load_certified_key_from_files, load_certified_key_from_pem,
+    pq_crypto_provider,
 };
 pub use fingerprint::{
     BrowserProfile, Http2Fingerprint, TlsFingerprintSpec, build_fingerprinted_client_hello,
@@ -20,6 +22,7 @@ pub use reality::{
     RealityClient, RealityClientConfig, RealityServer, RealityServerConfig, check_reality_target,
     derive_reality_auth_key, open_session_id, parse_short_id_hex, seal_session_id,
 };
+pub use utls::{UtlsClient, UtlsClientOptions, UtlsClientStream};
 
 #[cfg(test)]
 mod tests {
