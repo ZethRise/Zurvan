@@ -19,9 +19,10 @@ use zurvan_config::{
 };
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
-    AuthStore, BlockMode, BlockOutbound, DirectOutbound, DirectOutboundConfig, HttpInbound,
-    MixedInbound, SessionHandler, Socks5Inbound, VlessOutbound, VlessOutboundConfig, VlessSecurity,
-    VlessTransport,
+    AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound, DirectOutbound,
+    DirectOutboundConfig, HttpInbound, MixedInbound, SessionHandler, ShadowsocksOutbound,
+    ShadowsocksOutboundConfig, Socks5Inbound, TrojanOutbound, TrojanOutboundConfig, VlessOutbound,
+    VlessOutboundConfig, VlessSecurity, VlessTransport,
 };
 use zurvan_route::{RouteContext, Router, RuleSpec};
 
@@ -462,6 +463,7 @@ fn spawn_live_inbound(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
     let mut mgr = OutboundManager::new(CircuitBreakerConfig::default());
     for ob in &cfg.outbounds {
@@ -547,6 +549,98 @@ fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
                 })?;
                 Arc::new(vless_ob)
             }
+            OutboundSettings::Trojan {
+                server,
+                server_port,
+                password,
+                tls,
+                transport,
+            } => {
+                let security = match tls {
+                    Some(t) if t.enabled => {
+                        if let Some(r) = &t.reality
+                            && r.enabled
+                        {
+                            VlessSecurity::Reality {
+                                server_name: t
+                                    .server_name
+                                    .clone()
+                                    .unwrap_or_else(|| server.clone()),
+                                public_key_b64: r.public_key.clone(),
+                                short_id_hex: r
+                                    .short_id
+                                    .as_ref()
+                                    .map(|s| s.expose().to_owned())
+                                    .unwrap_or_default(),
+                            }
+                        } else {
+                            VlessSecurity::Tls {
+                                server_name: t
+                                    .server_name
+                                    .clone()
+                                    .unwrap_or_else(|| server.clone()),
+                                alpn: t.alpn.clone(),
+                            }
+                        }
+                    }
+                    _ => VlessSecurity::Tls {
+                        server_name: server.clone(),
+                        alpn: Vec::new(),
+                    },
+                };
+                let tr = match transport {
+                    Some(TransportConfig::Ws { path, .. }) => VlessTransport::Ws {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: None,
+                    },
+                    Some(TransportConfig::HttpUpgrade { path, host }) => {
+                        VlessTransport::HttpUpgrade {
+                            path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                            host: host.clone(),
+                        }
+                    }
+                    _ => VlessTransport::Raw,
+                };
+                Arc::new(TrojanOutbound::new(TrojanOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    password: password.expose().to_owned(),
+                    security,
+                    transport: tr,
+                    connect_timeout: Duration::from_secs(10),
+                })?)
+            }
+            OutboundSettings::Shadowsocks {
+                server,
+                server_port,
+                method,
+                password,
+            } => Arc::new(ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                method: method.clone(),
+                password: password.expose().to_owned(),
+                connect_timeout: Duration::from_secs(10),
+            })?),
+            OutboundSettings::AnyTls {
+                server,
+                server_port,
+                password,
+                tls,
+            } => Arc::new(AnyTlsOutbound::new(AnyTlsOutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                password: password.expose().to_owned(),
+                server_name: tls
+                    .as_ref()
+                    .and_then(|t| t.server_name.clone())
+                    .unwrap_or_else(|| server.clone()),
+                alpn: tls.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
+                connect_timeout: Duration::from_secs(10),
+            })?),
             _ => continue,
         };
         mgr.register(built, ob.detour.clone());

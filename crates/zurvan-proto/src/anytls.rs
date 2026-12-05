@@ -198,3 +198,103 @@ pub async fn read_anytls_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<A
         });
     }
 }
+
+/// Configuration for a live [`AnyTlsOutbound`] client.
+#[derive(Debug, Clone)]
+pub struct AnyTlsOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub password: String,
+    pub server_name: String,
+    pub alpn: Vec<String>,
+    pub connect_timeout: std::time::Duration,
+}
+
+/// Live AnyTLS client outbound over TLS 1.3.
+#[derive(Debug)]
+pub struct AnyTlsOutbound {
+    config: AnyTlsOutboundConfig,
+    tls_client: zurvan_tls::TlsClient,
+}
+
+impl AnyTlsOutbound {
+    /// Construct and validate an [`AnyTlsOutbound`].
+    pub fn new(config: AnyTlsOutboundConfig) -> Result<Self> {
+        let tcp_alpn: Vec<Vec<u8>> = config
+            .alpn
+            .iter()
+            .filter(|a| !a.eq_ignore_ascii_case("h3"))
+            .map(|a| a.as_bytes().to_vec())
+            .collect();
+        let tls_client = zurvan_tls::TlsClient::new(zurvan_tls::TlsClientOptions {
+            alpn: tcp_alpn,
+            ..zurvan_tls::TlsClientOptions::default()
+        })?;
+        Ok(Self { config, tls_client })
+    }
+}
+
+impl zurvan_common::Outbound for AnyTlsOutbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
+        Box::pin(async move {
+            let tcp = tokio::time::timeout(
+                self.config.connect_timeout,
+                tokio::net::TcpStream::connect((
+                    self.config.server.as_str(),
+                    self.config.server_port,
+                )),
+            )
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "anytls tcp connect",
+                duration: self.config.connect_timeout,
+            })??;
+            let _ = tcp.set_nodelay(true);
+
+            let sni = if self.config.server_name.is_empty() {
+                self.config.server.as_str()
+            } else {
+                self.config.server_name.as_str()
+            };
+            let mut tls = self.tls_client.connect(tcp, sni).await?;
+            anytls_client_auth(
+                &mut tls,
+                &self.config.password,
+                AnyTlsPaddingScheme::default(),
+            )
+            .await?;
+            let target_bytes = meta.destination.to_string().into_bytes();
+            write_anytls_frame(
+                &mut tls,
+                &AnyTlsFrame {
+                    command: AnyTlsCommand::Syn,
+                    stream_id: 1,
+                    data: target_bytes,
+                },
+                1,
+                AnyTlsPaddingScheme::default(),
+            )
+            .await?;
+            Ok(Box::new(tls) as zurvan_common::BoxedStream)
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        _meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
+        Box::pin(async move {
+            Err(ZurvanError::Other(
+                "AnyTLS UDP outbound is not yet enabled".to_owned(),
+            ))
+        })
+    }
+}

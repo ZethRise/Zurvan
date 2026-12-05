@@ -7,14 +7,16 @@ pub mod hysteria2;
 pub mod inbound;
 pub mod outbound;
 pub mod ss2022;
+pub mod ss_outbound;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
 pub mod wireguard;
 
 pub use anytls::{
-    AnyTlsCommand, AnyTlsFrame, AnyTlsPaddingScheme, anytls_client_auth, anytls_password_hash,
-    anytls_server_auth, read_anytls_frame, write_anytls_frame,
+    AnyTlsCommand, AnyTlsFrame, AnyTlsOutbound, AnyTlsOutboundConfig, AnyTlsPaddingScheme,
+    anytls_client_auth, anytls_password_hash, anytls_server_auth, read_anytls_frame,
+    write_anytls_frame,
 };
 pub use hysteria2::{
     HY2_AUTH_STATUS_OK, HY2_TCP_REQUEST_TYPE, Hy2UdpFragment, Hy2UdpReassembler,
@@ -30,12 +32,16 @@ pub use outbound::{
     BlockMode, BlockOutbound, DirectOutbound, DirectOutboundConfig, FullConeUdpTable,
     build_nxdomain_response, reject_tcp_with_rst,
 };
+pub use ss_outbound::{
+    ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig, ShadowsocksTcpStream,
+    derive_classic_subkey, encode_ss_address, evp_bytes_to_key,
+};
 pub use ss2022::{
     Ss2022Cipher, Ss2022Codec, Ss2022IdentityTable, decode_psk, derive_session_subkey,
 };
 pub use trojan::{
-    TrojanAcceptOutcome, TrojanCommand, TrojanRequest, TrojanServer, trojan_password_hash,
-    write_trojan_request,
+    TrojanAcceptOutcome, TrojanCommand, TrojanOutbound, TrojanOutboundConfig, TrojanRequest,
+    TrojanServer, trojan_password_hash, write_trojan_request,
 };
 pub use tuic::{
     TUIC_V5_VERSION, TuicCommand, TuicPacket, TuicUdpAssocTable, TuicUdpRelayMode,

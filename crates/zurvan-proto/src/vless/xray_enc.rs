@@ -9,6 +9,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use aes::Aes256;
+use aes::cipher::{BlockEncrypt, KeyInit};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use bytes::BytesMut;
@@ -55,12 +57,6 @@ impl XrayVlessEncConfig {
                 )));
             }
         };
-        if xor_mode != 0 {
-            return Err(ZurvanError::Protocol(format!(
-                "Xray VLESS encryption mode '{}' is not yet enabled (currently supports 'native')",
-                parts[1]
-            )));
-        }
         let allow_0rtt = parts[2] == "0rtt";
         let mut keys = Vec::new();
         for &part in &parts[3..] {
@@ -172,12 +168,61 @@ enum ReadPhase {
     },
 }
 
-/// Xray-core wire-compatible `mlkem768x25519plus` encrypted stream.
+/// AES-256-CTR stream cipher matching Xray-core's `xor.go:NewCTR`.
+struct XrayCtr {
+    cipher: Aes256,
+    counter: [u8; 16],
+    keystream: [u8; 16],
+    pos: usize,
+}
+
+impl std::fmt::Debug for XrayCtr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XrayCtr").finish_non_exhaustive()
+    }
+}
+
+impl XrayCtr {
+    fn new(key: &[u8], iv: &[u8; 16]) -> Result<Self> {
+        let derived = blake3_derive_key_raw(b"VLESS", key);
+        let cipher = Aes256::new_from_slice(&derived)
+            .map_err(|e| ZurvanError::Protocol(format!("AES-256 CTR init failed: {e}")))?;
+        Ok(Self {
+            cipher,
+            counter: *iv,
+            keystream: [0_u8; 16],
+            pos: 16,
+        })
+    }
+
+    fn xor_in_place(&mut self, data: &mut [u8]) {
+        for byte in data {
+            if self.pos == 16 {
+                let mut block = aes::Block::from(self.counter);
+                self.cipher.encrypt_block(&mut block);
+                self.keystream.copy_from_slice(block.as_slice());
+                self.pos = 0;
+                for i in (0..16).rev() {
+                    self.counter[i] = self.counter[i].wrapping_add(1);
+                    if self.counter[i] != 0 {
+                        break;
+                    }
+                }
+            }
+            *byte ^= self.keystream[self.pos];
+            self.pos += 1;
+        }
+    }
+}
+
+/// Xray-core wire-compatible `mlkem768x25519plus` encrypted stream (`native`, `xorpub`, `random`).
 #[derive(Debug)]
 pub struct XrayVlessEncStream<S> {
     inner: S,
     write_aead: XrayAead,
     read_aead: XrayAead,
+    write_hdr_ctr: Option<XrayCtr>,
+    read_hdr_ctr: Option<XrayCtr>,
     read_phase: ReadPhase,
     plain_read_buf: BytesMut,
     wire_write_buf: BytesMut,
@@ -197,17 +242,26 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         let mut iv = [0_u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut iv);
 
-        let (relay_bytes, nfs_key): (Vec<u8>, [u8; 32]) = match &config.keys[0] {
-            XrayRelayKey::X25519(server_pub) => {
-                let kp = X25519Keypair::generate();
-                let ss = kp.diffie_hellman(server_pub);
-                (kp.public_bytes().to_vec(), *ss.as_bytes())
-            }
-            XrayRelayKey::MlKem768(server_ek) => {
-                let (ct, ss) = MlKem768Keypair::encapsulate(server_ek)?;
-                (ct, *ss.as_bytes())
-            }
-        };
+        let (mut relay_bytes, server_key_bytes, nfs_key): (Vec<u8>, Vec<u8>, [u8; 32]) =
+            match &config.keys[0] {
+                XrayRelayKey::X25519(server_pub) => {
+                    let kp = X25519Keypair::generate();
+                    let ss = kp.diffie_hellman(server_pub);
+                    (
+                        kp.public_bytes().to_vec(),
+                        server_pub.to_vec(),
+                        *ss.as_bytes(),
+                    )
+                }
+                XrayRelayKey::MlKem768(server_ek) => {
+                    let (ct, ss) = MlKem768Keypair::encapsulate(server_ek)?;
+                    (ct, server_ek.clone(), *ss.as_bytes())
+                }
+            };
+        if config.xor_mode > 0 {
+            let mut pub_ctr = XrayCtr::new(&server_key_bytes, &iv)?;
+            pub_ctr.xor_in_place(&mut relay_bytes);
+        }
 
         let mut nfs_aead = XrayAead::new(&iv, &nfs_key)?;
 
@@ -274,7 +328,7 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         // Read encrypted ticket (32B) and decrypt with read_aead (nonce = 1)
         let mut enc_ticket = [0_u8; 32];
         stream.read_exact(&mut enc_ticket).await?;
-        let _ticket_plain = read_aead.open(&enc_ticket, &[])?;
+        let ticket_plain = read_aead.open(&enc_ticket, &[])?;
 
         // Read encrypted peer padding length (18B) and decrypt with read_aead (nonce = 2)
         let mut enc_pad_len = [0_u8; 18];
@@ -286,6 +340,19 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
             ));
         }
         let peer_pad_len = usize::from(u16::from_be_bytes([pad_len_plain[0], pad_len_plain[1]]));
+
+        let (write_hdr_ctr, read_hdr_ctr) = if config.xor_mode == 2 {
+            let mut ticket_iv = [0_u8; 16];
+            if ticket_plain.len() >= 16 {
+                ticket_iv.copy_from_slice(&ticket_plain[..16]);
+            }
+            (
+                Some(XrayCtr::new(&united_key, &iv)?),
+                Some(XrayCtr::new(&united_key, &ticket_iv)?),
+            )
+        } else {
+            (None, None)
+        };
 
         let read_phase = if peer_pad_len > 0 {
             ReadPhase::PeerPadding {
@@ -303,6 +370,8 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
             inner: stream,
             write_aead,
             read_aead,
+            write_hdr_ctr,
+            read_hdr_ctr,
             read_phase,
             plain_read_buf: BytesMut::new(),
             wire_write_buf: BytesMut::new(),
@@ -367,7 +436,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for XrayVlessEncStream<S> {
                             }
                             *pos += n;
                             if *pos == 5 {
-                                let h = *hdr;
+                                let mut h = *hdr;
+                                if let Some(ctr) = &mut this.read_hdr_ctr {
+                                    ctr.xor_in_place(&mut h);
+                                }
                                 let len = usize::from(u16::from_be_bytes([h[3], h[4]]));
                                 if h[0] != 23
                                     || h[1] != 3
@@ -450,8 +522,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for XrayVlessEncStream<S> {
                 Ok(c) => c,
                 Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
             };
+            let mut wire_hdr = hdr;
+            if let Some(ctr) = &mut this.write_hdr_ctr {
+                ctr.xor_in_place(&mut wire_hdr);
+            }
             this.wire_write_buf.reserve(5 + ct.len());
-            this.wire_write_buf.extend_from_slice(&hdr);
+            this.wire_write_buf.extend_from_slice(&wire_hdr);
             this.wire_write_buf.extend_from_slice(&ct);
             this.pending_write_plain = chunk_len;
         }

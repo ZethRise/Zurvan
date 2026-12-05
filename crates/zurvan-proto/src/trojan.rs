@@ -235,3 +235,181 @@ impl TrojanServer {
         matched.cloned()
     }
 }
+
+/// Configuration for a live [`TrojanOutbound`] client.
+#[derive(Debug, Clone)]
+pub struct TrojanOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub password: String,
+    pub security: crate::vless::VlessSecurity,
+    pub transport: crate::vless::VlessTransport,
+    pub connect_timeout: std::time::Duration,
+}
+
+/// Live Trojan client outbound supporting TLS 1.3, REALITY, WebSocket, and HTTPUpgrade.
+#[derive(Debug)]
+pub struct TrojanOutbound {
+    config: TrojanOutboundConfig,
+    tls_client: Option<zurvan_tls::TlsClient>,
+    reality_client: Option<zurvan_tls::RealityClient>,
+}
+
+impl TrojanOutbound {
+    /// Construct and validate a [`TrojanOutbound`].
+    pub fn new(config: TrojanOutboundConfig) -> Result<Self> {
+        use crate::vless::VlessSecurity;
+        use base64::Engine;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+
+        let mut tls_client = None;
+        let mut reality_client = None;
+
+        match &config.security {
+            VlessSecurity::None => {}
+            VlessSecurity::Tls { alpn, .. } => {
+                let tcp_alpn: Vec<Vec<u8>> = alpn
+                    .iter()
+                    .filter(|a| !a.eq_ignore_ascii_case("h3"))
+                    .map(|a| a.as_bytes().to_vec())
+                    .collect();
+                tls_client = Some(zurvan_tls::TlsClient::new(zurvan_tls::TlsClientOptions {
+                    alpn: tcp_alpn,
+                    ..zurvan_tls::TlsClientOptions::default()
+                })?);
+            }
+            VlessSecurity::Reality {
+                server_name,
+                public_key_b64,
+                short_id_hex,
+            } => {
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(public_key_b64.trim())
+                    .or_else(|_| URL_SAFE.decode(public_key_b64.trim()))
+                    .or_else(|_| STANDARD.decode(public_key_b64.trim()))
+                    .map_err(|e| {
+                        ZurvanError::Protocol(format!("invalid REALITY public_key base64: {e}"))
+                    })?;
+                let public_key: [u8; 32] = decoded.try_into().map_err(|_| {
+                    ZurvanError::Protocol("REALITY public_key must decode to 32 bytes".to_owned())
+                })?;
+                let short_id = if short_id_hex.is_empty() {
+                    [0_u8; 8]
+                } else {
+                    zurvan_tls::parse_short_id_hex(short_id_hex)?
+                };
+                reality_client = Some(zurvan_tls::RealityClient::new(
+                    zurvan_tls::RealityClientConfig {
+                        server_name: server_name.clone(),
+                        public_key,
+                        short_id,
+                        fingerprint: zurvan_tls::BrowserProfile::ChromeLatest,
+                        handshake_timeout: std::time::Duration::from_secs(10),
+                    },
+                ));
+            }
+        }
+
+        Ok(Self {
+            config,
+            tls_client,
+            reality_client,
+        })
+    }
+
+    async fn dial_tcp_inner(
+        &self,
+        meta: &zurvan_common::SessionMeta,
+    ) -> Result<zurvan_common::BoxedStream> {
+        use crate::vless::{VlessSecurity, VlessTransport};
+        use zurvan_transport::{HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect};
+
+        let tcp = tokio::time::timeout(
+            self.config.connect_timeout,
+            TcpStream::connect((self.config.server.as_str(), self.config.server_port)),
+        )
+        .await
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "trojan tcp connect",
+            duration: self.config.connect_timeout,
+        })??;
+        let _ = tcp.set_nodelay(true);
+
+        let secured: zurvan_common::BoxedStream = match &self.config.security {
+            VlessSecurity::None => Box::new(tcp),
+            VlessSecurity::Tls { server_name, .. } => {
+                let client = self
+                    .tls_client
+                    .as_ref()
+                    .ok_or_else(|| ZurvanError::Other("missing TLS client".to_owned()))?;
+                let sni = if server_name.is_empty() {
+                    self.config.server.as_str()
+                } else {
+                    server_name.as_str()
+                };
+                Box::new(client.connect(tcp, sni).await?)
+            }
+            VlessSecurity::Reality { .. } => {
+                let client = self
+                    .reality_client
+                    .as_ref()
+                    .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
+                client.connect(tcp).await?
+            }
+        };
+
+        let mut transport_stream: zurvan_common::BoxedStream = match &self.config.transport {
+            VlessTransport::Raw => secured,
+            VlessTransport::Ws { path, host } => {
+                let ws_cfg = WsConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                    ..WsConfig::default()
+                };
+                Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+            }
+            VlessTransport::HttpUpgrade { path, host } => {
+                let hu_cfg = HttpUpgradeConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                    ..HttpUpgradeConfig::default()
+                };
+                Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
+            }
+        };
+
+        write_trojan_request(
+            &mut transport_stream,
+            &self.config.password,
+            TrojanCommand::Connect,
+            &meta.destination,
+        )
+        .await?;
+        Ok(transport_stream)
+    }
+}
+
+impl zurvan_common::Outbound for TrojanOutbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
+        Box::pin(async move { self.dial_tcp_inner(meta).await })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        _meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
+        Box::pin(async move {
+            Err(ZurvanError::Other(
+                "Trojan UDP associate outbound is not yet enabled".to_owned(),
+            ))
+        })
+    }
+}
