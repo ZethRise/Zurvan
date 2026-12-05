@@ -37,9 +37,12 @@ pub use subscription::{
     fetch_url_bytes,
 };
 pub use sysproxy::{
-    SysProxyCommand, SysProxyExecutor, SystemProxyBackend, SystemProxyConfig, SystemProxyGuard,
-    WindowsProxySnapshot, build_system_proxy_plan, format_windows_proxy_override,
-    format_windows_proxy_server, read_windows_system_proxy,
+    MacOsProxyEndpoint, MacOsProxySnapshot, SysProxyCommand, SysProxyExecutor, SystemProxyBackend,
+    SystemProxyConfig, SystemProxyGuard, WindowsProxySnapshot, build_macos_enable_commands,
+    build_macos_restore_commands, build_system_proxy_plan, detect_macos_active_service,
+    format_macos_bypass_domains, format_windows_proxy_override, format_windows_proxy_server,
+    parse_macos_hardware_ports, parse_macos_network_services, parse_macos_proxy_query,
+    read_macos_system_proxy, read_windows_system_proxy,
 };
 pub use tproxy_inbound::{TproxyInbound, TransparentMode};
 pub use tun_inbound::{TunInbound, run_tun_device_loop};

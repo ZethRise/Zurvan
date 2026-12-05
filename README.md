@@ -49,20 +49,20 @@ Clients / TUN / TPROXY / SOCKS5 / HTTP / Mixed
   - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus` (0-RTT), anti-leak XHTTP, AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), VMess AEAD, WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, Tunnel, and Mixed.
   - **UDP, QUIC & VPN**: Live UDP relay across VLESS, Trojan, and Shadowsocks; `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
 - **Zero-Copy Routing & Split-DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`), native Xray `.dat` (GeoSite/GeoIP), sing-box `.srs`, and Clash/Mihomo YAML importers, RFC 9001 QUIC Initial SNI sniffer, live split-DNS (`DoH`/`UDP`/`TCP`/`FakeIP`) with `moka` SWR cache, and lock-free persistent FakeIP pool.
-- **TUN, TPROXY & Zero-Downtime Reloads**: Full native TUN on **Linux** (`/dev/net/tun` + `ip -batch`) and **Windows** (**Wintun** 4 MiB ring + IP Helper API) with RAII route/DNS rollback, OS System Proxy (Windows WinINet, GNOME, KDE, macOS), per-application process routing, Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
+- **TUN, TPROXY & Zero-Downtime Reloads**: Full native TUN on **Linux** (`/dev/net/tun` + `ip -batch`), **Windows** (**Wintun** 4 MiB ring + IP Helper API), and **macOS** (native Darwin **`utun`** + `ifconfig`/`route`/`networksetup`) with RAII route/DNS rollback, OS System Proxy (Windows WinINet, macOS dynamic `networksetup`, GNOME, KDE), per-application process routing (Linux `/proc`, Windows IP Helper, macOS `libproc`), Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
 - **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`--features mobile` tuned for iOS 50 MB ceiling), and `zurvan-lite` embedded builds.
 
 ## Cross-Platform Support
 
-| Capability | Linux (`x86_64` / `aarch64`) | Windows (`x86_64` / `aarch64`) | macOS / Android |
-| --- | --- | --- | --- |
-| **SOCKS5 / HTTP / Mixed Proxy** | Full (`tokio` epoll) | Full (`tokio` IOCP, `TCP_NODELAY`) | Full (`tokio` kqueue / epoll) |
-| **System Proxy (`--system-proxy`)** | GNOME (`gsettings`) & KDE (`kwriteconfig5/6`) + RAII restore | Native Registry (`HKCU\...\Internet Settings`) + WinINet instant refresh + RAII restore | macOS `networksetup` (Android: VPN API) |
-| **Full-System TUN (`--tun`)** | Native `/dev/net/tun` + `ip -batch` (`table 2026`) | Native **Wintun** (`wintun.dll`, 4 MiB ring) + IP Helper API (`CreateIpForwardEntry2`, `SetInterfaceDnsSettings`) | Planned (`utun` / `VpnService` FD handoff) |
-| **Loop Prevention** | `SO_MARK = 0xFF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` via `GetBestInterfaceEx` | `IP_BOUND_IF` / `VpnService.protect` |
-| **Process Routing (`process_name`)** | `/proc/net/{tcp,udp}` + `/proc/<pid>/comm` | `GetExtendedTcpTable` / `GetExtendedUdpTable` + `QueryFullProcessImageNameW` | Planned |
-| **Graceful Shutdown** | `SIGINT` / `SIGTERM` / `SIGHUP` (hot reload) | `Ctrl+C` + `SetConsoleCtrlHandler` (`CTRL_CLOSE` / `CTRL_SHUTDOWN`) + UTF-8 console | `SIGINT` / `SIGTERM` |
-| **Service / Packaging** | `packaging/zurvan.service` (`systemd`) | `packaging/install-windows-service.ps1` + release `.zip` with signed `wintun.dll` | `zurvan-ffi` C ABI (`--features mobile`) |
+| Capability | Linux (`x86_64` / `aarch64`) | Windows (`x86_64` / `aarch64`) | macOS (`aarch64` / `x86_64`) | Android (`arm64-v8a` / `armeabi-v7a` / `x86_64`) |
+| --- | --- | --- | --- | --- |
+| **SOCKS5 / HTTP / Mixed Proxy** | Full (`tokio` epoll) | Full (`tokio` IOCP, `TCP_NODELAY`) | Full (`tokio` kqueue, `TCP_NODELAY`) | Full (`tokio` epoll, `libzurvan.so` & Termux CLI) |
+| **System Proxy (`--system-proxy`)** | GNOME (`gsettings`) & KDE (`kwriteconfig5/6`) + RAII restore | Native Registry (`HKCU\...\Internet Settings`) + WinINet instant refresh + RAII restore | Dynamic active Network Service (`networksetup`) + exact RAII snapshot/restore | `VpnService` system-wide VPN routing |
+| **Full-System TUN (`--tun`)** | Native `/dev/net/tun` + `ip -batch` (`table 2026`) | Native **Wintun** (`wintun.dll`, 4 MiB ring) + IP Helper API | Native Darwin **`utun`** (`PF_SYSTEM` + `AsyncFd`) + `ifconfig`/`route`/`networksetup` Split-DNS | Native **`VpnService` FD handoff** (`AndroidTunDevice`, zero-root) + FakeIP Split-DNS |
+| **Loop Prevention** | `SO_MARK = 0xFF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` (`GetBestInterfaceEx`) | `IP_BOUND_IF` / `IPV6_BOUND_IF` (`route -n get default`) | Automatic **`VpnService.protect(fd)`** (C callback or `SCM_RIGHTS` `protect_path`) |
+| **Process Routing (`process_name`)** | `/proc/net/{tcp,udp}` + `/proc/<pid>/comm` | `GetExtendedTcpTable` / `GetExtendedUdpTable` + `QueryFullProcessImageNameW` | Native `libproc` (`proc_listallpids` + `proc_pidfdinfo` + `proc_pidpath`) | `VpnService` app filter + pluggable `ProcessLookupHook` (`ConnectivityManager`) & `/proc` UID |
+| **Graceful Shutdown & Reload** | `SIGINT` / `SIGTERM` / `SIGHUP` (hot reload) | `Ctrl+C` + `SetConsoleCtrlHandler` (`CTRL_CLOSE` / `CTRL_SHUTDOWN`) + UTF-8 console | `SIGINT` / `SIGTERM` / `SIGHUP` (hot reload) | `onRevoke` / `onDestroy` → `zurvan_stop()` + `zurvan_reload()` |
+| **Service / Packaging** | `packaging/zurvan.service` (`systemd`) | `packaging/install-windows-service.ps1` + release `.zip` with signed `wintun.dll` | `packaging/com.zurvan.proxy.plist` + `install-macos-service.sh` (`launchd`) | `packaging/android/` (`build-android.sh`, `ZurvanCore.kt`, `ZurvanVpnService.kt`, `zurvan.h`) |
 
 ## Quick start
 
@@ -71,6 +71,8 @@ Clients / TUN / TPROXY / SOCKS5 / HTTP / Mixed
 - Rust `1.90+` (workspace uses Rust Edition 2024; `rust-toolchain.toml` pins the exact toolchain)
 - **Linux**: `splice`, `TPROXY`, and `io_uring` offloads activate automatically
 - **Windows**: Windows 10/11 (`x86_64` or `aarch64`); place official signed `wintun.dll` alongside `zurvan.exe` (included in Windows release `.zip` archives) and run an elevated PowerShell/Terminal for `--tun`
+- **macOS**: macOS 12+ (Apple Silicon `aarch64` or Intel `x86_64`); uses built-in Darwin `utun` (no third-party kernel extension required; run with `sudo` for `--tun`)
+- **Android**: Android 7.0+ (API 24+); build `libzurvan.so` (`--features mobile`, `< 25 MB` RSS profile) via `packaging/android/build-android.sh` and integrate with `ZurvanVpnService.kt` (no root required)
 
 ### Build
 
@@ -118,6 +120,30 @@ cargo build --profile embedded -p zurvan-cli --no-default-features --features li
 
 # Optional: install as an always-on background SYSTEM service task (NSSM-free, Administrator)
 .\packaging\install-windows-service.ps1 -Action Install -ConfigPath "C:\ProgramData\Zurvan\config.toml" -EnableTun
+```
+
+### macOS quick start (Terminal)
+
+```bash
+# Start local Mixed SOCKS5 + HTTP proxy on 127.0.0.1:1080 and enable macOS System Proxy
+./zurvan run --uri "vless://..." --system-proxy
+
+# Full-system native Darwin utun TUN mode with FakeIP Split-DNS (requires sudo)
+sudo ./zurvan run --uri "vless://..." --tun --fakeip
+
+# Inspect macOS diagnostics (OS version, root/sudo, default NIC, System Proxy, utun, HW crypto)
+./zurvan doctor
+
+# Optional: install as an always-on launchd LaunchDaemon
+sudo ./packaging/install-macos-service.sh install
+```
+
+### Android SDK quick start
+
+```bash
+# Build stripped mobile libzurvan.so for arm64-v8a, armeabi-v7a, and x86_64
+# Stages dist/android/jniLibs/, include/zurvan.h, ZurvanCore.kt, and ZurvanVpnService.kt
+./packaging/android/build-android.sh
 ```
 
 ### Minimal configuration (`config.toml`)
@@ -206,7 +232,7 @@ crates/zurvan-ffi/        C ABI & mobile SDK (cdylib/staticlib, --features mobil
 crates/zurvan-cli/        Unified zurvan CLI binary (full & lite profiles)
 benchmarks/               Criterion baseline docs and reproduction commands
 logo/                     Code-generated 2D/3D SVG & PNG brand assets, lockups, and backgrounds
-packaging/                Hardened systemd service unit & Windows background service installer
+packaging/                Linux systemd unit, Windows service script, macOS launchd daemon, Android SDK/NDK scripts
 scripts/                  Linux tc netem chaos lab and 72h soak monitor
 tests/interop/            Docker Compose cross-core interoperability lab
 ```

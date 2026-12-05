@@ -280,33 +280,253 @@ pub fn build_system_proxy_plan(
             (enable, disable)
         }
         SystemProxyBackend::MacOs => {
-            let http_port = cfg.http_port.to_string();
-            let socks_port = cfg.socks_port.to_string();
-            let enable = vec![
-                SysProxyCommand::new(
-                    "networksetup",
-                    ["-setwebproxy", "Wi-Fi", &cfg.host, &http_port],
-                ),
-                SysProxyCommand::new(
-                    "networksetup",
-                    ["-setsecurewebproxy", "Wi-Fi", &cfg.host, &http_port],
-                ),
-                SysProxyCommand::new(
-                    "networksetup",
-                    ["-setsocksfirewallproxy", "Wi-Fi", &cfg.host, &socks_port],
-                ),
-            ];
+            let service = "Wi-Fi";
+            let enable = build_macos_enable_commands(service, cfg);
             let disable = vec![
-                SysProxyCommand::new("networksetup", ["-setwebproxystate", "Wi-Fi", "off"]),
-                SysProxyCommand::new("networksetup", ["-setsecurewebproxystate", "Wi-Fi", "off"]),
+                SysProxyCommand::new("networksetup", ["-setwebproxystate", service, "off"]),
+                SysProxyCommand::new("networksetup", ["-setsecurewebproxystate", service, "off"]),
                 SysProxyCommand::new(
                     "networksetup",
-                    ["-setsocksfirewallproxystate", "Wi-Fi", "off"],
+                    ["-setsocksfirewallproxystate", service, "off"],
                 ),
             ];
             (enable, disable)
         }
         SystemProxyBackend::Windows | SystemProxyBackend::Unsupported => (Vec::new(), Vec::new()),
+    }
+}
+
+/// A single macOS `networksetup` proxy endpoint (HTTP, HTTPS, or SOCKS5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacOsProxyEndpoint {
+    pub enabled: bool,
+    pub server: String,
+    pub port: u16,
+}
+
+/// Snapshot of a macOS Network Service's proxy state captured before modification
+/// so RAII restore returns the exact previous settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacOsProxySnapshot {
+    pub service: String,
+    pub http: MacOsProxyEndpoint,
+    pub https: MacOsProxyEndpoint,
+    pub socks: MacOsProxyEndpoint,
+    pub bypass_domains: Vec<String>,
+}
+
+/// Parse `networksetup -listallhardwareports` to map a BSD interface (e.g. `en0`)
+/// to its macOS Network Service / Hardware Port name (e.g. `"Wi-Fi"`).
+pub fn parse_macos_hardware_ports(output: &str, bsd_device: &str) -> Option<String> {
+    let mut current_port: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Hardware Port:") {
+            current_port = Some(rest.trim().to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("Device:") {
+            if rest.trim() == bsd_device {
+                return current_port;
+            }
+            current_port = None;
+        }
+    }
+    None
+}
+
+/// Parse `networksetup -listallnetworkservices` into enabled service names
+/// (skipping the header line and `*`-prefixed disabled services).
+pub fn parse_macos_network_services(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('*'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parse the output of `networksetup -getwebproxy` / `-getsecurewebproxy` / `-getsocksfirewallproxy`.
+pub fn parse_macos_proxy_query(output: &str) -> MacOsProxyEndpoint {
+    let mut ep = MacOsProxyEndpoint::default();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Enabled:") {
+            ep.enabled = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(rest) = trimmed.strip_prefix("Server:") {
+            rest.trim().clone_into(&mut ep.server);
+        } else if let Some(rest) = trimmed.strip_prefix("Port:") {
+            ep.port = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    ep
+}
+
+/// Format bypass domains for `networksetup -setproxybypassdomains`, adding `*.local`
+/// and deduplicating entries.
+pub fn format_macos_bypass_domains(bypass: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |item: String| {
+        if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&item)) {
+            out.push(item);
+        }
+    };
+    for raw in bypass {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_unique(trimmed.to_owned());
+        }
+    }
+    push_unique("*.local".to_owned());
+    out
+}
+
+/// Build the `networksetup` commands to enable HTTP, HTTPS, SOCKS5, and bypass domains
+/// on a specific macOS Network Service.
+pub fn build_macos_enable_commands(service: &str, cfg: &SystemProxyConfig) -> Vec<SysProxyCommand> {
+    let http_port = cfg.http_port.to_string();
+    let socks_port = cfg.socks_port.to_string();
+    let mut cmds = vec![
+        SysProxyCommand::new(
+            "networksetup",
+            ["-setwebproxy", service, &cfg.host, &http_port],
+        ),
+        SysProxyCommand::new(
+            "networksetup",
+            ["-setsecurewebproxy", service, &cfg.host, &http_port],
+        ),
+        SysProxyCommand::new(
+            "networksetup",
+            ["-setsocksfirewallproxy", service, &cfg.host, &socks_port],
+        ),
+    ];
+    let bypass = format_macos_bypass_domains(&cfg.bypass);
+    if !bypass.is_empty() {
+        let mut args = vec!["-setproxybypassdomains".to_owned(), service.to_owned()];
+        args.extend(bypass);
+        cmds.push(SysProxyCommand::new("networksetup", args));
+    }
+    cmds
+}
+
+/// Build exact `networksetup` restore commands from a pre-change [`MacOsProxySnapshot`].
+pub fn build_macos_restore_commands(snap: &MacOsProxySnapshot) -> Vec<SysProxyCommand> {
+    let mut cmds = Vec::new();
+    let svc = snap.service.as_str();
+
+    for (ep, set_flag, state_flag) in [
+        (&snap.http, "-setwebproxy", "-setwebproxystate"),
+        (&snap.https, "-setsecurewebproxy", "-setsecurewebproxystate"),
+        (
+            &snap.socks,
+            "-setsocksfirewallproxy",
+            "-setsocksfirewallproxystate",
+        ),
+    ] {
+        if ep.enabled && !ep.server.is_empty() && ep.port > 0 {
+            let port = ep.port.to_string();
+            cmds.push(SysProxyCommand::new(
+                "networksetup",
+                [set_flag, svc, &ep.server, &port],
+            ));
+            cmds.push(SysProxyCommand::new(
+                "networksetup",
+                [state_flag, svc, "on"],
+            ));
+        } else {
+            cmds.push(SysProxyCommand::new(
+                "networksetup",
+                [state_flag, svc, "off"],
+            ));
+        }
+    }
+
+    let mut bypass_args = vec!["-setproxybypassdomains".to_owned(), svc.to_owned()];
+    if snap.bypass_domains.is_empty() {
+        bypass_args.push("Empty".to_owned());
+    } else {
+        bypass_args.extend(snap.bypass_domains.iter().cloned());
+    }
+    cmds.push(SysProxyCommand::new("networksetup", bypass_args));
+    cmds
+}
+
+/// Detect the active primary macOS Network Service name (e.g. `"Wi-Fi"`, `"Ethernet"`,
+/// `"USB 10/100/1000 LAN"`) by correlating the default egress BSD device (`en0`) with
+/// `networksetup -listallhardwareports`.
+pub fn detect_macos_active_service() -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let hw_out = Command::new("networksetup")
+            .arg("-listallhardwareports")
+            .output()
+            .map_err(ZurvanError::Io)?;
+        let hw_text = String::from_utf8_lossy(&hw_out.stdout);
+
+        if let Ok((_idx, bsd_iface)) = zurvan_net::detect_default_egress_interface()
+            && let Some(service) = parse_macos_hardware_ports(&hw_text, &bsd_iface)
+        {
+            return Ok(service);
+        }
+
+        let svc_out = Command::new("networksetup")
+            .arg("-listallnetworkservices")
+            .output()
+            .map_err(ZurvanError::Io)?;
+        let svc_text = String::from_utf8_lossy(&svc_out.stdout);
+        if let Some(first) = parse_macos_network_services(&svc_text).into_iter().next() {
+            return Ok(first);
+        }
+        Ok("Wi-Fi".to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(ZurvanError::Other(
+            "detect_macos_active_service is only available on macOS".to_owned(),
+        ))
+    }
+}
+
+/// Read the current macOS system proxy configuration for `service`.
+pub fn read_macos_system_proxy(service: &str) -> Result<MacOsProxySnapshot> {
+    #[cfg(target_os = "macos")]
+    {
+        let query = |flag: &str| -> Result<String> {
+            let out = Command::new("networksetup")
+                .args([flag, service])
+                .output()
+                .map_err(ZurvanError::Io)?;
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+
+        let http = parse_macos_proxy_query(&query("-getwebproxy")?);
+        let https = parse_macos_proxy_query(&query("-getsecurewebproxy")?);
+        let socks = parse_macos_proxy_query(&query("-getsocksfirewallproxy")?);
+        let bypass_raw = query("-getproxybypassdomains")?;
+        let bypass_domains: Vec<String> = bypass_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("There aren't any Any bypass")
+                    && !l.contains("There aren't any")
+            })
+            .map(str::to_owned)
+            .collect();
+
+        Ok(MacOsProxySnapshot {
+            service: service.to_owned(),
+            http,
+            https,
+            socks,
+            bypass_domains,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = service;
+        Err(ZurvanError::Other(
+            "read_macos_system_proxy is only available on macOS".to_owned(),
+        ))
     }
 }
 
@@ -720,6 +940,42 @@ impl SystemProxyGuard {
             return Ok(guard);
         }
 
+        #[cfg(target_os = "macos")]
+        if backend == SystemProxyBackend::MacOs {
+            let service = detect_macos_active_service().unwrap_or_else(|_| "Wi-Fi".to_owned());
+            let prev = read_macos_system_proxy(&service).unwrap_or_else(|_| MacOsProxySnapshot {
+                service: service.clone(),
+                ..MacOsProxySnapshot::default()
+            });
+            let enable_cmds = build_macos_enable_commands(&service, cfg);
+            let restore_cmds = build_macos_restore_commands(&prev);
+            let exec: SysProxyExecutor = Arc::new(run_sysproxy_command);
+            for cmd in &enable_cmds {
+                debug!(program = %cmd.program, args = ?cmd.args, "applying macOS system proxy");
+                if let Err(err) = (exec)(cmd) {
+                    warn!(error = %err, "macOS system proxy setup failed; rolling back");
+                    for rb in &restore_cmds {
+                        let _ = (exec)(rb);
+                    }
+                    return Err(err);
+                }
+            }
+            info!(
+                ?backend,
+                service = %service,
+                host = %cfg.host,
+                http_port = cfg.http_port,
+                socks_port = cfg.socks_port,
+                "macOS system proxy enabled"
+            );
+            return Ok(Self {
+                backend,
+                disable_cmds: Mutex::new(restore_cmds),
+                executor: exec,
+                windows_restore: Mutex::new(None),
+            });
+        }
+
         let exec: SysProxyExecutor = Arc::new(run_sysproxy_command);
         let guard = Self::enable_with(backend, cfg, exec)?;
         info!(
@@ -931,5 +1187,75 @@ mod tests {
         // Drop restores exact initial state (including deleting ProxyServer = None) and broadcasts refresh.
         assert_eq!(store.current(), initial);
         assert_eq!(store.refreshes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn macos_hardware_ports_and_snapshot_restore_commands() {
+        let hw_sample = "\
+Hardware Port: USB 10/100/1000 LAN
+Device: en5
+Ethernet Address: aa:bb:cc:dd:ee:01
+
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: aa:bb:cc:dd:ee:02
+";
+        assert_eq!(
+            parse_macos_hardware_ports(hw_sample, "en0").as_deref(),
+            Some("Wi-Fi")
+        );
+        assert_eq!(
+            parse_macos_hardware_ports(hw_sample, "en5").as_deref(),
+            Some("USB 10/100/1000 LAN")
+        );
+
+        let svc_sample = "\
+An asterisk (*) denotes that a network service is disabled.
+*Bluetooth PAN
+Wi-Fi
+USB 10/100/1000 LAN
+";
+        assert_eq!(
+            parse_macos_network_services(svc_sample),
+            vec!["Wi-Fi".to_owned(), "USB 10/100/1000 LAN".to_owned()]
+        );
+
+        let q = "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
+        let ep = parse_macos_proxy_query(q);
+        assert_eq!(
+            ep,
+            MacOsProxyEndpoint {
+                enabled: true,
+                server: "127.0.0.1".to_owned(),
+                port: 7890,
+            }
+        );
+
+        let snap = MacOsProxySnapshot {
+            service: "USB 10/100/1000 LAN".to_owned(),
+            http: ep,
+            https: MacOsProxyEndpoint::default(),
+            socks: MacOsProxyEndpoint::default(),
+            bypass_domains: vec!["corp.local".to_owned()],
+        };
+        let restore = build_macos_restore_commands(&snap);
+        assert!(
+            restore.iter().any(|c| {
+                c.args == ["-setwebproxy", "USB 10/100/1000 LAN", "127.0.0.1", "7890"]
+            })
+        );
+        assert!(
+            restore
+                .iter()
+                .any(|c| { c.args == ["-setsecurewebproxystate", "USB 10/100/1000 LAN", "off"] })
+        );
+        assert!(restore.iter().any(|c| {
+            c.args
+                == [
+                    "-setproxybypassdomains",
+                    "USB 10/100/1000 LAN",
+                    "corp.local",
+                ]
+        }));
     }
 }

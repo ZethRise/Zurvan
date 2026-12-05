@@ -606,8 +606,10 @@ impl ZurvanEngine {
 }
 
 fn configure_tun_egress_bypass(enabled: bool) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     zurvan_net::set_default_outbound_fwmark(enabled.then_some(0xFF));
-    #[cfg(windows)]
+
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if enabled {
             match zurvan_net::detect_default_egress_interface() {
@@ -615,14 +617,14 @@ fn configure_tun_egress_bypass(enabled: bool) {
                     info!(
                         if_index = if_idx,
                         interface = %alias,
-                        "detected Windows physical egress NIC for TUN loop prevention"
+                        "detected physical egress NIC for TUN loop prevention"
                     );
                     zurvan_net::set_default_outbound_if_index(Some(if_idx));
                 }
                 Err(err) => {
                     warn!(
                         error = %err,
-                        "failed to detect Windows physical egress NIC; outbound sockets will not bind IP_UNICAST_IF"
+                        "failed to detect physical egress NIC; outbound sockets will not bind interface index"
                     );
                     zurvan_net::set_default_outbound_if_index(None);
                 }
@@ -631,6 +633,14 @@ fn configure_tun_egress_bypass(enabled: bool) {
             zurvan_net::set_default_outbound_if_index(None);
         }
     }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        windows,
+        target_os = "macos"
+    )))]
+    let _ = enabled;
 }
 
 #[allow(clippy::too_many_lines)]

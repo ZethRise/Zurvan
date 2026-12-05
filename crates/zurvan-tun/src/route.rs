@@ -29,11 +29,15 @@ pub struct TunRouteConfig {
     pub interface_luid: Option<u64>,
     /// Windows physical egress NIC `if_index` for RFC1918 bypass routes.
     pub egress_if_index: Option<u32>,
-    /// Assigned IPv4 address + prefix for the TUN adapter (used by Windows IP Helper).
+    /// Physical default gateway IP (used on macOS for RFC1918 LAN/AirDrop bypass routes).
+    pub egress_gateway: Option<IpAddr>,
+    /// Active macOS Network Service name (e.g. `"Wi-Fi"`) for Split-DNS hijack & restore.
+    pub macos_service: Option<String>,
+    /// Assigned IPv4 address + prefix for the TUN adapter (used by Windows IP Helper / macOS `ifconfig`).
     pub inet4_address: Option<Ipv4Net>,
-    /// Assigned IPv6 address + prefix for the TUN adapter (used by Windows IP Helper).
+    /// Assigned IPv6 address + prefix for the TUN adapter (used by Windows IP Helper / macOS `ifconfig`).
     pub inet6_address: Option<Ipv6Net>,
-    /// Interface MTU (used by Windows `SetIpInterfaceEntry`).
+    /// Interface MTU (used by Windows `SetIpInterfaceEntry` / macOS `ifconfig`).
     pub mtu: u16,
 }
 
@@ -53,6 +57,8 @@ impl Default for TunRouteConfig {
             bypass_fwmark: 0x0000_00FF,
             interface_luid: None,
             egress_if_index: None,
+            egress_gateway: None,
+            macos_service: None,
             inet4_address: "172.19.0.1/30".parse().ok(),
             inet6_address: "fdfe:dcba:9876::1/126".parse().ok(),
             mtu: 1500,
@@ -198,6 +204,8 @@ pub struct RouteGuard {
     use_ip_batch: bool,
     #[cfg(windows)]
     windows_rollback: Mutex<Option<windows_route::WindowsRouteState>>,
+    #[cfg(target_os = "macos")]
+    macos_rollback: Mutex<Option<macos_route::MacOsRouteState>>,
 }
 
 impl std::fmt::Debug for RouteGuard {
@@ -240,12 +248,17 @@ impl RouteGuard {
             use_ip_batch: false,
             #[cfg(windows)]
             windows_rollback: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            macos_rollback: Mutex::new(None),
         })
     }
 
     /// Apply a [`TunRouteConfig`] directly to the live OS routing table with RAII rollback.
     ///
     /// - On Linux: batches all `ip` commands into a single `ip -batch -` invocation.
+    /// - On macOS: configures `utunN` via `ifconfig`, installs split-default & LAN bypass
+    ///   routes via `/sbin/route`, configures Split-DNS via `networksetup`, and restores all
+    ///   state verbatim on drop.
     /// - On Windows: uses IP Helper API (`CreateUnicastIpAddressEntry`, `SetIpInterfaceEntry`,
     ///   `SetInterfaceDnsSettings`, `CreateIpForwardEntry2`) with full RAII rollback.
     pub fn apply_system(cfg: &TunRouteConfig) -> zurvan_common::Result<Self> {
@@ -260,7 +273,18 @@ impl RouteGuard {
             })
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let state = macos_route::apply_macos_routes(cfg)?;
+            Ok(Self {
+                applied: Mutex::new(Vec::new()),
+                executor: Arc::new(|_| {}),
+                use_ip_batch: false,
+                macos_rollback: Mutex::new(Some(state)),
+            })
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let plan = build_route_plan(cfg);
             let rollback_exec: RollbackExecutor = Arc::new(|cmd: &str| {
@@ -298,6 +322,13 @@ impl RouteGuard {
             windows_route::rollback_windows_routes(state);
         }
 
+        #[cfg(target_os = "macos")]
+        if let Ok(mut slot) = self.macos_rollback.lock()
+            && let Some(state) = slot.take()
+        {
+            macos_route::rollback_macos_routes(state);
+        }
+
         if let Ok(mut applied) = self.applied.lock() {
             let actions: Vec<RouteAction> = applied.drain(..).rev().collect();
             if actions.is_empty() {
@@ -322,7 +353,7 @@ impl Drop for RouteGuard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_route_cmd(cmd: &str) -> zurvan_common::Result<()> {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     let Some((prog, args)) = parts.split_first() else {
@@ -352,9 +383,9 @@ mod windows_route {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
         CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-        DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, GetBestRoute2, GetIpInterfaceEntry,
-        InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-        MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
+        DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, GetBestRoute2,
+        GetIpInterfaceEntry, InitializeIpForwardEntry, InitializeUnicastIpAddressEntry,
+        MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
         SetIpInterfaceEntry,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
@@ -468,32 +499,69 @@ mod windows_route {
     }
 
     fn set_adapter_dns(guid: Option<GUID>, interface_name: &str, dns_servers: &[IpAddr]) {
-        let dns_list: Vec<String> = dns_servers.iter().map(ToString::to_string).collect();
-        let joined = dns_list.join(",");
+        // Windows `SetInterfaceDnsSettings` requires separate IPv4 (`DNS_SETTING_NAMESERVER`)
+        // and IPv6 (`DNS_SETTING_IPV6 | DNS_SETTING_NAMESERVER`) calls; mixing address families
+        // in one call fails with ERROR_INVALID_PARAMETER (87).
+        let v4_dns: Vec<String> = dns_servers
+            .iter()
+            .filter(|ip| ip.is_ipv4())
+            .map(ToString::to_string)
+            .collect();
+        let v6_dns: Vec<String> = dns_servers
+            .iter()
+            .filter(|ip| ip.is_ipv6())
+            .map(ToString::to_string)
+            .collect();
 
         if let Some(g) = guid {
-            let mut wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
-            let settings = DNS_INTERFACE_SETTINGS {
-                Version: DNS_INTERFACE_SETTINGS_VERSION1,
-                Flags: u64::from(DNS_SETTING_NAMESERVER),
-                NameServer: wide.as_mut_ptr(),
-                ..DNS_INTERFACE_SETTINGS::default()
-            };
-            // SAFETY: `wide` stays alive for the synchronous `SetInterfaceDnsSettings` call.
-            #[allow(unsafe_code)]
-            let rc = unsafe { SetInterfaceDnsSettings(g, &raw const settings) };
-            if rc == NO_ERROR {
-                debug!(dns = %joined, "applied Windows TUN DNS via SetInterfaceDnsSettings");
+            let mut v4_ok = v4_dns.is_empty();
+            if !v4_dns.is_empty() {
+                let joined = v4_dns.join(",");
+                let mut wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
+                let settings = DNS_INTERFACE_SETTINGS {
+                    Version: DNS_INTERFACE_SETTINGS_VERSION1,
+                    Flags: u64::from(DNS_SETTING_NAMESERVER),
+                    NameServer: wide.as_mut_ptr(),
+                    ..DNS_INTERFACE_SETTINGS::default()
+                };
+                // SAFETY: `wide` stays alive for the synchronous `SetInterfaceDnsSettings` call.
+                #[allow(unsafe_code)]
+                let rc = unsafe { SetInterfaceDnsSettings(g, &raw const settings) };
+                if rc == NO_ERROR {
+                    debug!(dns = %joined, "applied Windows IPv4 TUN DNS via SetInterfaceDnsSettings");
+                    v4_ok = true;
+                } else {
+                    warn!(
+                        win32_err = rc,
+                        "SetInterfaceDnsSettings (IPv4) failed; falling back to netsh"
+                    );
+                }
+            }
+            if !v6_dns.is_empty() {
+                let joined = v6_dns.join(",");
+                let mut wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
+                let settings = DNS_INTERFACE_SETTINGS {
+                    Version: DNS_INTERFACE_SETTINGS_VERSION1,
+                    Flags: u64::from(DNS_SETTING_IPV6 | DNS_SETTING_NAMESERVER),
+                    NameServer: wide.as_mut_ptr(),
+                    ..DNS_INTERFACE_SETTINGS::default()
+                };
+                // SAFETY: `wide` stays alive for the synchronous `SetInterfaceDnsSettings` call.
+                #[allow(unsafe_code)]
+                let rc = unsafe { SetInterfaceDnsSettings(g, &raw const settings) };
+                if rc == NO_ERROR {
+                    debug!(dns = %joined, "applied Windows IPv6 TUN DNS via SetInterfaceDnsSettings");
+                } else {
+                    warn!(win32_err = rc, "SetInterfaceDnsSettings (IPv6) failed");
+                }
+            }
+            if v4_ok {
                 return;
             }
-            warn!(
-                win32_err = rc,
-                "SetInterfaceDnsSettings failed; falling back to netsh"
-            );
         }
 
         // Fallback to `netsh` for older Windows builds.
-        if let Some(IpAddr::V4(v4)) = dns_servers.iter().find(|ip| ip.is_ipv4()) {
+        if let Some(v4) = v4_dns.first() {
             let _ = std::process::Command::new("netsh")
                 .args([
                     "interface",
@@ -722,18 +790,23 @@ mod windows_route {
                 let _ = DeleteIpForwardEntry2(&raw const row);
             }
         }
-        // Clear DNS settings on the Wintun adapter.
+        // Clear IPv4 & IPv6 DNS settings on the Wintun adapter.
         if let Some(g) = state.interface_guid {
-            let settings = DNS_INTERFACE_SETTINGS {
-                Version: DNS_INTERFACE_SETTINGS_VERSION1,
-                Flags: u64::from(DNS_SETTING_NAMESERVER),
-                NameServer: std::ptr::null_mut(),
-                ..DNS_INTERFACE_SETTINGS::default()
-            };
-            // SAFETY: Clearing NameServer with NULL resets DNS on the interface.
-            #[allow(unsafe_code)]
-            unsafe {
-                let _ = SetInterfaceDnsSettings(g, &raw const settings);
+            for flags in [
+                u64::from(DNS_SETTING_NAMESERVER),
+                u64::from(DNS_SETTING_IPV6 | DNS_SETTING_NAMESERVER),
+            ] {
+                let settings = DNS_INTERFACE_SETTINGS {
+                    Version: DNS_INTERFACE_SETTINGS_VERSION1,
+                    Flags: flags,
+                    NameServer: std::ptr::null_mut(),
+                    ..DNS_INTERFACE_SETTINGS::default()
+                };
+                // SAFETY: Clearing NameServer with NULL resets DNS on the interface.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = SetInterfaceDnsSettings(g, &raw const settings);
+                }
             }
         } else {
             let _ = std::process::Command::new("netsh")
@@ -746,6 +819,250 @@ mod windows_route {
                     "source=dhcp",
                 ])
                 .output();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_route {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::process::Command;
+
+    use ipnet::IpNet;
+    use tracing::{debug, warn};
+    use zurvan_common::{Result, ZurvanError};
+
+    use super::TunRouteConfig;
+
+    pub(super) struct MacOsRouteState {
+        rollback_routes: Vec<Vec<String>>,
+        dns_restore: Option<(String, Vec<String>)>,
+    }
+
+    fn run_cmd(prog: &str, args: &[String]) -> Result<()> {
+        debug!(program = prog, ?args, "executing macOS TUN network command");
+        let output = Command::new(prog)
+            .args(args)
+            .output()
+            .map_err(ZurvanError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ZurvanError::Other(format!(
+                "`{prog} {}` failed: {}",
+                args.join(" "),
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn flush_macos_dns_cache() {
+        let _ = Command::new("dscacheutil").arg("-flushcache").output();
+        let _ = Command::new("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output();
+    }
+
+    fn snapshot_macos_dns(service: &str) -> Vec<String> {
+        let Ok(output) = Command::new("networksetup")
+            .args(["-getdnsservers", service])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.contains("There aren't any DNS Servers"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn set_macos_dns(service: &str, servers: &[String]) {
+        let mut args = vec!["-setdnsservers".to_owned(), service.to_owned()];
+        if servers.is_empty() {
+            args.push("Empty".to_owned());
+        } else {
+            args.extend(servers.iter().cloned());
+        }
+        if let Err(err) = run_cmd("networksetup", &args) {
+            warn!(service, error = %err, "failed to update macOS DNS servers");
+        }
+    }
+
+    fn ipv4_peer_for(addr: Ipv4Addr) -> Ipv4Addr {
+        let oct = addr.octets();
+        let peer_last = if oct[3] < 254 { oct[3] + 1 } else { oct[3] - 1 };
+        Ipv4Addr::new(oct[0], oct[1], oct[2], peer_last)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn apply_macos_routes(cfg: &TunRouteConfig) -> Result<MacOsRouteState> {
+        let iface = cfg.interface.as_str();
+        let mtu = cfg.mtu.to_string();
+
+        // 1. Configure utun IPv4 & IPv6 addresses and bring interface up.
+        if let Some(v4) = cfg.inet4_address {
+            let local = v4.addr().to_string();
+            let peer = ipv4_peer_for(v4.addr()).to_string();
+            let netmask = v4.netmask().to_string();
+            run_cmd(
+                "/sbin/ifconfig",
+                &[
+                    iface.to_owned(),
+                    "inet".to_owned(),
+                    local,
+                    peer,
+                    "netmask".to_owned(),
+                    netmask,
+                    "mtu".to_owned(),
+                    mtu,
+                    "up".to_owned(),
+                ],
+            )?;
+        }
+        if let Some(v6) = cfg.inet6_address {
+            let v6_cidr = format!("{}/{}", v6.addr(), v6.prefix_len());
+            if let Err(err) = run_cmd(
+                "/sbin/ifconfig",
+                &[
+                    iface.to_owned(),
+                    "inet6".to_owned(),
+                    v6_cidr,
+                    "up".to_owned(),
+                ],
+            ) {
+                warn!(error = %err, "macOS IPv6 utun address assignment failed (continuing with IPv4)");
+            }
+        }
+
+        let mut rollback_routes: Vec<Vec<String>> = Vec::new();
+        let mut dns_restore: Option<(String, Vec<String>)> = None;
+
+        if !cfg.auto_route {
+            return Ok(MacOsRouteState {
+                rollback_routes,
+                dns_restore,
+            });
+        }
+
+        // 2. Install split-default routes pointing into utunN.
+        let mut add_route = |add_args: Vec<String>, del_args: Vec<String>| -> Result<()> {
+            // Clear stale route if a prior run crashed.
+            let _ = run_cmd("/sbin/route", &del_args);
+            if let Err(err) = run_cmd("/sbin/route", &add_args) {
+                rollback_macos_routes(MacOsRouteState {
+                    rollback_routes: std::mem::take(&mut rollback_routes),
+                    dns_restore: None,
+                });
+                return Err(err);
+            }
+            rollback_routes.push(del_args);
+            Ok(())
+        };
+
+        if cfg.inet4_address.is_some() {
+            for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
+                add_route(
+                    vec![
+                        "-n".into(),
+                        "add".into(),
+                        "-net".into(),
+                        cidr.into(),
+                        "-interface".into(),
+                        iface.into(),
+                    ],
+                    vec![
+                        "-n".into(),
+                        "delete".into(),
+                        "-net".into(),
+                        cidr.into(),
+                        "-interface".into(),
+                        iface.into(),
+                    ],
+                )?;
+            }
+        }
+        if cfg.inet6_address.is_some() {
+            for cidr in ["::/1", "8000::/1"] {
+                let del_args = vec![
+                    "-n".into(),
+                    "delete".into(),
+                    "-inet6".into(),
+                    cidr.into(),
+                    "-interface".into(),
+                    iface.into(),
+                ];
+                let add_args = vec![
+                    "-n".into(),
+                    "add".into(),
+                    "-inet6".into(),
+                    cidr.into(),
+                    "-interface".into(),
+                    iface.into(),
+                ];
+                let _ = run_cmd("/sbin/route", &del_args);
+                if run_cmd("/sbin/route", &add_args).is_ok() {
+                    rollback_routes.push(del_args);
+                }
+            }
+        }
+
+        // 3. Install RFC1918 LAN / AirDrop bypass routes via physical default gateway.
+        if let Some(IpAddr::V4(gw)) = cfg.egress_gateway {
+            let gw_str = gw.to_string();
+            for subnet in &cfg.excluded_subnets {
+                if let IpNet::V4(v4net) = subnet {
+                    if v4net.addr().is_loopback() {
+                        continue;
+                    }
+                    let cidr = format!("{}/{}", v4net.network(), v4net.prefix_len());
+                    let del_args = vec!["-n".into(), "delete".into(), "-net".into(), cidr.clone()];
+                    let add_args = vec![
+                        "-n".into(),
+                        "add".into(),
+                        "-net".into(),
+                        cidr,
+                        gw_str.clone(),
+                    ];
+                    let _ = run_cmd("/sbin/route", &del_args);
+                    if run_cmd("/sbin/route", &add_args).is_ok() {
+                        rollback_routes.push(del_args);
+                    }
+                }
+            }
+        }
+
+        // 4. Snapshot and hijack macOS Network Service DNS for Split-DNS / FakeIP.
+        if let Some(service) = &cfg.macos_service {
+            let prev_dns = snapshot_macos_dns(service);
+            let target_dns: Vec<String> = if cfg.dns_servers.is_empty() {
+                cfg.inet4_address
+                    .map(|v4| vec![ipv4_peer_for(v4.addr()).to_string()])
+                    .unwrap_or_default()
+            } else {
+                cfg.dns_servers.iter().map(ToString::to_string).collect()
+            };
+            if !target_dns.is_empty() {
+                set_macos_dns(service, &target_dns);
+                flush_macos_dns_cache();
+                dns_restore = Some((service.clone(), prev_dns));
+            }
+        }
+
+        Ok(MacOsRouteState {
+            rollback_routes,
+            dns_restore,
+        })
+    }
+
+    pub(super) fn rollback_macos_routes(state: MacOsRouteState) {
+        for del_args in state.rollback_routes.into_iter().rev() {
+            let _ = run_cmd("/sbin/route", &del_args);
+        }
+        if let Some((service, prev_dns)) = state.dns_restore {
+            set_macos_dns(&service, &prev_dns);
+            flush_macos_dns_cache();
         }
     }
 }

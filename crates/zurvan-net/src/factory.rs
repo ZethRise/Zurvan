@@ -67,10 +67,6 @@ impl TcpListenerFactory {
         }
         if let Some(iface) = &self.options.bind_interface {
             platform::bind_interface(&socket, domain, iface)?;
-        } else if !addr.ip().is_loopback()
-            && let Some(if_idx) = default_outbound_if_index()
-        {
-            platform::bind_interface_index(&socket, domain, if_idx)?;
         }
         if self.options.transparent {
             platform::set_transparent(&socket, domain, true)?;
@@ -148,6 +144,11 @@ impl TcpDialer {
         }
         if let Some(algo) = &self.options.congestion_control {
             platform::set_tcp_congestion(&socket, algo)?;
+        }
+        #[cfg(unix)]
+        if !target.ip().is_loopback() {
+            use std::os::unix::io::AsRawFd;
+            protect_raw_fd(socket.as_raw_fd())?;
         }
 
         if let Some(bind_addr) = self.options.bind_addr {
@@ -251,6 +252,11 @@ impl UdpSocketFactory {
         if self.options.transparent {
             platform::set_transparent(&socket, domain, true)?;
         }
+        #[cfg(unix)]
+        if !addr.ip().is_loopback() {
+            use std::os::unix::io::AsRawFd;
+            protect_raw_fd(socket.as_raw_fd())?;
+        }
 
         socket.bind(&SockAddr::from(addr))?;
         Ok(socket.into())
@@ -349,6 +355,47 @@ pub fn default_outbound_if_index() -> Option<u32> {
         0 => None,
         idx => Some(idx),
     }
+}
+
+/// Callback invoked for every non-loopback outbound socket descriptor before `connect`/`bind`
+/// (e.g. Android `VpnService.protect(fd)`).
+pub type SocketProtector = std::sync::Arc<dyn Fn(i32) -> io::Result<()> + Send + Sync>;
+
+static SOCKET_PROTECTOR: std::sync::OnceLock<std::sync::RwLock<Option<SocketProtector>>> =
+    std::sync::OnceLock::new();
+
+/// Install or clear the process-wide outbound socket protector (e.g. Android `VpnService.protect`).
+pub fn set_socket_protector(protector: Option<SocketProtector>) {
+    let lock = SOCKET_PROTECTOR.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = protector;
+    }
+}
+
+/// Convenience helper installing a process-wide [`SocketProtector`] that forwards socket FDs
+/// to an Android `VpnService` `protect_path` Unix domain socket via `SCM_RIGHTS`.
+pub fn set_protect_socket_path(path: Option<std::path::PathBuf>) {
+    match path {
+        Some(sock_path) => {
+            let protector: SocketProtector = std::sync::Arc::new(move |fd: i32| {
+                platform::protect_fd_via_unix_socket(&sock_path, fd)
+            });
+            set_socket_protector(Some(protector));
+        }
+        None => set_socket_protector(None),
+    }
+}
+
+/// Invoke the registered process-wide [`SocketProtector`] (if any) on `fd`.
+pub fn protect_raw_fd(fd: i32) -> io::Result<()> {
+    let Some(lock) = SOCKET_PROTECTOR.get() else {
+        return Ok(());
+    };
+    let protector = lock.read().ok().and_then(|g| g.clone());
+    if let Some(cb) = protector {
+        cb(fd)?;
+    }
+    Ok(())
 }
 
 /// Resolve `host:port` with a 60-second in-process cache, sorting IPv4 addresses first.

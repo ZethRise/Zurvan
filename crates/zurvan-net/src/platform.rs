@@ -212,8 +212,79 @@ pub fn bind_interface_index(socket: &Socket, domain: Domain, if_index: u32) -> i
     }
 }
 
+/// Parse the output of macOS `route -n get default` into `(interface_name, optional_gateway_ip)`.
+pub fn parse_macos_route_get_default(output: &str) -> Option<(String, Option<std::net::IpAddr>)> {
+    let mut iface: Option<String> = None;
+    let mut gateway: Option<std::net::IpAddr> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("interface:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                iface = Some(val.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("gateway:") {
+            let val = rest.trim();
+            if let Ok(ip) = val.parse::<std::net::IpAddr>() {
+                gateway = Some(ip);
+            }
+        }
+    }
+    iface.map(|name| (name, gateway))
+}
+
+/// Discovers the active physical default egress interface `(if_index, alias, optional_gateway)`
+/// on Windows (`GetBestInterfaceEx`) and macOS (`route -n get default` + `if_nametoindex`)
+/// with zero DNS latency.
+pub fn detect_default_egress_gateway() -> Result<(u32, String, Option<std::net::IpAddr>)> {
+    #[cfg(windows)]
+    {
+        let (idx, alias) = detect_default_egress_interface()?;
+        Ok((idx, alias, None))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+
+        let output = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+            .map_err(ZurvanError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ZurvanError::Other(format!(
+                "route -n get default failed: {}",
+                stderr.trim()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (iface, gateway) = parse_macos_route_get_default(&stdout).ok_or_else(|| {
+            ZurvanError::Other("no default egress interface found in `route -n get default`".into())
+        })?;
+        let c_name = CString::new(iface.as_str()).map_err(|_| {
+            ZurvanError::Other("default interface name contains interior NUL byte".into())
+        })?;
+        // SAFETY: `c_name` is a valid NUL-terminated C string passed to POSIX `if_nametoindex`.
+        #[allow(unsafe_code)]
+        let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if idx == 0 {
+            return Err(ZurvanError::Io(io::Error::last_os_error()));
+        }
+        Ok((idx, iface, gateway))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err(ZurvanError::Other(
+            "detect_default_egress_gateway is only implemented on Windows and macOS".to_owned(),
+        ))
+    }
+}
+
 /// Discovers the active physical default egress interface `(if_index, alias)` using the
-/// Windows IP Helper API (`GetBestInterfaceEx` targeting `1.1.1.1:443`) with zero DNS latency.
+/// Windows IP Helper API (`GetBestInterfaceEx` targeting `1.1.1.1:443`) or macOS
+/// `route -n get default` + `if_nametoindex`, with zero DNS latency.
 pub fn detect_default_egress_interface() -> Result<(u32, String)> {
     #[cfg(windows)]
     {
@@ -277,10 +348,16 @@ pub fn detect_default_egress_interface() -> Result<(u32, String)> {
         Ok((best_if_index, alias))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (idx, iface, _gw) = detect_default_egress_gateway()?;
+        Ok((idx, iface))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err(ZurvanError::Other(
-            "detect_default_egress_interface is only implemented on Windows".to_owned(),
+            "detect_default_egress_interface is only implemented on Windows and macOS".to_owned(),
         ))
     }
 }
@@ -368,5 +445,192 @@ fn setsockopt_i32(
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// Send `fd` over a Unix domain socket at `socket_path` using `SCM_RIGHTS` and wait for a
+/// 1-byte ack (compatible with Android `VpnService` `protect_path` servers).
+pub fn protect_fd_via_unix_socket(socket_path: &std::path::Path, fd: i32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        // Allocate properly aligned ancillary buffer for one `c_int` FD.
+        #[repr(C)]
+        union CmsgBuf {
+            _align: libc::cmsghdr,
+            buf: [u8; 64],
+        }
+
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+
+        let mut dummy: u8 = 0;
+        let mut iov = libc::iovec {
+            iov_base: (&raw mut dummy).cast::<libc::c_void>(),
+            iov_len: 1,
+        };
+        let mut cmsg_buf = CmsgBuf { buf: [0_u8; 64] };
+
+        // SAFETY: `CMSG_SPACE` / `CMSG_LEN` / `CMSG_FIRSTHDR` / `CMSG_DATA` are standard POSIX
+        // macros operating on our properly aligned 64-byte `cmsg_buf` (which exceeds
+        // `CMSG_SPACE(sizeof(c_int))` = 24 bytes on 64-bit Unix).
+        #[allow(unsafe_code, clippy::useless_conversion)]
+        let sent = unsafe {
+            let space =
+                libc::CMSG_SPACE(u32::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4))
+                    as usize;
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.buf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = space.try_into().unwrap_or(0);
+
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            if cmsg.is_null() {
+                return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len =
+                libc::CMSG_LEN(u32::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4))
+                    .try_into()
+                    .unwrap_or(0);
+            std::ptr::copy_nonoverlapping(
+                (&raw const fd).cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::c_int>(),
+            );
+
+            libc::sendmsg(stream.as_raw_fd(), &raw const msg, 0)
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Require an explicit 1-byte status ack from the protect server (0 = protected).
+        // Failing closed on EOF or error prevents unprotected sockets from leaking into TUN.
+        let mut ack = [0_u8; 1];
+        stream.read_exact(&mut ack)?;
+        if ack[0] != 0 {
+            return Err(io::Error::other(format!(
+                "VpnService protect server rejected fd {fd} (status {})",
+                ack[0]
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, fd);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SCM_RIGHTS socket protection is only supported on Unix/Android",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_macos_route_get_default_output() {
+        let sample = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        let (iface, gw) = parse_macos_route_get_default(sample).unwrap();
+        assert_eq!(iface, "en0");
+        assert_eq!(gw, Some("192.168.1.1".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scm_rights_protect_fd_roundtrip_over_unix_socket() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("zurvan-protect-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("protect.sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 1];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+                iov_len: 1,
+            };
+            let mut cbuf = [0_u8; 64];
+            #[allow(unsafe_code, clippy::useless_conversion)]
+            let received_fd = unsafe {
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+                msg.msg_controllen = cbuf.len().try_into().unwrap_or(0);
+                let n = libc::recvmsg(conn.as_raw_fd(), &raw mut msg, 0);
+                assert!(n >= 0);
+                let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                assert!(!cmsg.is_null());
+                let mut rfd: libc::c_int = -1;
+                std::ptr::copy_nonoverlapping(
+                    libc::CMSG_DATA(cmsg),
+                    (&raw mut rfd).cast::<u8>(),
+                    std::mem::size_of::<libc::c_int>(),
+                );
+                libc::close(rfd);
+                rfd
+            };
+            assert!(received_fd >= 0);
+            conn.write_all(&[0_u8]).unwrap();
+        });
+
+        let dummy_sock = Socket::new(Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        protect_fd_via_unix_socket(&sock_path, dummy_sock.as_raw_fd()).unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scm_rights_protect_fd_fails_closed_on_eof_or_nonzero_ack() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("zurvan-protect-failclosed-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("protect.sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            // 1st connection: close immediately (EOF without ack) -> must fail closed.
+            let (conn1, _) = listener.accept().unwrap();
+            drop(conn1);
+            // 2nd connection: send non-zero rejection status (1) -> must fail closed.
+            let (mut conn2, _) = listener.accept().unwrap();
+            let _ = conn2.write_all(&[1_u8]);
+        });
+
+        let dummy_sock = Socket::new(Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        assert!(protect_fd_via_unix_socket(&sock_path, dummy_sock.as_raw_fd()).is_err());
+        assert!(protect_fd_via_unix_socket(&sock_path, dummy_sock.as_raw_fd()).is_err());
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -108,6 +108,7 @@ impl Inbound for TunInbound {
         &self.tag
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
@@ -178,11 +179,84 @@ impl Inbound for TunInbound {
                 // then `device` drops (stopping reader thread & closing Wintun adapter).
                 res
             }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            #[cfg(target_os = "macos")]
+            {
+                let device = zurvan_tun::MacOsTunDevice::open(&self.tun_cfg)?;
+                let mut route_cfg = self.route_cfg.clone();
+                route_cfg.interface = device.name().to_owned();
+                route_cfg.inet4_address = self.tun_cfg.inet4_address;
+                route_cfg.inet6_address = self.tun_cfg.inet6_address;
+                route_cfg.mtu = self.tun_cfg.mtu;
+                if route_cfg.egress_gateway.is_none()
+                    && let Ok((_idx, _iface, gw)) = zurvan_net::detect_default_egress_gateway()
+                {
+                    route_cfg.egress_gateway = gw;
+                }
+                if route_cfg.macos_service.is_none() {
+                    route_cfg.macos_service = crate::sysproxy::detect_macos_active_service().ok();
+                }
+
+                let _route_guard: Option<RouteGuard> = if route_cfg.auto_route {
+                    info!(
+                        tag = %self.tag,
+                        interface = %route_cfg.interface,
+                        gateway = ?route_cfg.egress_gateway,
+                        service = ?route_cfg.macos_service,
+                        "installing macOS utun IP, Split-DNS, and split-default routes"
+                    );
+                    Some(RouteGuard::apply_system(&route_cfg)?)
+                } else {
+                    None
+                };
+
+                let res = run_tun_device_loop(
+                    &self.tag,
+                    Arc::new(device),
+                    self.stack_cfg,
+                    Arc::clone(&self.handler),
+                    cancel,
+                )
+                .await;
+                // `_route_guard` drops here first (deleting routes & restoring DNS),
+                // then `device` drops (closing the `utun` fd).
+                res
+            }
+            #[cfg(target_os = "android")]
+            {
+                let raw_fd = self
+                    .tun_cfg
+                    .raw_fd
+                    .or_else(zurvan_tun::attached_tun_fd)
+                    .ok_or_else(|| {
+                        ZurvanError::Other(
+                            "Android TUN mode requires a VpnService TUN fd (call zurvan_attach_tun_fd before start)".into(),
+                        )
+                    })?;
+                let device = zurvan_tun::AndroidTunDevice::from_raw_fd(
+                    &self.tun_cfg.name,
+                    raw_fd,
+                    self.tun_cfg.mtu,
+                )?;
+                // Android VpnService.Builder manages system routes & DNS natively; no root `ip` commands needed.
+                run_tun_device_loop(
+                    &self.tag,
+                    Arc::new(device),
+                    self.stack_cfg,
+                    Arc::clone(&self.handler),
+                    cancel,
+                )
+                .await
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "android"
+            )))]
             {
                 let _ = cancel;
                 Err(ZurvanError::Other(
-                    "live TUN device opening is currently implemented for Linux (/dev/net/tun) and Windows (Wintun)"
+                    "live TUN device opening is implemented for Linux, Windows, macOS, and Android"
                         .into(),
                 ))
             }

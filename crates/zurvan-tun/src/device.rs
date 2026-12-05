@@ -159,3 +159,18 @@ pub fn is_tun_local_ip(cfg: &TunConfig, ip: IpAddr) -> bool {
         IpAddr::V6(v6) => cfg.inet6_address.is_some_and(|net| net.contains(&v6)),
     }
 }
+
+static ATTACHED_TUN_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Store or clear a pre-opened TUN file descriptor handed off by an Android `VpnService`
+/// or iOS `NEPacketTunnelProvider` via `zurvan-ffi`.
+pub fn set_attached_tun_fd(fd: Option<i32>) {
+    let raw = fd.filter(|&v| v >= 0).unwrap_or(-1);
+    ATTACHED_TUN_FD.store(raw, std::sync::atomic::Ordering::Release);
+}
+
+/// Read the currently attached pre-opened TUN file descriptor, if any.
+pub fn attached_tun_fd() -> Option<i32> {
+    let raw = ATTACHED_TUN_FD.load(std::sync::atomic::Ordering::Acquire);
+    (raw >= 0).then_some(raw)
+}

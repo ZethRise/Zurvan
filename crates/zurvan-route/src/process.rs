@@ -1,6 +1,8 @@
-//! Platform socket-to-process attribution (Linux `/proc` and Windows IP Helper API).
+//! Platform socket-to-process attribution (Linux/Android `/proc`, Android `ConnectivityManager` hook,
+//! macOS `libproc`, and Windows IP Helper API).
 
 use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use zurvan_common::Network;
 
@@ -13,30 +15,62 @@ pub struct ProcessInfo {
     pub exe_path: Option<String>,
 }
 
-/// Resolves the owning local process (`pid`, `uid`, `name`) for `local_addr` on Linux (`/proc`)
-/// and Windows (`GetExtendedTcpTable` / `GetExtendedUdpTable` + `QueryFullProcessImageNameW`).
+/// Optional platform callback for socket-to-process attribution (e.g. Android 10+
+/// `ConnectivityManager.getConnectionOwnerUid` + `PackageManager.getNameForUid`).
+pub type ProcessLookupHook = Arc<dyn Fn(SocketAddr, Network) -> Option<ProcessInfo> + Send + Sync>;
+
+static PROCESS_LOOKUP_HOOK: OnceLock<RwLock<Option<ProcessLookupHook>>> = OnceLock::new();
+
+/// Install or clear a custom process-attribution hook consulted before OS-native lookups.
+pub fn set_process_lookup_hook(hook: Option<ProcessLookupHook>) {
+    let lock = PROCESS_LOOKUP_HOOK.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = hook;
+    }
+}
+
+/// Resolves the owning local process (`pid`, `uid`, `name`) for `local_addr`.
 ///
-/// Returns `None` on unsupported platforms or when permissions/timing prevent attribution.
+/// Checks any registered [`ProcessLookupHook`] first (e.g. Android 10+ `ConnectivityManager`),
+/// then falls back to Linux/Android `/proc`, macOS `libproc`, or Windows IP Helper API.
 pub fn lookup_process_by_socket(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo> {
-    #[cfg(target_os = "linux")]
+    if let Some(lock) = PROCESS_LOOKUP_HOOK.get()
+        && let Ok(guard) = lock.read()
+        && let Some(hook) = guard.as_ref()
+        && let Some(info) = hook(local_addr, network)
+    {
+        return Some(info);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         linux_lookup(local_addr, network)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_lookup(local_addr, network)
     }
     #[cfg(target_os = "windows")]
     {
         windows_lookup(local_addr, network)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         let _ = (local_addr, network);
         None
     }
 }
 
-/// Extract the lowercase-preserving executable basename from a Windows path
-/// (e.g. `C:\Program Files\Google\Chrome\Application\chrome.exe` -> `chrome.exe`).
-#[cfg(any(target_os = "windows", test))]
-fn extract_windows_basename(exe_path: &str) -> String {
+/// Extract the executable basename from a path
+/// (e.g. `C:\Program Files\Google\Chrome\Application\chrome.exe` -> `chrome.exe`,
+/// `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` -> `Google Chrome`).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn extract_exe_basename(exe_path: &str) -> String {
     exe_path
         .rsplit(['\\', '/'])
         .next()
@@ -45,7 +79,7 @@ fn extract_windows_basename(exe_path: &str) -> String {
         .to_owned()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo> {
     let table_path = match (network, local_addr.is_ipv6()) {
         (Network::Tcp, false) => "/proc/net/tcp",
@@ -117,7 +151,14 @@ fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
             }
         }
     }
-    None
+    // Even when `/proc/<pid>/fd` is restricted (non-root Android or `hidepid=2` Linux),
+    // return the matched socket UID so `process_uid` routing rules still function.
+    Some(ProcessInfo {
+        pid: 0,
+        uid,
+        name: format!("uid-{uid}"),
+        exe_path: None,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -131,7 +172,7 @@ fn windows_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInf
     let exe_path = query_process_image_path(pid);
     let name = exe_path
         .as_deref()
-        .map_or_else(|| format!("pid-{pid}"), extract_windows_basename);
+        .map_or_else(|| format!("pid-{pid}"), extract_exe_basename);
     Some(ProcessInfo {
         pid,
         uid: 0,
@@ -412,20 +453,292 @@ fn query_process_image_path(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+#[cfg(target_os = "macos")]
+fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo> {
+    use std::ffi::c_void;
+    use std::net::IpAddr;
+
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_IN: libc::c_int = 1;
+    const SOCKINFO_TCP: libc::c_int = 2;
+    const INI_IPV4: u8 = 0x1;
+    const INI_IPV6: u8 = 0x2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: i64,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InSockInfoPrefix {
+        insi_fport: i32,
+        insi_lport: i32,
+        insi_gencnt: u64,
+        insi_flags: u32,
+        insi_flow: u32,
+        insi_vflag: u8,
+        insi_ip_ttl: u8,
+        rfu_1: u32,
+        insi_faddr: [u8; 16],
+        insi_laddr: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SocketInfo {
+        soi_stat: [u8; 136],
+        soi_so: u64,
+        soi_pcb: u64,
+        soi_type: i32,
+        soi_protocol: i32,
+        soi_family: i32,
+        soi_options: i16,
+        soi_linger: i16,
+        soi_state: i16,
+        soi_qlen: i16,
+        soi_incqlen: i16,
+        soi_qlimit: i16,
+        soi_timeo: i16,
+        soi_error: u16,
+        soi_oobmark: u32,
+        soi_rcv: [u32; 6],
+        soi_snd: [u32; 6],
+        soi_kind: i32,
+        rfu_1: u32,
+        // Both `pri_in` (SOCKINFO_IN) and `pri_tcp.tcpsi_ini` (SOCKINFO_TCP) start at offset 0.
+        insi: InSockInfoPrefix,
+        _proto_tail: [u8; 528 - std::mem::size_of::<InSockInfoPrefix>()],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SocketFdInfo {
+        pfi: ProcFileInfo,
+        psi: SocketInfo,
+    }
+
+    // 1. Enumerate all active PIDs.
+    // SAFETY: Passing NULL queries required byte count for `proc_listallpids`.
+    #[allow(unsafe_code)]
+    let pid_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if pid_bytes <= 0 {
+        return None;
+    }
+    let pid_cap = (pid_bytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+    let mut pids = vec![0_i32; pid_cap];
+    let pid_buf_bytes = i32::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).ok()?;
+    // SAFETY: `pids` has `pid_buf_bytes` writable bytes.
+    #[allow(unsafe_code)]
+    let pid_count =
+        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), pid_buf_bytes) };
+    if pid_count <= 0 {
+        return None;
+    }
+    let pid_count = (pid_count as usize).min(pids.len());
+
+    let want_port = local_addr.port();
+    let want_proto = match network {
+        Network::Tcp => libc::IPPROTO_TCP,
+        Network::Udp => libc::IPPROTO_UDP,
+    };
+
+    let fd_info_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let sock_fd_info_size = i32::try_from(std::mem::size_of::<SocketFdInfo>()).ok()?;
+    let mut fallback_match: Option<(u32, u32)> = None;
+
+    for &pid in &pids[..pid_count] {
+        if pid <= 0 {
+            continue;
+        }
+        // Query FD list size for this PID.
+        // SAFETY: Passing NULL queries required byte size for `PROC_PIDLISTFDS`.
+        #[allow(unsafe_code)]
+        let fds_bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if fds_bytes <= 0 {
+            continue;
+        }
+        let fd_cap = (fds_bytes as usize / fd_info_size) + 8;
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            fd_cap
+        ];
+        let fds_buf_bytes = i32::try_from(fds.len() * fd_info_size).unwrap_or(i32::MAX);
+        // SAFETY: `fds` has `fds_buf_bytes` writable bytes.
+        #[allow(unsafe_code)]
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast::<c_void>(),
+                fds_buf_bytes,
+            )
+        };
+        if filled <= 0 {
+            continue;
+        }
+        let fd_count = (filled as usize / fd_info_size).min(fds.len());
+
+        for fd_entry in &fds[..fd_count] {
+            if fd_entry.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+                continue;
+            }
+            // SAFETY: Zero-initialized POD `SocketFdInfo` filled by `proc_pidfdinfo`.
+            #[allow(unsafe_code)]
+            let (rc, sinfo) = unsafe {
+                let mut info: SocketFdInfo = std::mem::zeroed();
+                let res = libc::proc_pidfdinfo(
+                    pid,
+                    fd_entry.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    (&raw mut info).cast::<c_void>(),
+                    sock_fd_info_size,
+                );
+                (res, info)
+            };
+            if rc < sock_fd_info_size {
+                continue;
+            }
+            let kind = sinfo.psi.soi_kind;
+            if kind != SOCKINFO_IN && kind != SOCKINFO_TCP {
+                continue;
+            }
+            if sinfo.psi.soi_protocol != want_proto {
+                continue;
+            }
+            let lport = u16::from_be((sinfo.psi.insi.insi_lport & 0xFFFF) as u16);
+            if lport != want_port {
+                continue;
+            }
+
+            let vflag = sinfo.psi.insi.insi_vflag;
+            let exact_match = match local_addr.ip() {
+                IpAddr::V4(v4) if (vflag & INI_IPV4) != 0 => {
+                    let addr_bytes = &sinfo.psi.insi.insi_laddr[12..16];
+                    if addr_bytes == v4.octets() {
+                        true
+                    } else if addr_bytes == [0, 0, 0, 0] {
+                        fallback_match = Some((pid as u32, macos_pid_uid(pid)));
+                        false
+                    } else {
+                        false
+                    }
+                }
+                IpAddr::V6(v6) if (vflag & INI_IPV6) != 0 => {
+                    if sinfo.psi.insi.insi_laddr == v6.octets() {
+                        true
+                    } else if sinfo.psi.insi.insi_laddr == [0_u8; 16] {
+                        fallback_match = Some((pid as u32, macos_pid_uid(pid)));
+                        false
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+
+            if exact_match {
+                return Some(macos_build_process_info(pid as u32, macos_pid_uid(pid)));
+            }
+        }
+    }
+
+    fallback_match.map(|(pid, uid)| macos_build_process_info(pid, uid))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_uid(pid: libc::pid_t) -> u32 {
+    // SAFETY: Zero-initialized `proc_bsdinfo` filled by `proc_pidinfo(PROC_PIDTBSDINFO)`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut bsd: libc::proc_bsdinfo = std::mem::zeroed();
+        let sz = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+        let rc = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut bsd).cast::<std::ffi::c_void>(),
+            sz,
+        );
+        if rc >= sz { bsd.pbi_uid } else { 0 }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_build_process_info(pid: u32, uid: u32) -> ProcessInfo {
+    let mut path_buf = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `path_buf` has `PROC_PIDPATHINFO_MAXSIZE` writable bytes.
+    #[allow(unsafe_code)]
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            path_buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            u32::try_from(path_buf.len()).unwrap_or(4096),
+        )
+    };
+    let exe_path = if len > 0 {
+        let slice = &path_buf[..(len as usize).min(path_buf.len())];
+        Some(String::from_utf8_lossy(slice).into_owned())
+    } else {
+        None
+    };
+    let name = exe_path
+        .as_deref()
+        .map_or_else(|| format!("pid-{pid}"), extract_exe_basename);
+    ProcessInfo {
+        pid,
+        uid,
+        name,
+        exe_path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn windows_basename_extraction_handles_backslashes_and_slashes() {
+    fn exe_basename_extraction_handles_windows_and_macos_paths() {
         assert_eq!(
-            extract_windows_basename(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            extract_exe_basename(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
             "chrome.exe"
         );
         assert_eq!(
-            extract_windows_basename("C:/Users/Alice/AppData/Local/Discord/Discord.exe"),
+            extract_exe_basename("C:/Users/Alice/AppData/Local/Discord/Discord.exe"),
             "Discord.exe"
         );
-        assert_eq!(extract_windows_basename("curl.exe"), "curl.exe");
+        assert_eq!(
+            extract_exe_basename("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            "Google Chrome"
+        );
+        assert_eq!(extract_exe_basename("curl.exe"), "curl.exe");
+    }
+
+    #[test]
+    fn custom_process_lookup_hook_resolves_android_package_and_uid() {
+        let hook: ProcessLookupHook = Arc::new(|addr, net| {
+            (addr.port() == 43210 && net == Network::Tcp).then(|| ProcessInfo {
+                pid: 1234,
+                uid: 10245,
+                name: "com.android.chrome".to_owned(),
+                exe_path: None,
+            })
+        });
+        set_process_lookup_hook(Some(hook));
+        let found =
+            lookup_process_by_socket("127.0.0.1:43210".parse().unwrap(), Network::Tcp).unwrap();
+        assert_eq!(found.uid, 10245);
+        assert_eq!(found.name, "com.android.chrome");
+        set_process_lookup_hook(None);
     }
 }

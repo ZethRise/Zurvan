@@ -23,7 +23,9 @@ use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent, WaitForMultipleObjects,
 };
@@ -88,19 +90,18 @@ impl Drop for WintunApi {
 
 impl WintunApi {
     fn load() -> Result<(Self, PathBuf)> {
-        let mut candidates = wintun_search_paths();
-        // Final fallback: let Windows search System32 / PATH via bare "wintun.dll".
-        candidates.push(PathBuf::from("wintun.dll"));
-
-        let mut last_err = 0_u32;
-        for path in candidates {
+        // 1. Search explicit absolute paths first (never CWD — prevents DLL hijacking under Admin/UAC).
+        for path in wintun_search_paths() {
+            if !path.is_file() {
+                continue;
+            }
             let wide: Vec<u16> = path
                 .as_os_str()
                 .to_string_lossy()
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
+            // SAFETY: `wide` is a NUL-terminated UTF-16 absolute file path verified to exist.
             #[allow(unsafe_code)]
             let module = unsafe { LoadLibraryW(wide.as_ptr()) };
             if !module.is_null() {
@@ -118,10 +119,41 @@ impl WintunApi {
             }
             // SAFETY: `GetLastError` reads thread-local Win32 error state.
             #[allow(unsafe_code)]
-            {
-                last_err = unsafe { GetLastError() };
+            let err = unsafe { GetLastError() };
+            debug!(path = %path.display(), win32_err = err, "failed to load candidate wintun.dll");
+        }
+
+        // 2. Final fallback: load strictly from Windows System32 (LOAD_LIBRARY_SEARCH_SYSTEM32)
+        //    so an untrusted `wintun.dll` in the current working directory can NEVER be hijacked.
+        let sys_wide: Vec<u16> = "wintun.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `sys_wide` is NUL-terminated UTF-16; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts search to System32.
+        #[allow(unsafe_code)]
+        let module = unsafe {
+            LoadLibraryExW(
+                sys_wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if !module.is_null() {
+            match Self::bind_symbols(module) {
+                Ok(api) => return Ok((api, PathBuf::from("System32\\wintun.dll"))),
+                Err(err) => {
+                    // SAFETY: Free module if symbol resolution failed.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = FreeLibrary(module);
+                    }
+                    return Err(err);
+                }
             }
         }
+        // SAFETY: `GetLastError` reads thread-local Win32 error state.
+        #[allow(unsafe_code)]
+        let last_err = unsafe { GetLastError() };
 
         Err(ZurvanError::Other(format!(
             "failed to load wintun.dll (Win32 error {last_err}); place wintun.dll next to zurvan.exe or in %LOCALAPPDATA%\\Zurvan\\wintun.dll"
@@ -190,21 +222,27 @@ pub fn find_wintun_dll() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    // Check if `wintun.dll` is loadable from System32 / PATH.
+    // Check if `wintun.dll` is installed in Windows System32 (never CWD to prevent DLL hijacking).
     let wide: Vec<u16> = "wintun.dll"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `wide` is NUL-terminated UTF-16.
+    // SAFETY: `wide` is NUL-terminated UTF-16; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts search to System32.
     #[allow(unsafe_code)]
-    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if !module.is_null() {
-        // SAFETY: Balance `LoadLibraryW` with `FreeLibrary`.
+        // SAFETY: Balance `LoadLibraryExW` with `FreeLibrary`.
         #[allow(unsafe_code)]
         unsafe {
             let _ = FreeLibrary(module);
         }
-        return Some(PathBuf::from("wintun.dll (system PATH)"));
+        return Some(PathBuf::from("System32\\wintun.dll"));
     }
     None
 }
@@ -508,9 +546,16 @@ fn wintun_reader_loop(shared: &SharedWintun, tx: &mpsc::Sender<Bytes>, adapter_n
                 bytes
             };
 
-            if tx.blocking_send(packet).is_err() {
-                debug!(adapter = %adapter_name, "Wintun RX channel closed; exiting reader thread");
-                return;
+            match tx.try_send(packet) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Tail-drop under overload instead of blocking the reader thread (prevents shutdown deadlock).
+                    debug!(adapter = %adapter_name, "Wintun RX queue full; dropping packet");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    debug!(adapter = %adapter_name, "Wintun RX channel closed; exiting reader thread");
+                    return;
+                }
             }
         }
 

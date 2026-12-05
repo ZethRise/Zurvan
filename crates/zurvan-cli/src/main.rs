@@ -72,7 +72,7 @@ enum Command {
         #[arg(long = "system-proxy")]
         system_proxy: bool,
 
-        /// Enable full-system TUN mode (Linux `/dev/net/tun` or Windows Wintun + auto-route; requires root / Administrator).
+        /// Enable full-system TUN mode (Linux `/dev/net/tun`, Windows Wintun, or macOS `utun` + auto-route; requires root / Administrator).
         #[arg(long = "tun")]
         tun: bool,
 
@@ -1140,6 +1140,7 @@ fn cmd_geodata(url: &str, output: &std::path::Path, timeout_ms: u64) -> ExitCode
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_doctor() -> ExitCode {
     let hw = zurvan_crypto::HardwareCryptoCaps::detect();
     let ipv6_ready = std::net::TcpListener::bind("[::1]:0").is_ok();
@@ -1191,7 +1192,101 @@ fn cmd_doctor() -> ExitCode {
         );
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let sw_ver = |flag: &str| -> Option<String> {
+            std::process::Command::new("sw_vers")
+                .arg(flag)
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let os_ver = match (sw_ver("-productVersion"), sw_ver("-buildVersion")) {
+            (Some(v), Some(b)) => format!("macOS {v} ({b})"),
+            (Some(v), None) => format!("macOS {v}"),
+            _ => "macOS".to_owned(),
+        };
+        let root = zurvan_tun::is_root();
+        let egress_status = match zurvan_net::detect_default_egress_gateway() {
+            Ok((idx, iface, Some(gw))) => format!("{iface} (if_index={idx}, gw={gw})"),
+            Ok((idx, iface, None)) => format!("{iface} (if_index={idx})"),
+            Err(err) => format!("unavailable ({err})"),
+        };
+        let service = zurvan_core::detect_macos_active_service().ok();
+        let sysproxy_status = match service.as_deref() {
+            Some(svc) => match zurvan_core::read_macos_system_proxy(svc) {
+                Ok(snap) => {
+                    let mut active = Vec::new();
+                    if snap.http.enabled {
+                        active.push(format!("http={}:{}", snap.http.server, snap.http.port));
+                    }
+                    if snap.https.enabled {
+                        active.push(format!("https={}:{}", snap.https.server, snap.https.port));
+                    }
+                    if snap.socks.enabled {
+                        active.push(format!("socks={}:{}", snap.socks.server, snap.socks.port));
+                    }
+                    if active.is_empty() {
+                        format!("disabled ({svc})")
+                    } else {
+                        format!("enabled on {svc} ({})", active.join(", "))
+                    }
+                }
+                Err(err) => format!("unavailable ({err})"),
+            },
+            None => "no active network service detected".to_owned(),
+        };
+
+        println!("  OS          : {os_ver}");
+        println!("  arch        : {}", std::env::consts::ARCH);
+        println!("  allocator   : {}", active_allocator());
+        println!("  root/sudo   : {root}");
+        println!("  utun        : native PF_SYSTEM (com.apple.net.utun_control)");
+        println!("  default NIC : {egress_status}");
+        println!("  SystemProxy : {sysproxy_status}");
+        println!("  IPv6 ready  : {ipv6_ready}");
+        println!(
+            "  HW crypto   : aes={}, sha={}, avx2={}",
+            hw.aes, hw.sha, hw.avx2
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let getprop = |key: &str| -> Option<String> {
+            std::process::Command::new("getprop")
+                .arg(key)
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let os_ver = match (
+            getprop("ro.build.version.release"),
+            getprop("ro.build.version.sdk"),
+        ) {
+            (Some(rel), Some(sdk)) => format!("Android {rel} (API {sdk})"),
+            (Some(rel), None) => format!("Android {rel}"),
+            _ => "Android".to_owned(),
+        };
+        let tun_exists = std::path::Path::new("/dev/net/tun").exists();
+
+        println!("  OS          : {os_ver}");
+        println!("  arch        : {}", std::env::consts::ARCH);
+        println!("  allocator   : {}", active_allocator());
+        println!("  VpnService  : supported (FD handoff + SCM_RIGHTS protect)");
+        println!("  /dev/net/tun: {tun_exists}");
+        println!("  IPv6 ready  : {ipv6_ready}");
+        println!(
+            "  HW crypto   : aes={}, sha={}, avx2={}",
+            hw.aes, hw.sha, hw.avx2
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
         let offload = zurvan_net::KernelOffloadCaps::detect();
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")

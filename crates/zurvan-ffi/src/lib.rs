@@ -75,7 +75,6 @@ pub struct FfiStatsSnapshot {
 }
 
 struct GlobalFfiState {
-    runtime: tokio::runtime::Runtime,
     engine: Option<Arc<ZurvanEngine>>,
     tracker: Option<Arc<ConnectionTracker>>,
     attached_tun_fd: Option<i32>,
@@ -83,32 +82,49 @@ struct GlobalFfiState {
     log_cb: Option<LogCallback>,
 }
 
+static FFI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static FFI_STATE: OnceLock<Mutex<GlobalFfiState>> = OnceLock::new();
 
-fn state() -> Option<&'static Mutex<GlobalFfiState>> {
+fn runtime() -> Option<&'static tokio::runtime::Runtime> {
+    if let Some(rt) = FFI_RUNTIME.get() {
+        return Some(rt);
+    }
     let profile = RuntimeTuningProfile::active();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(profile.worker_threads)
         .enable_all()
         .build()
         .ok()?;
-    Some(FFI_STATE.get_or_init(|| {
+    Some(FFI_RUNTIME.get_or_init(|| rt))
+}
+
+fn state() -> &'static Mutex<GlobalFfiState> {
+    FFI_STATE.get_or_init(|| {
         Mutex::new(GlobalFfiState {
-            runtime: rt,
             engine: None,
             tracker: None,
             attached_tun_fd: None,
             protect_cb: None,
             log_cb: None,
         })
-    }))
+    })
 }
 
-/// Start the embedded Zurvan core from a TOML/JSON/YAML configuration string.
+/// Start the embedded Zurvan core from a TOML/JSON/YAML configuration string (control-plane mode).
+/// For live listeners and Android `VpnService` TUN mode, call [`zurvan_start_live`] with `bind_sockets = 1`.
 /// Returns `0` on success, non-zero error code on failure.
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_start(config_utf8: *const c_char) -> c_int {
+    zurvan_start_live(config_utf8, 0)
+}
+
+/// Start the embedded Zurvan core from a TOML/JSON/YAML configuration string, optionally binding
+/// live inbound listeners and attached Android/iOS TUN descriptors (`bind_sockets != 0`).
+/// Returns `0` on success, non-zero error code on failure.
+#[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_int) -> c_int {
     if config_utf8.is_null() {
         return -1;
     }
@@ -119,23 +135,35 @@ pub extern "C" fn zurvan_start(config_utf8: *const c_char) -> c_int {
     let Ok(parsed) = load_from_str(cfg_str, None) else {
         return -3;
     };
-    let Some(lock) = state() else {
+    let Some(rt) = runtime() else {
         return -4;
     };
-    let Ok(mut guard) = lock.lock() else {
-        return -5;
+    // Shut down any previously running engine outside the lock to prevent listener leaks.
+    let prev_engine = {
+        let Ok(mut guard) = state().lock() else {
+            return -5;
+        };
+        guard.engine.take()
     };
+    if let Some(old) = prev_engine {
+        let _ = rt.block_on(old.shutdown(Duration::from_millis(500)));
+    }
+
     let profile = RuntimeTuningProfile::active();
     let tracker = ConnectionTracker::new(TrackerConfig {
         max_connections: profile.max_connections,
         ..TrackerConfig::default()
     });
-    let start_res =
-        guard
-            .runtime
-            .block_on(ZurvanEngine::start(parsed, Arc::clone(&tracker), false));
+    let start_res = rt.block_on(ZurvanEngine::start(
+        parsed,
+        Arc::clone(&tracker),
+        bind_sockets != 0,
+    ));
     match start_res {
         Ok(engine) => {
+            let Ok(mut guard) = state().lock() else {
+                return -5;
+            };
             guard.engine = Some(Arc::new(engine));
             guard.tracker = Some(tracker);
             0
@@ -161,16 +189,19 @@ pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
     else {
         return -3;
     };
-    let Some(lock) = state() else {
+    let Some(rt) = runtime() else {
         return -4;
     };
-    let Ok(guard) = lock.lock() else {
-        return -5;
+    let engine = {
+        let Ok(guard) = state().lock() else {
+            return -5;
+        };
+        let Some(eng) = guard.engine.clone() else {
+            return -6;
+        };
+        eng
     };
-    let Some(engine) = guard.engine.clone() else {
-        return -6;
-    };
-    match guard.runtime.block_on(engine.reload(parsed)) {
+    match rt.block_on(engine.reload(parsed)) {
         Ok(_) => 0,
         Err(_) => -7,
     }
@@ -183,38 +214,114 @@ pub extern "C" fn zurvan_attach_tun_fd(fd: c_int) -> c_int {
     if fd < 0 {
         return -1;
     }
-    let Some(lock) = state() else {
-        return -2;
-    };
-    let Ok(mut guard) = lock.lock() else {
+    let Ok(mut guard) = state().lock() else {
         return -3;
     };
     guard.attached_tun_fd = Some(fd);
+    zurvan_tun::set_attached_tun_fd(Some(fd));
     0
 }
 
 /// Register the Android `VpnService.protect(fd)` socket protection callback.
+///
+/// The callback is invoked automatically on every non-loopback outbound TCP/UDP socket
+/// before `connect()` / `bind()`. Return `0` on success, non-zero on failure.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_set_protect_callback(cb: Option<ProtectSocketCallback>) -> c_int {
-    let Some(lock) = state() else {
-        return -1;
-    };
-    let Ok(mut guard) = lock.lock() else {
+    let Ok(mut guard) = state().lock() else {
         return -2;
     };
     guard.protect_cb = cb;
+    match cb {
+        Some(func) => {
+            let protector: zurvan_net::SocketProtector = Arc::new(move |fd: i32| {
+                let rc = func(fd);
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(format!(
+                        "VpnService.protect({fd}) callback returned error {rc}"
+                    )))
+                }
+            });
+            zurvan_net::set_socket_protector(Some(protector));
+        }
+        None => zurvan_net::set_socket_protector(None),
+    }
     0
+}
+
+/// Configure an Android `VpnService` Unix-domain `protect_path` socket (`SCM_RIGHTS` FD passing).
+/// Pass `NULL` or an empty string to clear the protector.
+#[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn zurvan_set_protect_path(path_utf8: *const c_char) -> c_int {
+    if path_utf8.is_null() {
+        zurvan_net::set_protect_socket_path(None);
+        return 0;
+    }
+    // SAFETY: Caller guarantees `path_utf8` is a valid NUL-terminated UTF-8 C string.
+    let Ok(path_str) = unsafe { CStr::from_ptr(path_utf8) }.to_str() else {
+        return -1;
+    };
+    if path_str.is_empty() {
+        zurvan_net::set_protect_socket_path(None);
+    } else {
+        zurvan_net::set_protect_socket_path(Some(std::path::PathBuf::from(path_str)));
+    }
+    0
+}
+
+/// Probe a share URI (`vless://`, `trojan://`, `ss://`, `hy2://`, `tuic://`, `anytls://`)
+/// for TCP handshake latency and return a newly allocated JSON C string.
+/// The caller MUST release the returned pointer using [`zurvan_free_string`].
+#[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn zurvan_ping_uri(uri_utf8: *const c_char, timeout_ms: u64) -> *mut c_char {
+    if uri_utf8.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `uri_utf8` is a valid NUL-terminated UTF-8 C string.
+    let Ok(uri_str) = unsafe { CStr::from_ptr(uri_utf8) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(outbound) = zurvan_config::parse_share_uri(uri_str) else {
+        return CString::new("{\"error\":\"invalid share URI\"}")
+            .map_or(std::ptr::null_mut(), CString::into_raw);
+    };
+    let Some((host, port)) = zurvan_core::extract_outbound_endpoint(&outbound) else {
+        return CString::new("{\"error\":\"outbound has no remote endpoint\"}")
+            .map_or(std::ptr::null_mut(), CString::into_raw);
+    };
+    let Some(rt) = runtime() else {
+        return std::ptr::null_mut();
+    };
+    let timeout = Duration::from_millis(timeout_ms.clamp(200, 30_000));
+    let res = rt.block_on(zurvan_core::tcp_ping(
+        &outbound.tag,
+        &host,
+        port,
+        timeout,
+        1,
+    ));
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned());
+    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Return a static NUL-terminated version string (do NOT free).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn zurvan_version() -> *const c_char {
+    const VERSION_CSTR: &CStr = c"0.1.0";
+    VERSION_CSTR.as_ptr()
 }
 
 /// Register a native log callback.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_set_log_callback(cb: Option<LogCallback>) -> c_int {
-    let Some(lock) = state() else {
-        return -1;
-    };
-    let Ok(mut guard) = lock.lock() else {
+    let Ok(mut guard) = state().lock() else {
         return -2;
     };
     guard.log_cb = cb;
@@ -226,10 +333,7 @@ pub extern "C" fn zurvan_set_log_callback(cb: Option<LogCallback>) -> c_int {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_query_stats() -> *mut c_char {
-    let Some(lock) = state() else {
-        return std::ptr::null_mut();
-    };
-    let Ok(guard) = lock.lock() else {
+    let Ok(guard) = state().lock() else {
         return std::ptr::null_mut();
     };
     let snap = match (&guard.engine, &guard.tracker) {
@@ -265,19 +369,22 @@ pub extern "C" fn zurvan_query_stats() -> *mut c_char {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_stop() -> c_int {
-    let Some(lock) = state() else {
-        return -1;
+    let engine = {
+        let Ok(mut guard) = state().lock() else {
+            return -2;
+        };
+        guard.tracker = None;
+        guard.attached_tun_fd = None;
+        guard.protect_cb = None;
+        guard.engine.take()
     };
-    let Ok(mut guard) = lock.lock() else {
-        return -2;
-    };
-    if let Some(engine) = guard.engine.take() {
-        let _ = guard
-            .runtime
-            .block_on(engine.shutdown(Duration::from_millis(500)));
+    zurvan_tun::set_attached_tun_fd(None);
+    zurvan_net::set_socket_protector(None);
+    if let Some(eng) = engine
+        && let Some(rt) = runtime()
+    {
+        let _ = rt.block_on(eng.shutdown(Duration::from_millis(500)));
     }
-    guard.tracker = None;
-    guard.attached_tun_fd = None;
     0
 }
 
@@ -294,6 +401,10 @@ pub extern "C" fn zurvan_free_string(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    extern "C" fn mock_protect(fd: c_int) -> c_int {
+        if fd == 77 { 0 } else { -1 }
+    }
 
     #[test]
     #[allow(unsafe_code)]
@@ -321,7 +432,19 @@ final = "direct"
 
         assert_eq!(zurvan_start(cfg.as_ptr()), 0);
         assert_eq!(zurvan_attach_tun_fd(42), 0);
+        assert_eq!(zurvan_tun::attached_tun_fd(), Some(42));
         assert_eq!(zurvan_reload(cfg.as_ptr()), 0);
+
+        // Verify Android VpnService.protect(fd) callback wires into zurvan_net::protect_raw_fd.
+        assert_eq!(zurvan_set_protect_callback(Some(mock_protect)), 0);
+        assert!(zurvan_net::protect_raw_fd(77).is_ok());
+        assert!(zurvan_net::protect_raw_fd(99).is_err());
+
+        // SAFETY: `zurvan_version` returns a static NUL-terminated C string.
+        let ver = unsafe { CStr::from_ptr(zurvan_version()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(ver, "0.1.0");
 
         let raw_stats = zurvan_query_stats();
         assert!(!raw_stats.is_null());
@@ -332,6 +455,22 @@ final = "direct"
         assert!(stats_str.contains("\"attached_tun_fd\":42"));
         zurvan_free_string(raw_stats);
 
+        assert_eq!(zurvan_stop(), 0);
+        assert_eq!(zurvan_tun::attached_tun_fd(), None);
+        assert!(zurvan_net::protect_raw_fd(99).is_ok());
+
+        // Calling start twice cleanly replaces the prior engine; null/invalid ping fails safely.
+        assert_eq!(zurvan_start_live(cfg.as_ptr(), 0), 0);
+        assert_eq!(zurvan_start_live(cfg.as_ptr(), 0), 0);
+        assert!(zurvan_ping_uri(std::ptr::null(), 500).is_null());
+        let bad_uri = CString::new("not-a-valid-uri").unwrap();
+        let bad_res = zurvan_ping_uri(bad_uri.as_ptr(), 500);
+        assert!(!bad_res.is_null());
+        // SAFETY: `bad_res` was allocated by `zurvan_ping_uri`.
+        let bad_str = unsafe { CStr::from_ptr(bad_res) }.to_str().unwrap();
+        assert!(bad_str.contains("invalid share URI"));
+        zurvan_free_string(bad_res);
+        assert_eq!(zurvan_set_protect_path(std::ptr::null()), 0);
         assert_eq!(zurvan_stop(), 0);
     }
 }

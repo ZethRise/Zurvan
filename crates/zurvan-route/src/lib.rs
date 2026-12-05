@@ -8,7 +8,9 @@ pub mod sniff;
 pub mod zrs;
 
 pub use domain_trie::DomainTrie;
-pub use process::{ProcessInfo, lookup_process_by_socket};
+pub use process::{
+    ProcessInfo, ProcessLookupHook, lookup_process_by_socket, set_process_lookup_hook,
+};
 pub use router::{CompiledRule, RouteActionKind, RouteContext, RouteDecision, Router, RuleSpec};
 pub use sniff::{
     PeekedStream, SniffConfig, SniffProtocol, SniffResult, sniff_stream, sniff_tcp, sniff_udp,

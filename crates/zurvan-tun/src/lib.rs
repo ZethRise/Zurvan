@@ -1,22 +1,32 @@
 //! Native cross-platform TUN engine, userspace L3→L4 packet stack, and RAII route rollback.
 //!
 //! Inherits workspace `deny(unsafe_code)` with narrowly scoped `unsafe` isolated to
-//! Linux `/dev/net/tun` (`linux`), Windows Wintun FFI (`windows`), and Windows IP Helper (`route`).
+//! Linux `/dev/net/tun` (`linux`), macOS Darwin `utun` (`macos`), Windows Wintun FFI (`windows`),
+//! and Windows IP Helper (`route`).
 
+#[cfg(unix)]
+pub mod android;
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod packet;
 pub mod route;
 pub mod stack;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+#[cfg(unix)]
+pub use android::AndroidTunDevice;
 pub use device::{
-    ChannelTunDevice, ChannelTunPeer, TunConfig, TunDevice, is_tun_local_ip, validate_tun_config,
+    ChannelTunDevice, ChannelTunPeer, TunConfig, TunDevice, attached_tun_fd, is_tun_local_ip,
+    set_attached_tun_fd, validate_tun_config,
 };
 #[cfg(target_os = "linux")]
 pub use linux::LinuxTunDevice;
+#[cfg(target_os = "macos")]
+pub use macos::{MacOsTunDevice, is_root};
 pub use packet::{
     PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView, UdpPacketView, build_tcp_packet,
     build_udp_packet, parse_ip_packet, tcp_flags,
