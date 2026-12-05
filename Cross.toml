@@ -1,0 +1,22 @@
+# Cross-compilation matrix for static musl and OpenWrt embedded targets.
+# Usage:
+#   cross build --release --target aarch64-unknown-linux-musl -p zurvan-cli --no-default-features --features lite
+#   cross build --profile embedded --target armv7-unknown-linux-musleabihf -p zurvan-cli --no-default-features --features lite
+
+[build.env]
+passthrough = [
+    "RUSTFLAGS",
+    "CARGO_PROFILE_EMBEDDED_LTO",
+]
+
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl:main"
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl:main"
+
+[target.armv7-unknown-linux-musleabihf]
+image = "ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:main"
+
+[target.riscv64gc-unknown-linux-gnu]
+image = "ghcr.io/cross-rs/riscv64gc-unknown-linux-gnu:main"

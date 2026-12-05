@@ -1,0 +1,318 @@
+//! High-speed routing engine combining `prefix-trie`, reversed-label [`DomainTrie`],
+//! `aho-corasick`, regex fallback, port/metadata matchers, and zero-copy `.zrs` rule-sets.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use aho_corasick::AhoCorasick;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use prefix_trie::PrefixSet;
+use regex::Regex;
+use zurvan_common::{Network, Result, ZurvanError};
+
+use crate::domain_trie::DomainTrie;
+use crate::zrs::MmapRuleSet;
+
+/// Input metadata evaluated by [`Router::route`].
+#[derive(Debug, Clone)]
+pub struct RouteContext<'a> {
+    pub inbound_tag: &'a str,
+    pub network: Network,
+    pub protocol: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub dest_ip: Option<IpAddr>,
+    pub dest_port: u16,
+    pub user_id: Option<&'a str>,
+    pub process_name: Option<&'a str>,
+    pub process_uid: Option<u32>,
+}
+
+/// Result of routing a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDecision {
+    pub outbound: Arc<str>,
+    pub matched_rule: Option<Arc<str>>,
+}
+
+/// Declarative rule specification compiled into a high-speed [`CompiledRule`].
+#[derive(Debug, Default)]
+pub struct RuleSpec {
+    pub name: Option<String>,
+    pub outbound: String,
+    pub inbounds: Vec<String>,
+    pub networks: Vec<Network>,
+    pub protocols: Vec<String>,
+    pub domains: Vec<String>,
+    pub domain_suffixes: Vec<String>,
+    pub domain_keywords: Vec<String>,
+    pub domain_regexes: Vec<String>,
+    pub ip_cidrs: Vec<IpNet>,
+    pub ports: Vec<u16>,
+    pub port_ranges: Vec<(u16, u16)>,
+    pub users: Vec<String>,
+    pub process_names: Vec<String>,
+    pub process_uids: Vec<u32>,
+    pub rule_sets: Vec<Arc<MmapRuleSet>>,
+}
+
+/// Compiled, immutable routing rule optimized for sub-microsecond matching.
+pub struct CompiledRule {
+    name: Option<Arc<str>>,
+    outbound: Arc<str>,
+    inbounds: Vec<String>,
+    networks: Vec<Network>,
+    protocols: Vec<String>,
+    domain_trie: Option<DomainTrie>,
+    keyword_ac: Option<AhoCorasick>,
+    regexes: Vec<Regex>,
+    v4_trie: Option<PrefixSet<Ipv4Net>>,
+    v6_trie: Option<PrefixSet<Ipv6Net>>,
+    ports: Vec<u16>,
+    port_ranges: Vec<(u16, u16)>,
+    users: Vec<String>,
+    process_names: Vec<String>,
+    process_uids: Vec<u32>,
+    rule_sets: Vec<Arc<MmapRuleSet>>,
+}
+
+impl std::fmt::Debug for CompiledRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledRule")
+            .field("name", &self.name)
+            .field("outbound", &self.outbound)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompiledRule {
+    /// Compiles a [`RuleSpec`] into fast tries and automata.
+    pub fn compile(spec: RuleSpec) -> Result<Self> {
+        let domain_trie = if spec.domains.is_empty() && spec.domain_suffixes.is_empty() {
+            None
+        } else {
+            let mut trie = DomainTrie::new();
+            for d in &spec.domains {
+                trie.insert_exact(d);
+            }
+            for s in &spec.domain_suffixes {
+                trie.insert_suffix(s);
+            }
+            Some(trie)
+        };
+
+        let keyword_ac = if spec.domain_keywords.is_empty() {
+            None
+        } else {
+            let lowered: Vec<String> = spec
+                .domain_keywords
+                .iter()
+                .map(|k| k.to_ascii_lowercase())
+                .collect();
+            let ac = AhoCorasick::new(lowered)
+                .map_err(|err| ZurvanError::Other(format!("aho-corasick build failed: {err}")))?;
+            Some(ac)
+        };
+
+        let mut regexes = Vec::with_capacity(spec.domain_regexes.len());
+        for pat in &spec.domain_regexes {
+            let re = Regex::new(pat).map_err(|err| {
+                ZurvanError::Other(format!("invalid domain regex '{pat}': {err}"))
+            })?;
+            regexes.push(re);
+        }
+
+        let mut v4_set: Option<PrefixSet<Ipv4Net>> = None;
+        let mut v6_set: Option<PrefixSet<Ipv6Net>> = None;
+        for cidr in spec.ip_cidrs {
+            match cidr {
+                IpNet::V4(v4) => {
+                    v4_set.get_or_insert_with(PrefixSet::new).insert(v4.trunc());
+                }
+                IpNet::V6(v6) => {
+                    v6_set.get_or_insert_with(PrefixSet::new).insert(v6.trunc());
+                }
+            }
+        }
+
+        Ok(Self {
+            name: spec.name.map(Arc::from),
+            outbound: Arc::from(spec.outbound),
+            inbounds: spec.inbounds,
+            networks: spec.networks,
+            protocols: spec.protocols,
+            domain_trie,
+            keyword_ac,
+            regexes,
+            v4_trie: v4_set,
+            v6_trie: v6_set,
+            ports: spec.ports,
+            port_ranges: spec.port_ranges,
+            users: spec.users,
+            process_names: spec.process_names,
+            process_uids: spec.process_uids,
+            rule_sets: spec.rule_sets,
+        })
+    }
+
+    /// Evaluates whether `ctx` satisfies all configured conditions of this rule (AND across fields,
+    /// OR within each field).
+    #[inline]
+    pub fn matches(&self, ctx: &RouteContext<'_>) -> bool {
+        if !self.inbounds.is_empty() && !self.inbounds.iter().any(|t| t == ctx.inbound_tag) {
+            return false;
+        }
+        if !self.networks.is_empty() && !self.networks.contains(&ctx.network) {
+            return false;
+        }
+        if !self.protocols.is_empty() {
+            let Some(proto) = ctx.protocol else {
+                return false;
+            };
+            if !self.protocols.iter().any(|p| p.eq_ignore_ascii_case(proto)) {
+                return false;
+            }
+        }
+        if !self.users.is_empty() {
+            let Some(uid) = ctx.user_id else {
+                return false;
+            };
+            if !self.users.iter().any(|u| u == uid) {
+                return false;
+            }
+        }
+        if (!self.ports.is_empty() || !self.port_ranges.is_empty())
+            && !self.ports.contains(&ctx.dest_port)
+            && !self
+                .port_ranges
+                .iter()
+                .any(|&(s, e)| ctx.dest_port >= s && ctx.dest_port <= e)
+        {
+            return false;
+        }
+        if !self.process_names.is_empty() {
+            let Some(pname) = ctx.process_name else {
+                return false;
+            };
+            if !self.process_names.iter().any(|p| p == pname) {
+                return false;
+            }
+        }
+        if !self.process_uids.is_empty() {
+            let Some(puid) = ctx.process_uid else {
+                return false;
+            };
+            if !self.process_uids.contains(&puid) {
+                return false;
+            }
+        }
+
+        if !self.matches_domain_conditions(ctx.domain) {
+            return false;
+        }
+        if !self.matches_ip_conditions(ctx.dest_ip) {
+            return false;
+        }
+        self.matches_rule_sets(ctx.dest_ip, ctx.domain)
+    }
+
+    #[inline]
+    fn matches_domain_conditions(&self, domain: Option<&str>) -> bool {
+        let has_domain_matcher =
+            self.domain_trie.is_some() || self.keyword_ac.is_some() || !self.regexes.is_empty();
+        if !has_domain_matcher {
+            return true;
+        }
+        let Some(domain) = domain else {
+            return false;
+        };
+        if let Some(trie) = &self.domain_trie
+            && trie.matches(domain)
+        {
+            return true;
+        }
+        if let Some(ac) = &self.keyword_ac
+            && ac.is_match(&domain.to_ascii_lowercase())
+        {
+            return true;
+        }
+        self.regexes.iter().any(|re| re.is_match(domain))
+    }
+
+    #[inline]
+    fn matches_ip_conditions(&self, dest_ip: Option<IpAddr>) -> bool {
+        if self.v4_trie.is_none() && self.v6_trie.is_none() {
+            return true;
+        }
+        let Some(ip) = dest_ip else {
+            return false;
+        };
+        match ip {
+            IpAddr::V4(v4) => self
+                .v4_trie
+                .as_ref()
+                .is_some_and(|trie| trie.get_lpm(&Ipv4Net::from(v4)).is_some()),
+            IpAddr::V6(v6) => self
+                .v6_trie
+                .as_ref()
+                .is_some_and(|trie| trie.get_lpm(&Ipv6Net::from(v6)).is_some()),
+        }
+    }
+
+    #[inline]
+    fn matches_rule_sets(&self, dest_ip: Option<IpAddr>, domain: Option<&str>) -> bool {
+        if self.rule_sets.is_empty() {
+            return true;
+        }
+        for rs in &self.rule_sets {
+            if let Some(ip) = dest_ip
+                && rs.matches_ip(ip)
+            {
+                return true;
+            }
+            if let Some(dom) = domain
+                && rs.matches_domain(dom)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// High-speed compiled routing engine.
+#[derive(Debug)]
+pub struct Router {
+    rules: Vec<CompiledRule>,
+    final_outbound: Arc<str>,
+}
+
+impl Router {
+    /// Compiles `specs` into an immutable [`Router`] with `final_outbound` fallback.
+    pub fn new(specs: Vec<RuleSpec>, final_outbound: impl Into<Arc<str>>) -> Result<Self> {
+        let mut rules = Vec::with_capacity(specs.len());
+        for spec in specs {
+            rules.push(CompiledRule::compile(spec)?);
+        }
+        Ok(Self {
+            rules,
+            final_outbound: final_outbound.into(),
+        })
+    }
+
+    /// Evaluates `ctx` against all rules in order, returning the matched outbound tag.
+    #[inline]
+    pub fn route(&self, ctx: &RouteContext<'_>) -> RouteDecision {
+        for rule in &self.rules {
+            if rule.matches(ctx) {
+                return RouteDecision {
+                    outbound: Arc::clone(&rule.outbound),
+                    matched_rule: rule.name.clone(),
+                };
+            }
+        }
+        RouteDecision {
+            outbound: Arc::clone(&self.final_outbound),
+            matched_rule: None,
+        }
+    }
+}

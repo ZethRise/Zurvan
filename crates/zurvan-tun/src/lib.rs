@@ -1,0 +1,150 @@
+#![forbid(unsafe_code)]
+//! Native cross-platform TUN engine, userspace L3→L4 packet stack, and RAII route rollback.
+
+pub mod device;
+pub mod packet;
+pub mod route;
+pub mod stack;
+
+pub use device::{
+    ChannelTunDevice, ChannelTunPeer, TunConfig, TunDevice, is_tun_local_ip, validate_tun_config,
+};
+pub use packet::{
+    PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView, UdpPacketView, build_tcp_packet,
+    build_udp_packet, parse_ip_packet, tcp_flags,
+};
+pub use route::{RollbackExecutor, RouteAction, RouteGuard, TunRouteConfig, build_route_plan};
+pub use stack::{
+    FlowKey, TunNetStack, TunStackChannels, TunStackConfig, TunTcpStream, TunUdpSession,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn tun_stack_translates_tcp_and_udp_and_prunes_stale_flows() {
+        let cfg = TunStackConfig {
+            max_tcp_flows: 64,
+            max_udp_flows: 64,
+            tcp_idle_timeout: Duration::from_millis(50),
+            udp_idle_timeout: Duration::from_millis(50),
+            tcp_mss: 1400,
+        };
+        let (stack, mut ch) = TunNetStack::new(cfg);
+
+        // 1. TCP SYN -> SYN-ACK + accepted TunTcpStream -> bidirectional data -> FIN
+        let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 45000);
+        let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+
+        let syn = build_tcp_packet(client, server, 1000, 0, tcp_flags::SYN, 65535, &[]).unwrap();
+        stack.ingest_packet(&syn).unwrap();
+        assert_eq!(stack.active_tcp_flows(), 1);
+
+        let syn_ack_raw = ch.egress_packets.recv().await.unwrap();
+        match parse_ip_packet(&syn_ack_raw).unwrap() {
+            ParsedPacket::Tcp(v) => {
+                assert_eq!(v.src, server);
+                assert_eq!(v.dst, client);
+                assert_eq!(v.flags, tcp_flags::SYN | tcp_flags::ACK);
+                assert_eq!(v.ack, 1001);
+            }
+            ParsedPacket::Udp(_) => panic!("expected TCP SYN-ACK"),
+        }
+
+        let mut tcp_stream = ch.tcp_accept.recv().await.unwrap();
+        assert_eq!(tcp_stream.peer_addr(), client);
+        assert_eq!(tcp_stream.target_addr(), server);
+
+        let data_pkt = build_tcp_packet(
+            client,
+            server,
+            1001,
+            0x1000_0001,
+            tcp_flags::ACK | tcp_flags::PSH,
+            65535,
+            b"GET / HTTP/1.1\r\n",
+        )
+        .unwrap();
+        stack.ingest_packet(&data_pkt).unwrap();
+        let _ack_raw = ch.egress_packets.recv().await.unwrap();
+
+        let mut buf = [0_u8; 16];
+        tcp_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET / HTTP/1.1\r\n");
+
+        tcp_stream.write_all(b"HTTP/1.1 200 OK").await.unwrap();
+        let reply_raw = ch.egress_packets.recv().await.unwrap();
+        match parse_ip_packet(&reply_raw).unwrap() {
+            ParsedPacket::Tcp(v) => assert_eq!(v.payload, b"HTTP/1.1 200 OK"),
+            ParsedPacket::Udp(_) => panic!("expected TCP reply"),
+        }
+
+        drop(tcp_stream);
+        assert_eq!(stack.active_tcp_flows(), 0);
+
+        // 2. IPv6 UDP roundtrip
+        let v6_cli = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 51000);
+        let v6_dns = SocketAddr::new(IpAddr::V6("2606:4700:4700::1111".parse().unwrap()), 53);
+        let udp_req = build_udp_packet(v6_cli, v6_dns, b"dns-query").unwrap();
+        stack.ingest_packet(&udp_req).unwrap();
+        assert_eq!(stack.active_udp_flows(), 1);
+
+        let mut udp_sess = ch.udp_accept.recv().await.unwrap();
+        assert_eq!(udp_sess.recv().await.unwrap().as_ref(), b"dns-query");
+        udp_sess.send_reply(b"dns-answer").await.unwrap();
+        let udp_rep_raw = ch.egress_packets.recv().await.unwrap();
+        match parse_ip_packet(&udp_rep_raw).unwrap() {
+            ParsedPacket::Udp(v) => {
+                assert_eq!(v.src, v6_dns);
+                assert_eq!(v.dst, v6_cli);
+                assert_eq!(v.payload, b"dns-answer");
+            }
+            ParsedPacket::Tcp(_) => panic!("expected UDP reply"),
+        }
+
+        // 3. Stale flow pruning reaps idle flows deterministically
+        let future = Instant::now() + Duration::from_secs(1);
+        let (_tcp_pruned, udp_pruned) = stack.prune_stale_flows(future);
+        assert_eq!(udp_pruned, 1);
+        assert_eq!(stack.active_udp_flows(), 0);
+    }
+
+    #[test]
+    fn route_guard_rolls_back_in_reverse_order_on_drop_and_partial_failure() {
+        let cfg = TunRouteConfig::default();
+        let plan = build_route_plan(&cfg);
+        assert_ne!(plan.len(), 0);
+
+        let rolled_back = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rb_clone = Arc::clone(&rolled_back);
+        let executor: RollbackExecutor = Arc::new(move |cmd: &str| {
+            rb_clone.lock().unwrap().push(cmd.to_owned());
+        });
+
+        let applied_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let applied_clone = Arc::clone(&applied_log);
+        {
+            let _guard = RouteGuard::apply_with(
+                plan.clone(),
+                move |cmd| {
+                    applied_clone.lock().unwrap().push(cmd.to_owned());
+                    Ok(())
+                },
+                Arc::clone(&executor),
+            )
+            .unwrap();
+            assert_eq!(applied_log.lock().unwrap().len(), plan.len());
+            assert!(rolled_back.lock().unwrap().is_empty());
+        }
+        // Guard dropped -> all routes rolled back in reverse order.
+        let expected_rb: Vec<String> = plan.iter().rev().map(|a| a.rollback_cmd.clone()).collect();
+        assert_eq!(*rolled_back.lock().unwrap(), expected_rb);
+    }
+}

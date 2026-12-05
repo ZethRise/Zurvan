@@ -1,0 +1,437 @@
+//! Share URI parser & generator (`vless://`, `hy2://`, `hysteria2://`, `tuic://`,
+//! `ss://`, `trojan://`, `anytls://`) and Base64 subscription feed decoder.
+
+use std::collections::HashMap;
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+
+use crate::error::{ConfigError, ValidationIssue};
+use crate::schema::{
+    Hysteria2ObfsConfig, OutboundConfig, OutboundSettings, RealityClientConfig, TlsClientConfig,
+    TransportConfig,
+};
+use crate::secret::SecretString;
+
+fn uri_err(msg: impl Into<String>) -> ConfigError {
+    ConfigError::Validation(vec![ValidationIssue {
+        field: "share_uri".to_owned(),
+        message: msg.into(),
+    }])
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_ascii_lowercase(), percent_decode(v));
+        } else {
+            map.insert(pair.to_ascii_lowercase(), String::new());
+        }
+    }
+    map
+}
+
+fn split_host_port(authority: &str) -> Result<(String, u16), ConfigError> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port_part) = rest
+            .split_once("]:")
+            .ok_or_else(|| uri_err("invalid IPv6 host:port"))?;
+        let port: u16 = port_part
+            .parse()
+            .map_err(|_| uri_err(format!("invalid port '{port_part}'")))?;
+        return Ok((host.to_owned(), port));
+    }
+    let (host, port_part) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| uri_err("missing :port in URI authority"))?;
+    let port: u16 = port_part
+        .parse()
+        .map_err(|_| uri_err(format!("invalid port '{port_part}'")))?;
+    Ok((host.to_owned(), port))
+}
+
+fn decode_b64_flex(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let decoded = STANDARD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .ok()?;
+    String::from_utf8(decoded).ok()
+}
+
+/// Parse a single proxy share URI into a canonical [`OutboundConfig`].
+#[allow(clippy::too_many_lines)]
+pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
+    let trimmed = uri.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| uri_err("missing scheme:// separator"))?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((a, b)) => (a, Some(percent_decode(b))),
+        None => (rest, None),
+    };
+    let (authority_part, query_str) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (before_frag, ""),
+    };
+    let authority_clean = authority_part.trim_end_matches('/');
+    let params = parse_query(query_str);
+
+    let (userinfo_raw, host_port) = authority_clean
+        .rsplit_once('@')
+        .ok_or_else(|| uri_err("missing userinfo@host:port"))?;
+    let (server, server_port) = split_host_port(host_port)?;
+    let tag = frag
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{scheme_lc}-{server}-{server_port}"));
+
+    let build_tls = |default_enabled: bool| -> Option<TlsClientConfig> {
+        let security = params.get("security").map(String::as_str);
+        let enabled = match security {
+            Some("none") => false,
+            Some("tls" | "reality") => true,
+            _ => default_enabled || params.contains_key("sni") || params.contains_key("pbk"),
+        };
+        if !enabled {
+            return None;
+        }
+        let reality = params.get("pbk").map(|pbk| RealityClientConfig {
+            enabled: true,
+            public_key: pbk.clone(),
+            short_id: params
+                .get("sid")
+                .filter(|s| !s.is_empty())
+                .map(|s| SecretString::new(s.clone())),
+        });
+        let alpn = params
+            .get("alpn")
+            .map(|a| a.split(',').map(|s| s.trim().to_owned()).collect())
+            .unwrap_or_default();
+        Some(TlsClientConfig {
+            enabled: true,
+            server_name: params.get("sni").cloned(),
+            alpn,
+            fingerprint: params.get("fp").cloned(),
+            insecure: params
+                .get("insecure")
+                .is_some_and(|v| v == "1" || v == "true"),
+            ech: params.get("ech").is_some_and(|v| v == "1" || v == "true"),
+            reality,
+        })
+    };
+
+    let build_transport = || -> Option<TransportConfig> {
+        match params.get("type").map(String::as_str) {
+            Some("xhttp" | "splithttp") => Some(TransportConfig::Xhttp {
+                path: params.get("path").cloned(),
+                host: params.get("host").cloned(),
+                mode: params.get("mode").cloned(),
+            }),
+            Some("ws") => Some(TransportConfig::Ws {
+                path: params.get("path").cloned(),
+                early_data_header: params.get("edh").cloned(),
+                max_early_data: params.get("ed").and_then(|v| v.parse().ok()),
+            }),
+            Some("httpupgrade") => Some(TransportConfig::HttpUpgrade {
+                path: params.get("path").cloned(),
+                host: params.get("host").cloned(),
+            }),
+            Some("grpc") => Some(TransportConfig::Grpc {
+                service_name: params
+                    .get("serviceName")
+                    .or_else(|| params.get("servicename"))
+                    .cloned(),
+            }),
+            _ => None,
+        }
+    };
+
+    let settings = match scheme_lc.as_str() {
+        "vless" => OutboundSettings::Vless {
+            server,
+            server_port,
+            uuid: SecretString::new(percent_decode(userinfo_raw)),
+            flow: params.get("flow").filter(|s| !s.is_empty()).cloned(),
+            encryption: params
+                .get("encryption")
+                .filter(|s| !s.is_empty() && *s != "none")
+                .map(|s| SecretString::new(s.clone())),
+            tls: build_tls(false),
+            transport: build_transport(),
+        },
+        "hy2" | "hysteria2" => {
+            let obfs = params
+                .get("obfs")
+                .filter(|s| !s.is_empty() && *s != "none")
+                .map(|kind| Hysteria2ObfsConfig {
+                    kind: kind.clone(),
+                    password: SecretString::new(
+                        params.get("obfs-password").cloned().unwrap_or_default(),
+                    ),
+                });
+            OutboundSettings::Hysteria2 {
+                server,
+                server_port,
+                password: SecretString::new(percent_decode(userinfo_raw)),
+                up_mbps: params.get("upmbps").and_then(|v| v.parse().ok()),
+                down_mbps: params.get("downmbps").and_then(|v| v.parse().ok()),
+                obfs,
+                tls: build_tls(true),
+            }
+        }
+        "tuic" => {
+            let decoded = percent_decode(userinfo_raw);
+            let (uuid, password) = decoded
+                .split_once(':')
+                .ok_or_else(|| uri_err("tuic:// userinfo must be uuid:password"))?;
+            OutboundSettings::Tuic {
+                server,
+                server_port,
+                uuid: SecretString::new(uuid),
+                password: SecretString::new(password),
+                congestion_control: params.get("congestion_control").cloned(),
+                tls: build_tls(true),
+            }
+        }
+        "ss" => {
+            let decoded_user = if userinfo_raw.contains(':') {
+                percent_decode(userinfo_raw)
+            } else {
+                decode_b64_flex(userinfo_raw)
+                    .ok_or_else(|| uri_err("invalid base64 userinfo in ss:// URI"))?
+            };
+            let (method, password) = decoded_user
+                .split_once(':')
+                .ok_or_else(|| uri_err("ss:// userinfo must decode to method:password"))?;
+            OutboundSettings::Shadowsocks {
+                server,
+                server_port,
+                method: method.to_owned(),
+                password: SecretString::new(password),
+            }
+        }
+        "trojan" => OutboundSettings::Trojan {
+            server,
+            server_port,
+            password: SecretString::new(percent_decode(userinfo_raw)),
+            tls: build_tls(true),
+            transport: build_transport(),
+        },
+        "anytls" => OutboundSettings::AnyTls {
+            server,
+            server_port,
+            password: SecretString::new(percent_decode(userinfo_raw)),
+            tls: build_tls(true),
+        },
+        other => return Err(uri_err(format!("unsupported share URI scheme '{other}'"))),
+    };
+
+    Ok(OutboundConfig {
+        tag,
+        detour: None,
+        settings,
+    })
+}
+
+/// Serialize a supported [`OutboundConfig`] back into a standard share URI.
+#[allow(clippy::too_many_lines)]
+pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
+    match &outbound.settings {
+        OutboundSettings::Vless {
+            server,
+            server_port,
+            uuid,
+            flow,
+            tls,
+            ..
+        } => {
+            let mut q = Vec::new();
+            if let Some(f) = flow {
+                q.push(format!("flow={f}"));
+            }
+            if let Some(t) = tls {
+                if let Some(r) = &t.reality {
+                    q.push("security=reality".to_owned());
+                    q.push(format!("pbk={}", r.public_key));
+                    if let Some(sid) = &r.short_id {
+                        q.push(format!("sid={}", sid.expose()));
+                    }
+                } else if t.enabled {
+                    q.push("security=tls".to_owned());
+                }
+                if let Some(sni) = &t.server_name {
+                    q.push(format!("sni={sni}"));
+                }
+                if let Some(fp) = &t.fingerprint {
+                    q.push(format!("fp={fp}"));
+                }
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "vless://{}@{server}:{server_port}{qs}#{}",
+                uuid.expose(),
+                outbound.tag
+            ))
+        }
+        OutboundSettings::Hysteria2 {
+            server,
+            server_port,
+            password,
+            obfs,
+            tls,
+            ..
+        } => {
+            let mut q = Vec::new();
+            if let Some(t) = tls
+                && let Some(sni) = &t.server_name
+            {
+                q.push(format!("sni={sni}"));
+            }
+            if let Some(o) = obfs {
+                q.push(format!("obfs={}", o.kind));
+                q.push(format!("obfs-password={}", o.password.expose()));
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "hy2://{}@{server}:{server_port}{qs}#{}",
+                password.expose(),
+                outbound.tag
+            ))
+        }
+        OutboundSettings::Tuic {
+            server,
+            server_port,
+            uuid,
+            password,
+            congestion_control,
+            tls,
+        } => {
+            let mut q = Vec::new();
+            if let Some(cc) = congestion_control {
+                q.push(format!("congestion_control={cc}"));
+            }
+            if let Some(t) = tls
+                && let Some(sni) = &t.server_name
+            {
+                q.push(format!("sni={sni}"));
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "tuic://{}:{}@{server}:{server_port}{qs}#{}",
+                uuid.expose(),
+                password.expose(),
+                outbound.tag
+            ))
+        }
+        OutboundSettings::Shadowsocks {
+            server,
+            server_port,
+            method,
+            password,
+        } => {
+            let cred = format!("{method}:{}", password.expose());
+            let b64 = URL_SAFE_NO_PAD.encode(cred.as_bytes());
+            Ok(format!(
+                "ss://{b64}@{server}:{server_port}#{}",
+                outbound.tag
+            ))
+        }
+        OutboundSettings::Trojan {
+            server,
+            server_port,
+            password,
+            tls,
+            ..
+        } => {
+            let qs = tls
+                .as_ref()
+                .and_then(|t| t.server_name.as_ref())
+                .map_or_else(String::new, |sni| format!("?sni={sni}"));
+            Ok(format!(
+                "trojan://{}@{server}:{server_port}{qs}#{}",
+                password.expose(),
+                outbound.tag
+            ))
+        }
+        OutboundSettings::AnyTls {
+            server,
+            server_port,
+            password,
+            tls,
+        } => {
+            let qs = tls
+                .as_ref()
+                .and_then(|t| t.server_name.as_ref())
+                .map_or_else(String::new, |sni| format!("?sni={sni}"));
+            Ok(format!(
+                "anytls://{}@{server}:{server_port}{qs}#{}",
+                password.expose(),
+                outbound.tag
+            ))
+        }
+        _ => Err(uri_err(format!(
+            "outbound '{}' does not have a standard share URI format",
+            outbound.tag
+        ))),
+    }
+}
+
+/// Parse a plain newline-separated or Base64-encoded subscription feed into outbounds.
+pub fn parse_subscription(input: &str) -> Result<Vec<OutboundConfig>, ConfigError> {
+    let trimmed = input.trim();
+    let text = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        decode_b64_flex(trimmed)
+            .ok_or_else(|| uri_err("subscription payload is neither URI list nor valid Base64"))?
+    };
+
+    let mut outbounds = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        outbounds.push(parse_share_uri(l)?);
+    }
+    Ok(outbounds)
+}

@@ -1,0 +1,24 @@
+[package]
+name = "zurvan-api"
+description = "Control plane management API, Clash-compatible REST/WebSocket API, and Prometheus metrics for Zurvan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zurvan-common.workspace = true
+zurvan-config.workspace = true
+zurvan-core.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

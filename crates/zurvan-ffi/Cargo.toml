@@ -1,0 +1,25 @@
+[package]
+name = "zurvan-ffi"
+description = "Cross-platform mobile/desktop FFI and C ABI SDK bindings for Zurvan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+mobile = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zurvan-common.workspace = true
+zurvan-config.workspace = true
+zurvan-core.workspace = true

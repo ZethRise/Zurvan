@@ -1,0 +1,334 @@
+//! Linux transparent proxying (`TPROXY` TCP+UDP, `REDIRECT` `SO_ORIGINAL_DST`, and auto-`nftables`).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use tokio::net::{TcpStream, UdpSocket};
+use zurvan_common::{Result, ZurvanError};
+
+/// Configuration for Linux transparent proxy (`TPROXY` / `REDIRECT`) and auto-`nftables`.
+#[derive(Debug, Clone)]
+pub struct TproxyConfig {
+    /// Local port where Zurvan's transparent inbound listens.
+    pub tproxy_port: u16,
+    /// Firewall mark applied to intercepted packets (routed to local loopback).
+    pub tproxy_fwmark: u32,
+    /// Firewall mark applied by Zurvan's outbound sockets to prevent routing loops.
+    pub bypass_fwmark: u32,
+    /// Linux policy-routing table ID for `TPROXY`.
+    pub route_table: u32,
+    /// Intercept TCP traffic.
+    pub enable_tcp: bool,
+    /// Intercept UDP traffic (DNS, QUIC, VoIP).
+    pub enable_udp: bool,
+    /// CIDRs bypassed from transparent interception (e.g., RFC 1918 LAN, loopback).
+    pub bypass_cidrs: Vec<String>,
+}
+
+impl Default for TproxyConfig {
+    fn default() -> Self {
+        Self {
+            tproxy_port: 12345,
+            tproxy_fwmark: 0x1,
+            bypass_fwmark: 0xFF,
+            route_table: 100,
+            enable_tcp: true,
+            enable_udp: true,
+            bypass_cidrs: vec![
+                "127.0.0.0/8".to_owned(),
+                "10.0.0.0/8".to_owned(),
+                "172.16.0.0/12".to_owned(),
+                "192.168.0.0/16".to_owned(),
+                "224.0.0.0/4".to_owned(),
+                "255.255.255.255/32".to_owned(),
+            ],
+        }
+    }
+}
+
+/// Generate a self-contained `nftables` ruleset for Linux `TPROXY` with `fwmark` loop prevention.
+pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "table inet zurvan_tproxy {{");
+    let _ = writeln!(out, "  set bypass_v4 {{");
+    let _ = writeln!(out, "    type ipv4_addr");
+    let _ = writeln!(out, "    flags interval");
+    if !cfg.bypass_cidrs.is_empty() {
+        let joined = cfg.bypass_cidrs.join(", ");
+        let _ = writeln!(out, "    elements = {{ {joined} }}");
+    }
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  chain prerouting {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook prerouting priority mangle; policy accept;"
+    );
+    let _ = writeln!(out, "    meta mark {:#x} return", cfg.bypass_fwmark);
+    let _ = writeln!(out, "    ip daddr @bypass_v4 return");
+    if cfg.enable_tcp {
+        let _ = writeln!(
+            out,
+            "    meta l4proto tcp tproxy to :{} meta mark set {:#x} accept",
+            cfg.tproxy_port, cfg.tproxy_fwmark
+        );
+    }
+    if cfg.enable_udp {
+        let _ = writeln!(
+            out,
+            "    meta l4proto udp tproxy to :{} meta mark set {:#x} accept",
+            cfg.tproxy_port, cfg.tproxy_fwmark
+        );
+    }
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// Generate `(apply_commands, teardown_commands)` for Linux `ip rule` / `ip route` TPROXY setup.
+pub fn generate_tproxy_ip_rules(cfg: &TproxyConfig) -> (Vec<String>, Vec<String>) {
+    let apply = vec![
+        format!(
+            "ip rule add fwmark {:#x} table {}",
+            cfg.tproxy_fwmark, cfg.route_table
+        ),
+        format!(
+            "ip route add local 0.0.0.0/0 dev lo table {}",
+            cfg.route_table
+        ),
+        format!(
+            "ip -6 rule add fwmark {:#x} table {}",
+            cfg.tproxy_fwmark, cfg.route_table
+        ),
+        format!(
+            "ip -6 route add local ::/0 dev lo table {}",
+            cfg.route_table
+        ),
+    ];
+    let teardown = vec![
+        "nft delete table inet zurvan_tproxy".to_owned(),
+        format!(
+            "ip -6 route del local ::/0 dev lo table {}",
+            cfg.route_table
+        ),
+        format!(
+            "ip -6 rule del fwmark {:#x} table {}",
+            cfg.tproxy_fwmark, cfg.route_table
+        ),
+        format!(
+            "ip route del local 0.0.0.0/0 dev lo table {}",
+            cfg.route_table
+        ),
+        format!(
+            "ip rule del fwmark {:#x} table {}",
+            cfg.tproxy_fwmark, cfg.route_table
+        ),
+    ];
+    (apply, teardown)
+}
+
+/// Retrieve the original destination address for a Linux `REDIRECT` (`DNAT`) TCP connection
+/// via `SO_ORIGINAL_DST` (IPv4) or `IP6T_SO_ORIGINAL_DST` (IPv6).
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
+    use std::os::fd::AsRawFd;
+
+    const SO_ORIGINAL_DST: libc::c_int = 80;
+    const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
+
+    let fd = stream.as_raw_fd();
+    let local = stream.local_addr().map_err(ZurvanError::Io)?;
+    match local {
+        SocketAddr::V4(_) => {
+            let mut storage: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            // SAFETY: `fd` is a valid open TCP socket descriptor, `storage` is properly sized,
+            // and `len` is initialized to its byte size.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_IP,
+                    SO_ORIGINAL_DST,
+                    (&raw mut storage).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(ZurvanError::Io(std::io::Error::last_os_error()));
+            }
+            let ip = Ipv4Addr::from(u32::from_be(storage.sin_addr.s_addr));
+            let port = u16::from_be(storage.sin_port);
+            Ok(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        SocketAddr::V6(_) => {
+            let mut storage: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+            // SAFETY: `fd` is a valid open IPv6 TCP socket descriptor, `storage` is properly sized.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_IPV6,
+                    IP6T_SO_ORIGINAL_DST,
+                    (&raw mut storage).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(ZurvanError::Io(std::io::Error::last_os_error()));
+            }
+            let ip = Ipv6Addr::from(storage.sin6_addr.s6_addr);
+            let port = u16::from_be(storage.sin6_port);
+            Ok(SocketAddr::new(IpAddr::V6(ip), port))
+        }
+    }
+}
+
+/// Non-Linux stub for `SO_ORIGINAL_DST`.
+#[cfg(not(target_os = "linux"))]
+pub fn get_original_dst(_stream: &TcpStream) -> Result<SocketAddr> {
+    Err(ZurvanError::Protocol(
+        "REDIRECT SO_ORIGINAL_DST is only supported on Linux".into(),
+    ))
+}
+
+/// Enable `IP_RECVORIGDSTADDR` (and `IPV6_RECVORIGDSTADDR` for IPv6) on a `TPROXY` UDP socket
+/// so `recvmsg` yields the original packet destination in ancillary control data.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn enable_udp_recv_origdstaddr(socket: &UdpSocket) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = socket.as_raw_fd();
+    let local = socket.local_addr().map_err(ZurvanError::Io)?;
+    let enable: libc::c_int = 1;
+    let (level, opt) = match local {
+        SocketAddr::V4(_) => (libc::SOL_IP, libc::IP_RECVORIGDSTADDR),
+        SocketAddr::V6(_) => (libc::SOL_IPV6, libc::IPV6_RECVORIGDSTADDR),
+    };
+    // SAFETY: `fd` is a valid UDP socket descriptor and `enable` is a valid `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&raw const enable).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(ZurvanError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Non-Linux stub for `IP_RECVORIGDSTADDR`.
+#[cfg(not(target_os = "linux"))]
+pub fn enable_udp_recv_origdstaddr(_socket: &UdpSocket) -> Result<()> {
+    Err(ZurvanError::Protocol(
+        "TPROXY IP_RECVORIGDSTADDR is only supported on Linux".into(),
+    ))
+}
+
+/// Receive a UDP packet on a Linux `TPROXY` socket, returning `(len, src_addr, orig_dst_addr)`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub async fn recv_tproxy_udp(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> Result<(usize, SocketAddr, SocketAddr)> {
+    use std::os::fd::AsRawFd;
+
+    let local_fallback = socket.local_addr().map_err(ZurvanError::Io)?;
+    socket
+        .async_io(tokio::io::Interest::READABLE, || {
+            let fd = socket.as_raw_fd();
+            let mut src_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+                iov_len: buf.len(),
+            };
+            let mut cmsg_buf = [0_u8; 128];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = (&raw mut src_storage).cast::<libc::c_void>();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cmsg_buf.len();
+
+            // SAFETY: `fd` is a valid non-blocking UDP socket, and all buffers referenced by `msg`
+            // live for the duration of the `recvmsg` call.
+            let n = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let src_addr = sockaddr_storage_to_std(&src_storage)
+                .ok_or_else(|| std::io::Error::other("unsupported source sockaddr family"))?;
+
+            let mut orig_dst = local_fallback;
+            // SAFETY: `msg` was populated by `recvmsg` with valid control message headers.
+            let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+            while !cmsg.is_null() {
+                let hdr = unsafe { &*cmsg };
+                if hdr.cmsg_level == libc::SOL_IP && hdr.cmsg_type == libc::IP_ORIGDSTADDR {
+                    let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in>();
+                    let sin = unsafe { std::ptr::read_unaligned(data) };
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let port = u16::from_be(sin.sin_port);
+                    orig_dst = SocketAddr::new(IpAddr::V4(ip), port);
+                    break;
+                }
+                if hdr.cmsg_level == libc::SOL_IPV6 && hdr.cmsg_type == libc::IPV6_ORIGDSTADDR {
+                    let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in6>();
+                    let sin6 = unsafe { std::ptr::read_unaligned(data) };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let port = u16::from_be(sin6.sin6_port);
+                    orig_dst = SocketAddr::new(IpAddr::V6(ip), port);
+                    break;
+                }
+                cmsg = unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) };
+            }
+
+            Ok((n as usize, src_addr, orig_dst))
+        })
+        .await
+        .map_err(ZurvanError::Io)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn sockaddr_storage_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: `ss_family == AF_INET`, so `storage` holds a valid `sockaddr_in`.
+            let sin = unsafe {
+                std::ptr::read_unaligned(std::ptr::from_ref(storage).cast::<libc::sockaddr_in>())
+            };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: `ss_family == AF_INET6`, so `storage` holds a valid `sockaddr_in6`.
+            let sin6 = unsafe {
+                std::ptr::read_unaligned(std::ptr::from_ref(storage).cast::<libc::sockaddr_in6>())
+            };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::new(IpAddr::V6(ip), port))
+        }
+        _ => None,
+    }
+}
+
+/// Non-Linux fallback for `recv_tproxy_udp`.
+#[cfg(not(target_os = "linux"))]
+pub async fn recv_tproxy_udp(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> Result<(usize, SocketAddr, SocketAddr)> {
+    let local = socket.local_addr().map_err(ZurvanError::Io)?;
+    let (n, src) = socket.recv_from(buf).await.map_err(ZurvanError::Io)?;
+    Ok((n, src, local))
+}

@@ -1,0 +1,37 @@
+[package]
+name = "zurvan-route"
+description = "Protocol sniffing, high-speed routing, and zero-copy .zrs rule-sets for Zurvan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+aho-corasick.workspace = true
+bytes.workspace = true
+hkdf.workspace = true
+ipnet.workspace = true
+memmap2.workspace = true
+prefix-trie.workspace = true
+regex.workspace = true
+rkyv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zurvan-common.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "route_bench"
+harness = false

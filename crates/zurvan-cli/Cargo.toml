@@ -1,0 +1,45 @@
+[package]
+name = "zurvan-cli"
+description = "Main Zurvan proxy core CLI binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zurvan"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["mimalloc", "full"]
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+full = ["dep:zurvan-api"]
+lite = []
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+mimalloc = { workspace = true, optional = true }
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zurvan-api = { workspace = true, optional = true }
+zurvan-common.workspace = true
+zurvan-config.workspace = true
+zurvan-core.workspace = true
+zurvan-crypto.workspace = true
+zurvan-net.workspace = true
+zurvan-route.workspace = true
+zurvan-tls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

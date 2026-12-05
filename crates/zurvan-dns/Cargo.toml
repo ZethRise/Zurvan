@@ -1,0 +1,26 @@
+[package]
+name = "zurvan-dns"
+description = "Unified async DNS engine and FakeIP subsystem for Zurvan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+dashmap.workspace = true
+hickory-proto.workspace = true
+ipnet.workspace = true
+moka.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zurvan-common.workspace = true
+zurvan-net.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,244 @@
+//! gRPC (`gun` / HTTP/2) transport framing compatible with Xray-core & sing-box behind CDNs/Nginx.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use http::{Request, Response};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use zurvan_common::{ProxyStream, Result, ZurvanError};
+
+/// Encodes `payload` into a gRPC `gun` frame:
+/// `[0x00 (uncompressed)][msg_len_u32_be][0x0A (proto field 1)][varint(len)][payload]`.
+pub fn encode_grpc_gun_frame(payload: &[u8]) -> Bytes {
+    let mut varint = [0_u8; 10];
+    let vlen = encode_varint(payload.len() as u64, &mut varint);
+    let msg_len = 1 + vlen + payload.len();
+
+    let mut out = BytesMut::with_capacity(5 + msg_len);
+    out.put_u8(0x00);
+    out.put_u32(msg_len as u32);
+    out.put_u8(0x0A);
+    out.put_slice(&varint[..vlen]);
+    out.put_slice(payload);
+    out.freeze()
+}
+
+/// Decodes one gRPC `gun` frame from `buf` if complete, advancing `buf` and returning payload bytes.
+pub fn decode_grpc_gun_frame(buf: &mut BytesMut) -> Result<Option<Bytes>> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    if buf[0] != 0x00 {
+        return Err(ZurvanError::Protocol(
+            "compressed gRPC frames are not supported".to_owned(),
+        ));
+    }
+    let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if msg_len > 4 * 1024 * 1024 {
+        return Err(ZurvanError::Protocol(
+            "gRPC frame exceeds 4 MiB bound".to_owned(),
+        ));
+    }
+    if buf.len() < 5 + msg_len {
+        return Ok(None);
+    }
+
+    let frame = buf.split_to(5 + msg_len);
+    let proto = &frame[5..];
+    if proto.is_empty() || proto[0] != 0x0A {
+        return Err(ZurvanError::Protocol(
+            "invalid gRPC gun protobuf tag".to_owned(),
+        ));
+    }
+    let (data_len, consumed) = decode_varint(&proto[1..])?;
+    let start = 1 + consumed;
+    let end = start + usize::try_from(data_len).unwrap_or(0);
+    if end > proto.len() {
+        return Err(ZurvanError::Protocol(
+            "truncated gRPC gun protobuf payload".to_owned(),
+        ));
+    }
+    Ok(Some(Bytes::copy_from_slice(&proto[start..end])))
+}
+
+/// Bidirectional [`ProxyStream`] running gRPC `gun` framing over an HTTP/2 (`h2`) stream.
+#[derive(Debug)]
+pub struct GrpcH2Stream {
+    send: h2::SendStream<Bytes>,
+    recv: h2::RecvStream,
+    raw_in: BytesMut,
+    plain_in: Bytes,
+}
+
+impl GrpcH2Stream {
+    /// Opens a client-side gRPC `POST /<service_name>/Tun` stream over an existing `h2` connection.
+    pub async fn connect<S: ProxyStream>(io: S, host: &str, service_name: &str) -> Result<Self> {
+        let (mut client, conn) = h2::client::handshake(io)
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("h2 client handshake: {err}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("https://{host}/{service_name}/Tun"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("gRPC request build: {err}")))?;
+
+        let (resp_fut, send) = client
+            .send_request(req, false)
+            .map_err(|err| ZurvanError::Protocol(format!("h2 send_request: {err}")))?;
+        let resp = resp_fut
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("h2 response: {err}")))?;
+        if resp.status() != http::StatusCode::OK {
+            return Err(ZurvanError::Protocol(format!(
+                "gRPC server returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        Ok(Self {
+            send,
+            recv: resp.into_body(),
+            raw_in: BytesMut::with_capacity(8192),
+            plain_in: Bytes::new(),
+        })
+    }
+
+    /// Accepts a single server-side gRPC `POST /<service_name>/Tun` stream on an `h2` connection.
+    pub async fn accept_one<S: ProxyStream>(io: S) -> Result<(String, Self)> {
+        let mut server = h2::server::handshake(io)
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("h2 server handshake: {err}")))?;
+        let Some(next) = server.accept().await else {
+            return Err(ZurvanError::Closed(
+                "h2 connection closed before gRPC request",
+            ));
+        };
+        let (req, mut respond) =
+            next.map_err(|err| ZurvanError::Protocol(format!("h2 accept: {err}")))?;
+        let path = req.uri().path().to_owned();
+
+        let resp = Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("gRPC response build: {err}")))?;
+        let send = respond
+            .send_response(resp, false)
+            .map_err(|err| ZurvanError::Protocol(format!("h2 send_response: {err}")))?;
+
+        // Drive connection in background until streams finish.
+        tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+
+        Ok((
+            path,
+            Self {
+                send,
+                recv: req.into_body(),
+                raw_in: BytesMut::with_capacity(8192),
+                plain_in: Bytes::new(),
+            },
+        ))
+    }
+}
+
+impl AsyncRead for GrpcH2Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.plain_in.is_empty() {
+                let n = this.plain_in.len().min(buf.remaining());
+                buf.put_slice(&this.plain_in.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            match decode_grpc_gun_frame(&mut this.raw_in) {
+                Ok(Some(payload)) => {
+                    this.plain_in = payload;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                }
+            }
+
+            match this.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let _ = this.recv.flow_control().release_capacity(chunk.len());
+                    this.raw_in.extend_from_slice(&chunk);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for GrpcH2Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let frame = encode_grpc_gun_frame(buf);
+        self.get_mut()
+            .send
+            .send_data(frame, false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        let _ = self.get_mut().send.send_trailers(trailers);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl ProxyStream for GrpcH2Stream {}
+
+fn encode_varint(mut val: u64, out: &mut [u8; 10]) -> usize {
+    let mut idx = 0;
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out[idx] = b;
+        idx += 1;
+        if val == 0 {
+            return idx;
+        }
+    }
+}
+
+fn decode_varint(data: &[u8]) -> Result<(u64, usize)> {
+    let mut val = 0_u64;
+    for (idx, &b) in data.iter().take(10).enumerate() {
+        val |= u64::from(b & 0x7F) << (idx * 7);
+        if (b & 0x80) == 0 {
+            return Ok((val, idx + 1));
+        }
+    }
+    Err(ZurvanError::Protocol(
+        "invalid gRPC protobuf varint".to_owned(),
+    ))
+}

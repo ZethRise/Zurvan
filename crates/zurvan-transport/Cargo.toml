@@ -1,0 +1,34 @@
+[package]
+name = "zurvan-transport"
+description = "Anti-censorship transports (XHTTP, WS, HTTPUpgrade, gRPC, Mux, QUIC, FinalMask) for Zurvan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+h2.workspace = true
+http.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+zurvan-common.workspace = true
+zurvan-crypto.workspace = true
+zurvan-net.workspace = true
+zurvan-tls.workspace = true

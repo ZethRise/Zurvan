@@ -1,0 +1,14 @@
+[build]
+# Respect host CPU parallelism automatically.
+
+[alias]
+xcheck = "check --workspace --all-targets"
+xclippy = "clippy --workspace --all-targets -- -D warnings"
+xtest = "test --workspace"
+xfmt = "fmt --all -- --check"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = []
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = []

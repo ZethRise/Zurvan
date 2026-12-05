@@ -1,0 +1,302 @@
+//! Low-level `socket2`-backed factories for TCP listeners, TCP dialers, and UDP sockets.
+
+use std::io;
+use std::net::SocketAddr;
+
+use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use zurvan_common::{Result, ZurvanError};
+
+use crate::options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
+use crate::platform;
+
+/// Factory creating tuned non-blocking TCP listeners ready for async accept loops.
+#[derive(Debug, Clone)]
+pub struct TcpListenerFactory {
+    options: TcpListenerOptions,
+}
+
+impl Default for TcpListenerFactory {
+    fn default() -> Self {
+        Self::new(TcpListenerOptions::default())
+    }
+}
+
+impl TcpListenerFactory {
+    /// Creates a new factory with the supplied listener options.
+    pub const fn new(options: TcpListenerOptions) -> Self {
+        Self { options }
+    }
+
+    /// Returns a reference to the configured listener options.
+    pub const fn options(&self) -> &TcpListenerOptions {
+        &self.options
+    }
+
+    /// Builds a configured, bound, listening `std::net::TcpListener` (non-blocking).
+    pub fn bind_std(&self, addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+        let domain = Domain::for_address(addr);
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+
+        if self.options.reuse_addr {
+            socket.set_reuse_address(true)?;
+        }
+        if self.options.reuse_port {
+            platform::set_reuse_port(&socket, true)?;
+        }
+        if domain == Domain::IPV6
+            && let Some(only_v6) = self.options.only_v6
+        {
+            socket.set_only_v6(only_v6)?;
+        }
+        if let Some(rcv) = self.options.recv_buffer_size {
+            socket.set_recv_buffer_size(rcv)?;
+        }
+        if let Some(snd) = self.options.send_buffer_size {
+            socket.set_send_buffer_size(snd)?;
+        }
+        if self.options.nodelay {
+            socket.set_tcp_nodelay(true)?;
+        }
+        if let Some(ka) = self.options.keepalive {
+            apply_keepalive(&socket, ka)?;
+        }
+        if let Some(mark) = self.options.fwmark {
+            platform::set_fwmark(&socket, mark)?;
+        }
+        if let Some(iface) = &self.options.bind_interface {
+            platform::bind_interface(&socket, domain, iface)?;
+        }
+        if self.options.transparent {
+            platform::set_transparent(&socket, domain, true)?;
+        }
+        if let Some(qlen) = self.options.fast_open_qlen {
+            platform::set_tcp_fastopen_server(&socket, qlen)?;
+        }
+
+        socket.bind(&SockAddr::from(addr))?;
+        socket.listen(self.options.backlog)?;
+
+        Ok(socket.into())
+    }
+
+    /// Builds and wraps a tuned [`tokio::net::TcpListener`].
+    pub fn bind_tokio(&self, addr: SocketAddr) -> Result<TcpListener> {
+        let std_listener = self.bind_std(addr)?;
+        TcpListener::from_std(std_listener).map_err(ZurvanError::Io)
+    }
+}
+
+/// Outbound TCP dialer applying low-level socket tuning prior to `connect(2)`.
+#[derive(Debug, Clone)]
+pub struct TcpDialer {
+    options: TcpDialerOptions,
+}
+
+impl Default for TcpDialer {
+    fn default() -> Self {
+        Self::new(TcpDialerOptions::default())
+    }
+}
+
+impl TcpDialer {
+    /// Creates a new TCP dialer with the supplied options.
+    pub const fn new(options: TcpDialerOptions) -> Self {
+        Self { options }
+    }
+
+    /// Returns a reference to the configured dialer options.
+    pub const fn options(&self) -> &TcpDialerOptions {
+        &self.options
+    }
+
+    /// Builds a pre-configured non-blocking `tokio::net::TcpSocket` ready for `connect`.
+    pub fn prepare_tokio_socket(&self, target: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
+        let domain = Domain::for_address(target);
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+
+        if self.options.nodelay {
+            socket.set_tcp_nodelay(true)?;
+        }
+        if self.options.fast_open {
+            platform::set_tcp_fastopen_connect(&socket, true)?;
+        }
+        if let Some(rcv) = self.options.recv_buffer_size {
+            socket.set_recv_buffer_size(rcv)?;
+        }
+        if let Some(snd) = self.options.send_buffer_size {
+            socket.set_send_buffer_size(snd)?;
+        }
+        if let Some(ka) = self.options.keepalive {
+            apply_keepalive(&socket, ka)?;
+        }
+        if let Some(mark) = self.options.fwmark {
+            platform::set_fwmark(&socket, mark)?;
+        }
+        if let Some(iface) = &self.options.bind_interface {
+            platform::bind_interface(&socket, domain, iface)?;
+        }
+        if let Some(algo) = &self.options.congestion_control {
+            platform::set_tcp_congestion(&socket, algo)?;
+        }
+
+        if let Some(bind_addr) = self.options.bind_addr {
+            if self.options.bind_address_no_port && bind_addr.port() == 0 && domain == Domain::IPV4
+            {
+                let _ = platform::set_bind_address_no_port(&socket, true);
+            }
+            socket.bind(&SockAddr::from(bind_addr))?;
+        }
+
+        let std_stream: std::net::TcpStream = socket.into();
+        // Convert owned raw socket into tokio::net::TcpSocket cleanly via std::os::fd / socket2.
+        Ok(tokio_tcp_socket_from_std(std_stream))
+    }
+
+    /// Connects asynchronously to `target`, honoring `connect_timeout` if set.
+    pub async fn connect(&self, target: SocketAddr) -> Result<TcpStream> {
+        let tokio_sock = self.prepare_tokio_socket(target)?;
+        let connect_fut = tokio_sock.connect(target);
+
+        let stream = if let Some(timeout) = self.options.connect_timeout {
+            match tokio::time::timeout(timeout, connect_fut).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(ZurvanError::Timeout {
+                        operation: "tcp connect",
+                        duration: timeout,
+                    });
+                }
+            }
+        } else {
+            connect_fut.await?
+        };
+
+        // Re-assert TCP_NODELAY after connect for cross-platform consistency.
+        if self.options.nodelay {
+            stream.set_nodelay(true)?;
+        }
+
+        Ok(stream)
+    }
+}
+
+/// Factory creating tuned non-blocking UDP sockets.
+#[derive(Debug, Clone)]
+pub struct UdpSocketFactory {
+    options: UdpSocketOptions,
+}
+
+impl Default for UdpSocketFactory {
+    fn default() -> Self {
+        Self::new(UdpSocketOptions::default())
+    }
+}
+
+impl UdpSocketFactory {
+    /// Creates a new UDP socket factory with the supplied options.
+    pub const fn new(options: UdpSocketOptions) -> Self {
+        Self { options }
+    }
+
+    /// Returns a reference to the configured UDP options.
+    pub const fn options(&self) -> &UdpSocketOptions {
+        &self.options
+    }
+
+    /// Builds a configured, bound, non-blocking `std::net::UdpSocket`.
+    pub fn bind_std(&self, addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        let domain = Domain::for_address(addr);
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_nonblocking(true)?;
+
+        if self.options.reuse_addr {
+            socket.set_reuse_address(true)?;
+        }
+        if self.options.reuse_port {
+            platform::set_reuse_port(&socket, true)?;
+        }
+        if domain == Domain::IPV6
+            && let Some(only_v6) = self.options.only_v6
+        {
+            socket.set_only_v6(only_v6)?;
+        }
+        if let Some(rcv) = self.options.recv_buffer_size {
+            socket.set_recv_buffer_size(rcv)?;
+        }
+        if let Some(snd) = self.options.send_buffer_size {
+            socket.set_send_buffer_size(snd)?;
+        }
+        if let Some(mark) = self.options.fwmark {
+            platform::set_fwmark(&socket, mark)?;
+        }
+        if let Some(iface) = &self.options.bind_interface {
+            platform::bind_interface(&socket, domain, iface)?;
+        }
+        if self.options.transparent {
+            platform::set_transparent(&socket, domain, true)?;
+        }
+
+        socket.bind(&SockAddr::from(addr))?;
+        Ok(socket.into())
+    }
+
+    /// Builds and wraps a tuned [`tokio::net::UdpSocket`].
+    pub fn bind_tokio(&self, addr: SocketAddr) -> Result<UdpSocket> {
+        let std_sock = self.bind_std(addr)?;
+        UdpSocket::from_std(std_sock).map_err(ZurvanError::Io)
+    }
+}
+
+fn apply_keepalive(socket: &Socket, ka: KeepaliveOptions) -> io::Result<()> {
+    let mut cfg = TcpKeepalive::new().with_time(ka.time);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "windows"
+    ))]
+    if let Some(interval) = ka.interval {
+        cfg = cfg.with_interval(interval);
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    if let Some(retries) = ka.retries {
+        cfg = cfg.with_retries(retries);
+    }
+    socket.set_tcp_keepalive(&cfg)
+}
+
+#[cfg(unix)]
+fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSocket {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    let raw_fd = stream.into_raw_fd();
+    // SAFETY: `raw_fd` was just transferred out of an owned, live, non-blocking `std::net::TcpStream`
+    // with `into_raw_fd()`, so `tokio::net::TcpSocket` becomes the sole owner of the descriptor.
+    #[allow(unsafe_code)]
+    unsafe {
+        tokio::net::TcpSocket::from_raw_fd(raw_fd)
+    }
+}
+
+#[cfg(windows)]
+fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSocket {
+    use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+    let raw = stream.into_raw_socket();
+    // SAFETY: `raw` was just transferred out of an owned `std::net::TcpStream` via `into_raw_socket()`.
+    #[allow(unsafe_code)]
+    unsafe {
+        tokio::net::TcpSocket::from_raw_socket(raw)
+    }
+}

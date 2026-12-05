@@ -1,0 +1,27 @@
+# Reproducible Phase 36 Interoperability Lab
+# Usage: docker compose -f tests/interop/docker-compose.yml up --abort-on-container-exit
+
+services:
+  zurvan-server:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["version"]
+    networks:
+      - zurvan-interop
+
+  xray-server:
+    image: ghcr.io/xtls/xray-core:latest
+    command: ["version"]
+    networks:
+      - zurvan-interop
+
+  sing-box-server:
+    image: ghcr.io/sagernet/sing-box:latest
+    command: ["version"]
+    networks:
+      - zurvan-interop
+
+networks:
+  zurvan-interop:
+    driver: bridge

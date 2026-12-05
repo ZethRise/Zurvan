@@ -1,0 +1,175 @@
+//! Automatic system route & DNS setup with guaranteed RAII rollback on exit/drop.
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
+use ipnet::IpNet;
+use tracing::{debug, warn};
+
+/// System routing configuration for the TUN interface.
+#[derive(Debug, Clone)]
+pub struct TunRouteConfig {
+    /// Target TUN interface name.
+    pub interface: String,
+    /// Install default routes (`0.0.0.0/0`, `::/0`) pointing into the TUN.
+    pub auto_route: bool,
+    /// Block non-TUN egress leaks when `auto_route` is enabled.
+    pub strict_route: bool,
+    /// Subnets excluded from TUN routing (e.g. LAN, upstream proxy server IPs).
+    pub excluded_subnets: Vec<IpNet>,
+    /// Interfaces excluded from TUN capture.
+    pub excluded_interfaces: Vec<String>,
+    /// Optional DNS servers to hijack into the TUN stack.
+    pub dns_servers: Vec<IpAddr>,
+    /// Policy routing table ID on Linux.
+    pub route_table: u32,
+    /// Firewall mark used to bypass TUN routing loops.
+    pub bypass_fwmark: u32,
+}
+
+impl Default for TunRouteConfig {
+    fn default() -> Self {
+        Self {
+            interface: "zurvan0".to_owned(),
+            auto_route: true,
+            strict_route: false,
+            excluded_subnets: vec![
+                "127.0.0.0/8".parse().unwrap_or_else(|_| unreachable!()),
+                "::1/128".parse().unwrap_or_else(|_| unreachable!()),
+            ],
+            excluded_interfaces: Vec::new(),
+            dns_servers: Vec::new(),
+            route_table: 2026,
+            bypass_fwmark: 0x0000_00FF,
+        }
+    }
+}
+
+/// A single idempotent OS route/rule action paired with its rollback inverse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteAction {
+    pub apply_cmd: String,
+    pub rollback_cmd: String,
+}
+
+/// Build the platform-specific route installation & rollback plan for a [`TunRouteConfig`].
+pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
+    let mut actions = Vec::new();
+    if !cfg.auto_route {
+        return actions;
+    }
+
+    if cfg!(target_os = "linux") {
+        actions.push(RouteAction {
+            apply_cmd: format!(
+                "ip rule add not fwmark {:#x} table {} pref 9000",
+                cfg.bypass_fwmark, cfg.route_table
+            ),
+            rollback_cmd: format!(
+                "ip rule del not fwmark {:#x} table {} pref 9000",
+                cfg.bypass_fwmark, cfg.route_table
+            ),
+        });
+        actions.push(RouteAction {
+            apply_cmd: format!(
+                "ip route replace default dev {} table {}",
+                cfg.interface, cfg.route_table
+            ),
+            rollback_cmd: format!(
+                "ip route del default dev {} table {}",
+                cfg.interface, cfg.route_table
+            ),
+        });
+        for subnet in &cfg.excluded_subnets {
+            actions.push(RouteAction {
+                apply_cmd: format!("ip rule add to {subnet} lookup main pref 8900"),
+                rollback_cmd: format!("ip rule del to {subnet} lookup main pref 8900"),
+            });
+        }
+        if cfg.strict_route {
+            actions.push(RouteAction {
+                apply_cmd: format!(
+                    "ip -6 route replace default dev {} table {}",
+                    cfg.interface, cfg.route_table
+                ),
+                rollback_cmd: format!(
+                    "ip -6 route del default dev {} table {}",
+                    cfg.interface, cfg.route_table
+                ),
+            });
+        }
+    } else {
+        actions.push(RouteAction {
+            apply_cmd: format!("route add default -interface {}", cfg.interface),
+            rollback_cmd: format!("route delete default -interface {}", cfg.interface),
+        });
+    }
+
+    actions
+}
+
+/// Callback invoked for each rollback command when [`RouteGuard`] drops.
+pub type RollbackExecutor = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// RAII guard guaranteeing that installed system routes are rolled back in reverse order on drop.
+pub struct RouteGuard {
+    applied: Mutex<Vec<RouteAction>>,
+    executor: RollbackExecutor,
+}
+
+impl std::fmt::Debug for RouteGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.applied.lock().map_or(0, |v| v.len());
+        f.debug_struct("RouteGuard")
+            .field("applied_actions", &count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RouteGuard {
+    /// Install a planned set of actions using the provided apply/rollback executors.
+    ///
+    /// If any `apply` step returns an error, all previously applied steps are rolled back
+    /// immediately before returning.
+    pub fn apply_with<F>(
+        plan: Vec<RouteAction>,
+        mut apply_exec: F,
+        rollback_exec: RollbackExecutor,
+    ) -> zurvan_common::Result<Self>
+    where
+        F: FnMut(&str) -> zurvan_common::Result<()>,
+    {
+        let mut applied: Vec<RouteAction> = Vec::with_capacity(plan.len());
+        for action in plan {
+            debug!(cmd = %action.apply_cmd, "applying TUN route action");
+            if let Err(err) = apply_exec(&action.apply_cmd) {
+                warn!(cmd = %action.apply_cmd, error = %err, "route apply failed; rolling back");
+                for done in applied.into_iter().rev() {
+                    (rollback_exec)(&done.rollback_cmd);
+                }
+                return Err(err);
+            }
+            applied.push(action);
+        }
+        Ok(Self {
+            applied: Mutex::new(applied),
+            executor: rollback_exec,
+        })
+    }
+
+    /// Manually roll back all routes immediately (idempotent).
+    pub fn rollback_now(&self) {
+        if let Ok(mut applied) = self.applied.lock() {
+            for action in applied.drain(..).rev() {
+                debug!(cmd = %action.rollback_cmd, "rolling back TUN route action");
+                (self.executor)(&action.rollback_cmd);
+            }
+        }
+    }
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        self.rollback_now();
+    }
+}

@@ -1,0 +1,313 @@
+//! Clash/Mihomo-compatible REST & WebSocket server plus Management API & Prometheus `/metrics`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::SinkExt;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+use zurvan_common::{Result, ZurvanError};
+
+use crate::management::{ControlPlane, DynamicUser};
+use crate::metrics::probe_process_resources;
+
+/// Lightweight HTTP/1.1 + WebSocket control-plane server.
+#[derive(Debug)]
+pub struct ApiServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    cp: Arc<ControlPlane>,
+}
+
+impl ApiServer {
+    /// Bind the API server to `addr`.
+    pub async fn bind(addr: SocketAddr, cp: Arc<ControlPlane>) -> Result<Self> {
+        let listener = TcpListener::bind(addr).await.map_err(ZurvanError::Io)?;
+        let local_addr = listener.local_addr().map_err(ZurvanError::Io)?;
+        Ok(Self {
+            listener,
+            local_addr,
+            cp,
+        })
+    }
+
+    /// Return the actual bound socket address.
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Run the accept loop until `cancel` is triggered.
+    pub async fn serve(self, cancel: CancellationToken) {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                res = self.listener.accept() => {
+                    let Ok((stream, _peer)) = res else { break };
+                    let cp = Arc::clone(&self.cp);
+                    let child_cancel = cancel.child_token();
+                    tokio::spawn(async move {
+                        if let Err(err) = handle_connection(stream, cp, child_cancel).await {
+                            debug!(error = %err, "API client connection closed");
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_connection(
+    mut stream: TcpStream,
+    cp: Arc<ControlPlane>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut peek_buf = vec![0_u8; 4096];
+    let n = stream.peek(&mut peek_buf).await.map_err(ZurvanError::Io)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let head = String::from_utf8_lossy(&peek_buf[..n]);
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path_and_query = parts.next().unwrap_or("/");
+
+    // Detect WebSocket upgrade requests for live `/ws/traffic` or `/ws/connections` feeds.
+    let is_ws = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+    if is_ws {
+        return handle_websocket(stream, path_and_query, cp, cancel).await;
+    }
+
+    let mut req_buf = vec![0_u8; 16 * 1024];
+    let read_n = stream.read(&mut req_buf).await.map_err(ZurvanError::Io)?;
+    let req_str = String::from_utf8_lossy(&req_buf[..read_n]);
+
+    let auth_header = req_str.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.eq_ignore_ascii_case("authorization") {
+            let trimmed = v.trim();
+            Some(trimmed.strip_prefix("Bearer ").unwrap_or(trimmed))
+        } else {
+            None
+        }
+    });
+
+    let body = req_str.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    let reset_flag = query
+        .split('&')
+        .any(|kv| kv == "reset=true" || kv == "reset=1");
+
+    // `/health` and `/metrics` are readable; all mutating/management routes require auth token if set.
+    if path != "/health" && !cp.authorize(auth_header) {
+        return write_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            "application/json",
+            r#"{"error":"unauthorized"}"#,
+        )
+        .await;
+    }
+
+    let (status, content_type, resp_body) = match (method, path) {
+        ("GET", "/health") => (
+            "200 OK",
+            "application/json",
+            serde_json::to_string(&cp.health()).unwrap_or_else(|_| "{}".to_owned()),
+        ),
+        ("GET", "/version") => (
+            "200 OK",
+            "application/json",
+            json!({ "version": env!("CARGO_PKG_VERSION"), "meta": true }).to_string(),
+        ),
+        ("GET", "/metrics") => (
+            "200 OK",
+            "text/plain; version=0.0.4",
+            cp.metrics().render_prometheus(cp.tracker()),
+        ),
+        ("GET", "/memory") => {
+            let (rss, fds) = probe_process_resources();
+            (
+                "200 OK",
+                "application/json",
+                json!({ "inuse": rss, "open_fds": fds }).to_string(),
+            )
+        }
+        ("GET", "/traffic") => {
+            let snap = cp.tracker().snapshot();
+            (
+                "200 OK",
+                "application/json",
+                json!({ "up": snap.total_bytes_up, "down": snap.total_bytes_down }).to_string(),
+            )
+        }
+        ("GET", "/connections") => {
+            let snap = cp.tracker().snapshot();
+            let sessions: Vec<_> = cp
+                .tracker()
+                .list_sessions()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.meta.id.as_u64(),
+                        "inbound": s.meta.inbound_tag.as_ref(),
+                        "destination": s.meta.destination.to_string(),
+                        "upload": s.traffic.bytes_up,
+                        "download": s.traffic.bytes_down,
+                    })
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                json!({
+                    "downloadTotal": snap.total_bytes_down,
+                    "uploadTotal": snap.total_bytes_up,
+                    "connections": sessions,
+                })
+                .to_string(),
+            )
+        }
+        ("GET", "/proxies") => {
+            let proxies: serde_json::Map<String, serde_json::Value> = cp
+                .list_selectors()
+                .into_iter()
+                .map(|(k, now)| (k, json!({ "type": "Selector", "now": now })))
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                json!({ "proxies": proxies }).to_string(),
+            )
+        }
+        ("POST", "/api/v1/users") => match serde_json::from_str::<DynamicUser>(body) {
+            Ok(user) => {
+                cp.add_user(user);
+                ("200 OK", "application/json", r#"{"ok":true}"#.to_owned())
+            }
+            Err(err) => (
+                "400 Bad Request",
+                "application/json",
+                json!({ "error": err.to_string() }).to_string(),
+            ),
+        },
+        ("GET", "/api/v1/stats/users") => (
+            "200 OK",
+            "application/json",
+            serde_json::to_string(&cp.query_user_stats(reset_flag))
+                .unwrap_or_else(|_| "[]".to_owned()),
+        ),
+        ("DELETE", p) if p.starts_with("/api/v1/users/") => {
+            let id = &p["/api/v1/users/".len()..];
+            let removed = cp.remove_user(id);
+            (
+                "200 OK",
+                "application/json",
+                json!({ "removed": removed }).to_string(),
+            )
+        }
+        ("DELETE", p) if p.starts_with("/connections/") => {
+            let id_str = &p["/connections/".len()..];
+            let killed = id_str.parse::<u64>().is_ok_and(|id| cp.kill_session(id));
+            (
+                "200 OK",
+                "application/json",
+                json!({ "killed": killed }).to_string(),
+            )
+        }
+        ("PUT", p) if p.starts_with("/proxies/") => {
+            let group = &p["/proxies/".len()..];
+            let target = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("name")?.as_str().map(str::to_owned));
+            match target {
+                Some(name) => match cp.switch_selector(group, &name) {
+                    Ok(()) => ("204 No Content", "application/json", String::new()),
+                    Err(err) => (
+                        "404 Not Found",
+                        "application/json",
+                        json!({ "error": err.to_string() }).to_string(),
+                    ),
+                },
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing name"}"#.to_owned(),
+                ),
+            }
+        }
+        _ => (
+            "404 Not Found",
+            "application/json",
+            r#"{"error":"not found"}"#.to_owned(),
+        ),
+    };
+
+    write_http_response(&mut stream, status, content_type, &resp_body).await
+}
+
+async fn handle_websocket(
+    stream: TcpStream,
+    path: &str,
+    cp: Arc<ControlPlane>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let mut ws = tokio_tungstenite::accept_async(stream)
+        .await
+        .map_err(|e| ZurvanError::Protocol(format!("API websocket handshake failed: {e}")))?;
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    for _ in 0..3 {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                let snap = cp.tracker().snapshot();
+                let payload = if path.starts_with("/ws/connections") {
+                    json!({ "active": snap.active_connections, "total": snap.total_connections }).to_string()
+                } else {
+                    json!({ "up": snap.total_bytes_up, "down": snap.total_bytes_down }).to_string()
+                };
+                if ws.send(Message::Text(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = ws.close(None).await;
+    Ok(())
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .map_err(ZurvanError::Io)?;
+    if !body.is_empty() {
+        stream
+            .write_all(body.as_bytes())
+            .await
+            .map_err(ZurvanError::Io)?;
+    }
+    stream.flush().await.map_err(ZurvanError::Io)?;
+    Ok(())
+}

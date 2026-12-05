@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            profile: full
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            profile: lite
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build zurvan (${{ matrix.profile }})
+        run: |
+          if [ "${{ matrix.profile }}" = "lite" ]; then
+            cargo build --profile embedded -p zurvan-cli --no-default-features --features lite
+            cp target/embedded/zurvan "zurvan-lite-${{ matrix.target }}"
+            sha256sum "zurvan-lite-${{ matrix.target }}" > "zurvan-lite-${{ matrix.target }}.sha256"
+          else
+            cargo build --release -p zurvan-cli
+            cp target/release/zurvan "zurvan-${{ matrix.target }}"
+            sha256sum "zurvan-${{ matrix.target }}" > "zurvan-${{ matrix.target }}.sha256"
+          fi
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            zurvan-*
