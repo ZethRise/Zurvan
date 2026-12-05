@@ -16,7 +16,6 @@ use md5::{Digest as _, Md5};
 use rand::RngCore;
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Host, Outbound, ProxyStream, Result,
     SessionMeta, ZurvanError,
@@ -226,16 +225,12 @@ impl ShadowsocksOutbound {
     }
 
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let tcp = tokio::time::timeout(
+        let tcp = zurvan_net::connect_tcp_host(
+            self.config.server.as_str(),
+            self.config.server_port,
             self.config.connect_timeout,
-            TcpStream::connect((self.config.server.as_str(), self.config.server_port)),
         )
-        .await
-        .map_err(|_| ZurvanError::Timeout {
-            operation: "shadowsocks tcp connect",
-            duration: self.config.connect_timeout,
-        })??;
-        let _ = tcp.set_nodelay(true);
+        .await?;
 
         let stream =
             ShadowsocksTcpStream::connect(tcp, self.method, &self.master_key, &meta.destination)

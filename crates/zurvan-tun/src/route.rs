@@ -62,11 +62,11 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
     if cfg!(target_os = "linux") {
         actions.push(RouteAction {
             apply_cmd: format!(
-                "ip rule add not fwmark {:#x} table {} pref 9000",
+                "ip rule add not fwmark {:#x} table {} pref 8500",
                 cfg.bypass_fwmark, cfg.route_table
             ),
             rollback_cmd: format!(
-                "ip rule del not fwmark {:#x} table {} pref 9000",
+                "ip rule del not fwmark {:#x} table {} pref 8500",
                 cfg.bypass_fwmark, cfg.route_table
             ),
         });
@@ -86,8 +86,8 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                 IpNet::V6(_) => "ip -6",
             };
             actions.push(RouteAction {
-                apply_cmd: format!("{ip_cmd} rule add to {subnet} lookup main pref 8900"),
-                rollback_cmd: format!("{ip_cmd} rule del to {subnet} lookup main pref 8900"),
+                apply_cmd: format!("{ip_cmd} rule add to {subnet} lookup main pref 8400"),
+                rollback_cmd: format!("{ip_cmd} rule del to {subnet} lookup main pref 8400"),
             });
         }
         if cfg.strict_route {

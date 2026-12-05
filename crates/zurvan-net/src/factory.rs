@@ -300,3 +300,62 @@ fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSock
         tokio::net::TcpSocket::from_raw_socket(raw)
     }
 }
+
+static DEFAULT_OUTBOUND_FWMARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Set a process-wide default Linux `SO_MARK` (`fwmark`) applied to outbound TCP connections
+/// when TUN or TPROXY is active, preventing routing loops without blocking startup on DNS.
+pub fn set_default_outbound_fwmark(mark: Option<u32>) {
+    DEFAULT_OUTBOUND_FWMARK.store(mark.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+
+/// Read the currently configured process-wide default outbound `fwmark`, if any.
+pub fn default_outbound_fwmark() -> Option<u32> {
+    match DEFAULT_OUTBOUND_FWMARK.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        m => Some(m),
+    }
+}
+
+/// Resolve `host:port` and connect a TCP stream with `TCP_NODELAY` and the active
+/// process-wide `default_outbound_fwmark()` (if set), preferring IPv4 first.
+pub async fn connect_tcp_host(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<TcpStream> {
+    let fwmark = default_outbound_fwmark();
+    let dialer = TcpDialer::new(TcpDialerOptions {
+        nodelay: true,
+        fwmark,
+        connect_timeout: Some(timeout),
+        ..TcpDialerOptions::default()
+    });
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return dialer.connect(SocketAddr::new(ip, port)).await;
+    }
+
+    let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "outbound dns lookup",
+            duration: timeout,
+        })?
+        .map_err(ZurvanError::Io)?;
+
+    let mut addrs: Vec<SocketAddr> = resolved.collect();
+    // Prefer IPv4 addresses first so broken ISP IPv6 never adds multi-second delays.
+    addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+
+    let mut last_err = None;
+    for addr in addrs {
+        match dialer.connect(addr).await {
+            Ok(s) => return Ok(s),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ZurvanError::Other(format!("DNS returned no addresses for '{host}:{port}'"))
+    }))
+}

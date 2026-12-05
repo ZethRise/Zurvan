@@ -245,19 +245,12 @@ impl zurvan_common::Outbound for AnyTlsOutbound {
         meta: &'a zurvan_common::SessionMeta,
     ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
         Box::pin(async move {
-            let tcp = tokio::time::timeout(
+            let tcp = zurvan_net::connect_tcp_host(
+                self.config.server.as_str(),
+                self.config.server_port,
                 self.config.connect_timeout,
-                tokio::net::TcpStream::connect((
-                    self.config.server.as_str(),
-                    self.config.server_port,
-                )),
             )
-            .await
-            .map_err(|_| ZurvanError::Timeout {
-                operation: "anytls tcp connect",
-                duration: self.config.connect_timeout,
-            })??;
-            let _ = tcp.set_nodelay(true);
+            .await?;
 
             let sni = if self.config.server_name.is_empty() {
                 self.config.server.as_str()

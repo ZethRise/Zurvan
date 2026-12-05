@@ -306,17 +306,13 @@ impl ZurvanEngine {
                     InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
                 )
             });
-            let upstream_ips = if needs_bypass {
-                resolve_outbound_server_ips(&config)
-            } else {
-                Vec::new()
-            };
+            zurvan_net::set_default_outbound_fwmark(needs_bypass.then_some(0xFF));
             for inbound_cfg in &config.inbounds {
                 if let Some(spec) = ListenerSpec::from_inbound(inbound_cfg) {
                     let active = spawn_live_inbound(
                         inbound_cfg,
                         &spec,
-                        &upstream_ips,
+                        &[],
                         Arc::clone(&handler),
                         &root_cancel.token(),
                     )?;
@@ -375,17 +371,13 @@ impl ZurvanEngine {
                     InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
                 )
             });
-            let upstream_ips = if needs_bypass {
-                resolve_outbound_server_ips(&new_config)
-            } else {
-                Vec::new()
-            };
+            zurvan_net::set_default_outbound_fwmark(needs_bypass.then_some(0xFF));
             for spec in &diff.added {
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
                     let active = spawn_live_inbound(
                         inbound_cfg,
                         spec,
-                        &upstream_ips,
+                        &[],
                         Arc::clone(&handler),
                         &self.root_cancel.token(),
                     )?;
@@ -465,59 +457,6 @@ impl ZurvanEngine {
         }
         remaining
     }
-}
-
-/// Resolve all configured remote outbound server hostnames to IP addresses so
-/// TUN and TPROXY automatically exclude them from capture and prevent routing loops.
-fn resolve_outbound_server_ips(cfg: &Config) -> Vec<IpAddr> {
-    use std::net::ToSocketAddrs;
-
-    let mut seen = BTreeSet::new();
-    for ob in &cfg.outbounds {
-        let host_port: Option<(&str, u16)> = match &ob.settings {
-            OutboundSettings::Vless {
-                server,
-                server_port,
-                ..
-            }
-            | OutboundSettings::Trojan {
-                server,
-                server_port,
-                ..
-            }
-            | OutboundSettings::Shadowsocks {
-                server,
-                server_port,
-                ..
-            }
-            | OutboundSettings::AnyTls {
-                server,
-                server_port,
-                ..
-            }
-            | OutboundSettings::Hysteria2 {
-                server,
-                server_port,
-                ..
-            }
-            | OutboundSettings::Tuic {
-                server,
-                server_port,
-                ..
-            } => Some((server.as_str(), *server_port)),
-            _ => None,
-        };
-        if let Some((host, port)) = host_port {
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                seen.insert(ip);
-            } else if let Ok(addrs) = (host, port).to_socket_addrs() {
-                for sa in addrs {
-                    seen.insert(sa.ip());
-                }
-            }
-        }
-    }
-    seen.into_iter().collect()
 }
 
 #[allow(clippy::too_many_lines)]

@@ -9,7 +9,6 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use zurvan_common::{
     BoxFuture, BoxedPacketConn, BoxedStream, Outbound, ProxyStream, Result, SessionMeta,
     ZurvanError,
@@ -144,16 +143,12 @@ impl VlessOutbound {
     }
 
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let tcp = tokio::time::timeout(
+        let tcp = zurvan_net::connect_tcp_host(
+            self.config.server.as_str(),
+            self.config.server_port,
             self.config.connect_timeout,
-            TcpStream::connect((self.config.server.as_str(), self.config.server_port)),
         )
-        .await
-        .map_err(|_| ZurvanError::Timeout {
-            operation: "vless tcp connect",
-            duration: self.config.connect_timeout,
-        })??;
-        let _ = tcp.set_nodelay(true);
+        .await?;
 
         // 1. Security layer (TLS 1.3 or REALITY)
         let secured: BoxedStream = match &self.config.security {

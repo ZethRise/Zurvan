@@ -12,7 +12,10 @@ mod platform;
 pub mod tproxy;
 
 pub use backend::{AsyncTcpListener, IoBackend, IoBackendKind, TokioIoBackend};
-pub use factory::{TcpDialer, TcpListenerFactory, UdpSocketFactory};
+pub use factory::{
+    TcpDialer, TcpListenerFactory, UdpSocketFactory, connect_tcp_host, default_outbound_fwmark,
+    set_default_outbound_fwmark,
+};
 pub use happy_eyeballs::{
     DEFAULT_ATTEMPT_DELAY, DnsResolver, DomainStrategy, HappyEyeballsConfig, HappyEyeballsDialer,
     SystemResolver, order_addresses, race_connect_with,
