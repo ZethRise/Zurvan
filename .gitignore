@@ -5,3 +5,6 @@
 .idea/
 .vscode/
 Cargo.lock
+
+# Local planning notes
+PLAN.md
