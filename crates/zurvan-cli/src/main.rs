@@ -401,7 +401,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         }
     };
 
-    rt.block_on(async move {
+    let exit_code = rt.block_on(async move {
         let tracker =
             zurvan_common::ConnectionTracker::new(zurvan_common::TrackerConfig::default());
         let engine = match zurvan_core::ZurvanEngine::start(
@@ -536,13 +536,18 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 Ok(zurvan_core::SignalEvent::Shutdown) | Err(_) => {
                     #[cfg(feature = "full")]
                     api_cancel.cancel();
-                    let remaining = engine.shutdown(std::time::Duration::from_millis(300)).await;
+                    let remaining = engine.shutdown(std::time::Duration::from_millis(250)).await;
                     println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
                     return ExitCode::SUCCESS;
                 }
             }
         }
-    })
+    });
+
+    // All OS guards (TUN routes, TPROXY nftables, System Proxy) have already been rolled back.
+    // Don't block process exit waiting for orphaned `spawn_blocking` DNS threads to time out.
+    rt.shutdown_background();
+    exit_code
 }
 
 fn cmd_check(config: &PathBuf, format: Option<FormatArg>, dump_redacted: bool) -> ExitCode {

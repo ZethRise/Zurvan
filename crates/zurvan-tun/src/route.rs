@@ -113,7 +113,8 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
 }
 
 /// Apply `ip` commands using `ip -batch -` (IPv4) and `ip -6 -batch -` (IPv6).
-fn run_ip_batch(cmds: &[&str]) -> zurvan_common::Result<()> {
+/// When `force` is true, passes `-force` so `ip` continues past already-deleted entries.
+fn run_ip_batch(cmds: &[&str], force: bool) -> zurvan_common::Result<()> {
     let mut v4_script = String::new();
     let mut v6_script = String::new();
     for cmd in cmds {
@@ -126,15 +127,25 @@ fn run_ip_batch(cmds: &[&str]) -> zurvan_common::Result<()> {
         }
     }
     if !v4_script.is_empty() {
-        exec_ip_batch(&["-batch", "-"], &v4_script)?;
+        let args: &[&str] = if force {
+            &["-force", "-batch", "-"]
+        } else {
+            &["-batch", "-"]
+        };
+        exec_ip_batch(args, &v4_script, force)?;
     }
     if !v6_script.is_empty() {
-        exec_ip_batch(&["-6", "-batch", "-"], &v6_script)?;
+        let args: &[&str] = if force {
+            &["-6", "-force", "-batch", "-"]
+        } else {
+            &["-6", "-batch", "-"]
+        };
+        exec_ip_batch(args, &v6_script, force)?;
     }
     Ok(())
 }
 
-fn exec_ip_batch(args: &[&str], script: &str) -> zurvan_common::Result<()> {
+fn exec_ip_batch(args: &[&str], script: &str, ignore_err: bool) -> zurvan_common::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -153,7 +164,7 @@ fn exec_ip_batch(args: &[&str], script: &str) -> zurvan_common::Result<()> {
     let output = child
         .wait_with_output()
         .map_err(zurvan_common::ZurvanError::Io)?;
-    if !output.status.success() {
+    if !ignore_err && !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(zurvan_common::ZurvanError::Other(format!(
             "ip {} failed: {}",
@@ -226,12 +237,13 @@ impl RouteGuard {
         });
 
         if cfg!(target_os = "linux") && plan.iter().all(|a| a.apply_cmd.starts_with("ip ")) {
+            // Clear any stale rules from a prior hard-killed run before applying.
+            let rb_refs: Vec<&str> = plan.iter().rev().map(|a| a.rollback_cmd.as_str()).collect();
+            let _ = run_ip_batch(&rb_refs, true);
+
             let apply_refs: Vec<&str> = plan.iter().map(|a| a.apply_cmd.as_str()).collect();
-            if let Err(err) = run_ip_batch(&apply_refs) {
-                // Best-effort batch rollback of anything partially applied.
-                let rb_refs: Vec<&str> =
-                    plan.iter().rev().map(|a| a.rollback_cmd.as_str()).collect();
-                let _ = run_ip_batch(&rb_refs);
+            if let Err(err) = run_ip_batch(&apply_refs, false) {
+                let _ = run_ip_batch(&rb_refs, true);
                 return Err(err);
             }
             return Ok(Self {
@@ -253,7 +265,7 @@ impl RouteGuard {
             }
             if self.use_ip_batch && actions.iter().all(|a| a.rollback_cmd.starts_with("ip ")) {
                 let refs: Vec<&str> = actions.iter().map(|a| a.rollback_cmd.as_str()).collect();
-                let _ = run_ip_batch(&refs);
+                let _ = run_ip_batch(&refs, true);
                 return;
             }
             for action in actions {

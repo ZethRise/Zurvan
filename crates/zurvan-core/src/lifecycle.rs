@@ -300,7 +300,17 @@ impl ZurvanEngine {
                 tracker: Arc::clone(&tracker),
                 root_cancel: root_cancel.clone(),
             });
-            let upstream_ips = resolve_outbound_server_ips(&config);
+            let needs_bypass = config.inbounds.iter().any(|ib| {
+                matches!(
+                    ib.settings,
+                    InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
+                )
+            });
+            let upstream_ips = if needs_bypass {
+                resolve_outbound_server_ips(&config)
+            } else {
+                Vec::new()
+            };
             for inbound_cfg in &config.inbounds {
                 if let Some(spec) = ListenerSpec::from_inbound(inbound_cfg) {
                     let active = spawn_live_inbound(
@@ -359,7 +369,17 @@ impl ZurvanEngine {
                 tracker: Arc::clone(&self.tracker),
                 root_cancel: self.root_cancel.clone(),
             });
-            let upstream_ips = resolve_outbound_server_ips(&new_config);
+            let needs_bypass = new_config.inbounds.iter().any(|ib| {
+                matches!(
+                    ib.settings,
+                    InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
+                )
+            });
+            let upstream_ips = if needs_bypass {
+                resolve_outbound_server_ips(&new_config)
+            } else {
+                Vec::new()
+            };
             for spec in &diff.added {
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
                     let active = spawn_live_inbound(
