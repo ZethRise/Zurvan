@@ -1,63 +1,184 @@
-# Zurvan (`v0.1.0`)
+# Zurvan
 
-**Zurvan** is a clean-slate, memory-safe, high-performance universal proxy core written in Rust. Designed for ultra-low RSS memory, sub-microsecond routing, zero-leak long-running stability, post-quantum cryptography (`X25519MLKEM768` / `mlkem768x25519plus`), and modern censorship resilience.
+<p align="center">
+  Clean-slate, memory-safe, ultra-fast universal proxy core in Rust with post-quantum TLS, REALITY, XHTTP, Hysteria 2, TUIC v5, and zero-copy routing.
+</p>
 
-## Key Capabilities
+<p align="center">
+  <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.0-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.0"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024-000000?style=for-the-badge&logo=rust" alt="Rust Edition 2024"></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/unsafe-forbid%20(core)-00b894?style=for-the-badge" alt="Memory Safe"></a>
+  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/relay-3.41%20GiB%2Fs-0984e3?style=for-the-badge" alt="3.41 GiB/s Relay"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-6c5ce7?style=for-the-badge" alt="MIT / Apache-2.0 License"></a>
+</p>
 
-- **Zero-Allocation Data Plane:** Thread-local slab buffer pool (`4–64 KiB`), stack-pinned bidirectional relay (`3.41 GiB/s` loopback), and Linux zero-copy `splice(2)` / kTLS / `io_uring` offload support.
-- **Post-Quantum & Anti-DPI TLS:** `rustls` + `aws-lc-rs` with `X25519MLKEM768` default, ECH, browser-accurate JA3/JA4/Akamai H2 fingerprints, and full **REALITY** server/client with transparent probe fallback.
-- **Complete Protocol Matrix:**
-  - **TCP / CDN:** VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus`, XHTTP (bounded anti-leak reorder buffers + adaptive padding), AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, Mixed.
-  - **UDP / QUIC / VPN:** `quinn` QUIC + UDP GSO/GRO + Brutal congestion control + connection migration, Hysteria 2 (Salamander + port hopping), TUIC v5 (0-RTT TLS exporter), WireGuard / Cloudflare WARP / AmneziaWG, and FinalMask TCP ClientHello fragmentation + UDP wire masking.
-- **Sub-Microsecond Routing & DNS:** Memory-mapped zero-copy `.zrs` rule-sets (`rkyv` + `bytecheck`, `19.3 ns` IP lookup across 50k rules), protocol sniffer (TLS, fragmented TLS, RFC 9001 QUIC Initial, HTTP, BitTorrent, DNS), DoH/DoT/UDP/TCP DNS engine, and lock-free persistent FakeIP pool.
-- **TUN, Transparent Proxy & Multi-Node Intelligence:** Cross-platform userspace TUN stack with RAII route rollback, Linux `TPROXY` + `REDIRECT` + auto-`nftables`, outbound `detour` chaining, `selector`/`urltest`/`fallback`/`load-balance` groups with circuit breakers, and `arc-swap` zero-downtime hot reload (`SIGHUP`).
-- **Control Plane, FFI & Embedded:** Clash-compatible REST & WebSocket API, zero-restart user management + resettable billing counters, Prometheus `/metrics`, C ABI / mobile SDK (`zurvan-ffi` with `--features mobile`), and `zurvan-lite` embedded builds.
+> **v0.1.0** — Zurvan is a next-generation proxy core engineered from scratch in Rust to deliver predictable low RSS memory, zero-allocation steady-state relaying, zero-leak long-running stability, and modern censorship resilience.
 
-## Quickstart
+## What Zurvan does
 
-```bash
-# Build release binary
-cargo build --release -p zurvan-cli
+Zurvan unifies client, gateway, and server proxying in a single memory-safe binary. It combines a thread-local zero-allocation relay engine with Linux kernel offloads (`splice`, kTLS, `io_uring`), memory-mapped zero-copy `.zrs` rule-sets, browser-accurate TLS/H2 fingerprint impersonation, and wait-free `arc-swap` hot reloads.
 
-# Inspect host kernel capabilities (splice, kTLS, io_uring, BBR, TUN, IPv6)
-./target/release/zurvan doctor
-
-# Generate credentials (UUID, X25519, REALITY shortId, ML-KEM-768, SS-2022 PSK)
-./target/release/zurvan keygen
-
-# Validate a configuration (TOML, JSON, or YAML)
-./target/release/zurvan check -c config.toml
-
-# Convert an existing Xray-core or sing-box JSON config to Zurvan TOML
-./target/release/zurvan convert -i xray.json -o zurvan.toml
-
-# Compile plain CIDR/domain lists or sing-box JSON rule-sets into zero-copy .zrs
-./target/release/zurvan compile-rules -i geosite.json -o geosite.zrs
+```text
+Clients / TUN / TPROXY / SOCKS5 / HTTP / Mixed
+                     │
+                     ▼
+     Sniffer (TLS / QUIC Initial / HTTP / DNS)
+                     │
+                     ▼
+    Zero-Copy Router (mmap .zrs + Prefix/Domain Tries)
+                     │
+                     ▼
+   Outbound Groups (Selector / URLTest / Fallback / LB)
+                     │
+                     ▼
+  Protocols & Transports (VLESS+REALITY / XHTTP / Hy2 / TUIC / WG)
+                     │
+                     ▼
+    Zero-Alloc Slab Relay & Linux splice(2) Fast Path
 ```
 
-## Workspace Architecture
+## Highlights
 
-Zurvan is structured as 14 modular crates under `crates/`:
+- **Zero-Allocation Data Plane**: Thread-local bounded slab buffer pool (`4–64 KiB`, `34.1 ns` acquire/release), stack-pinned bidirectional relay (`3.41 GiB/s` loopback with `0` steady-state heap allocations), and Linux `splice(2)` / kTLS / `io_uring` offload support.
+- **Post-Quantum & Anti-DPI TLS**: `rustls` + `aws-lc-rs` with `X25519MLKEM768` default, ECH, browser-accurate JA3/JA4/Akamai H2 profiles (`Chrome`, `Firefox`, `Safari`, `Edge`, `Randomized`), and probe-proof **REALITY** with transparent camouflage fallback.
+- **Complete Protocol Matrix**:
+  - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus`, anti-leak XHTTP (bounded reorder buffers + adaptive padding), AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, and Mixed.
+  - **UDP, QUIC & VPN**: `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
+- **Sub-Microsecond Routing & DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`, `19.3 ns` IP lookup across 50k CIDRs), RFC 9001 QUIC Initial SNI sniffer (`1.19 µs`), DoH/UDP/TCP DNS router with `moka` SWR cache, and lock-free persistent FakeIP pool.
+- **TUN, TPROXY & Zero-Downtime Reloads**: Cross-platform userspace TUN stack with RAII route rollback, Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
+- **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`--features mobile` tuned for iOS 50 MB ceiling), and `zurvan-lite` embedded builds.
 
-| Crate | Purpose |
-| :--- | :--- |
-| `zurvan-common` | Core traits, cancellation tree, connection tracker, slab pool, zero-alloc relay |
-| `zurvan-config` | TOML/JSON/YAML schema, cross-validator, `SecretString`, Xray/sing-box converter, share URIs |
-| `zurvan-net` | Socket factory, Happy Eyeballs v2, Linux `splice`/kTLS/`io_uring`, `TPROXY`/`REDIRECT` |
-| `zurvan-crypto` | AEAD, X25519, NIST FIPS 203 ML-KEM-768, BLAKE3, replay filter, HW caps |
-| `zurvan-tls` | `rustls`/`aws-lc-rs` PQC TLS, ECH, browser fingerprints (JA3/JA4/H2), REALITY |
-| `zurvan-dns` | DNS router, `moka` SWR cache, EDNS0 ECS, persistent FakeIP pool |
-| `zurvan-route` | Protocol sniffer, `prefix-trie`/reversed-label domain router, mmap `.zrs` rule-sets |
-| `zurvan-transport` | XHTTP, WebSocket, HTTPUpgrade, gRPC, Mux, QUIC/Brutal, FinalMask |
-| `zurvan-proto` | VLESS/Vision/PQ, AnyTLS, Trojan, SS-2022, Hysteria 2, TUIC v5, WireGuard/AmneziaWG, SOCKS5/HTTP/Mixed |
-| `zurvan-tun` | Cross-platform TUN device abstraction, userspace L3→L4 stack, RAII route rollback |
-| `zurvan-core` | Outbound chaining/groups/circuit breakers, `arc-swap` hot reload, anti-DoS & sandboxing |
-| `zurvan-api` | Control plane user/billing API, Clash REST/WebSocket API, Prometheus `/metrics` |
-| `zurvan-ffi` | C ABI / mobile SDK (`cdylib`/`staticlib`, `--features mobile`, `include/zurvan.h`) |
-| `zurvan-cli` | Unified `zurvan` binary (`full` and `lite` feature profiles) |
+## Quick start
 
-## Benchmarks & Security
+### Requirements
 
-- See [benchmarks/README.md](benchmarks/README.md) for Criterion baselines and reproduction commands.
-- See [SECURITY.md](SECURITY.md) for memory-safety guarantees, `unsafe` audit boundaries, and vulnerability reporting.
-- See [CHANGELOG.md](CHANGELOG.md) for release notes.
+- Rust `1.90+` (workspace uses Rust Edition 2024; `rust-toolchain.toml` pins the exact toolchain)
+- Linux, macOS, or Windows (`splice`, `TPROXY`, and `io_uring` offloads activate automatically on Linux)
+
+### Build
+
+```bash
+# Full release binary (fat LTO, stripped, mimalloc allocator)
+cargo build --release -p zurvan-cli
+
+# Minimal embedded / OpenWrt binary (size-optimized, without API server)
+cargo build --profile embedded -p zurvan-cli --no-default-features --features lite
+```
+
+### Everyday CLI commands
+
+```bash
+# Inspect host kernel capabilities (splice, kTLS, io_uring, BBR, TUN, IPv6, HW crypto)
+./target/release/zurvan doctor
+
+# Generate credentials (UUID, X25519, WireGuard, REALITY shortId, ML-KEM-768, SS-2022 PSK)
+./target/release/zurvan keygen
+
+# Validate a TOML, JSON, or YAML configuration with secret redaction
+./target/release/zurvan check -c config.toml --dump-redacted
+
+# Convert an existing Xray-core or sing-box JSON config into canonical Zurvan TOML
+./target/release/zurvan convert -i xray.json -o zurvan.toml
+
+# Compile plain CIDR/domain lists or sing-box JSON rule-sets into zero-copy .zrs archives
+./target/release/zurvan compile-rules -i geosite.json -o geosite.zrs
+
+# Probe a REALITY camouflage target for TLS 1.3, H2, and key-exchange parity
+./target/release/zurvan reality-check www.example.com:443
+```
+
+### Minimal configuration (`config.toml`)
+
+```toml
+[log]
+level = "info"
+format = "pretty"
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1"
+listen_port = 1080
+sniff = true
+
+[[outbounds]]
+tag = "proxy"
+type = "vless"
+server = "edge.example.com"
+server_port = 443
+uuid = "550e8400-e29b-41d4-a716-446655440000"
+flow = "xtls-rprx-vision"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "proxy"
+
+[[route.rules]]
+ip_cidr = ["10.0.0.0/8", "192.168.0.0/16"]
+outbound = "direct"
+```
+
+## Benchmarks
+
+Recorded Criterion baselines on Linux `x86_64` (see [benchmarks/README.md](benchmarks/README.md) for reproduction commands):
+
+| Workload | Measured | Notes |
+| --- | --- | --- |
+| Slab buffer acquire/release (`4 KiB`) | **34.1 ns** | Thread-local bounded pool |
+| Duplex pooled relay (`4 MiB`) | **3.41 GiB/s** | **0 heap allocations** in steady state |
+| TLS ClientHello SNI sniff | **35.3 ns** | Handles fragmented records |
+| QUIC v1 Initial decrypt + SNI | **1.19 µs** | Full RFC 9001 header/payload protection |
+| `.zrs` mmap 50k IP lookup | **19.3 ns** | Zero-copy `rkyv` + `bytecheck` |
+| Full router 50k `.zrs` lookup | **63.6 ns** | Sub-microsecond policy evaluation |
+| 50,000 abrupt session cancels | **0 leaks** | Exact `0` active gauges & user buckets |
+
+## Migration from Xray-core & sing-box
+
+Zurvan ships with built-in importers and share URI codecs (`vless://`, `hy2://`, `tuic://`, `ss://`, `trojan://`, `anytls://`, plus Base64 subscriptions):
+
+| Feature | Xray-core / sing-box | Zurvan |
+| --- | --- | --- |
+| Config format | JSON | **TOML / JSON / YAML** |
+| Rule-sets | JSON / `.srs` / `.dat` | Zero-copy mmap **`.zrs`** (`compile-rules`) |
+| Config import | — | `zurvan convert -i <file> --from auto` |
+| Hot reload | Restart / partial | Wait-free **`arc-swap`** (`SIGHUP`, 0 drops) |
+| Post-quantum TLS | Optional | **`X25519MLKEM768`** default |
+| Memory safety | Go GC | **Rust** (`forbid(unsafe_code)` core) |
+
+## Project layout
+
+```text
+crates/zurvan-common/     Core traits, cancellation tree, connection tracker, slab pool, relay
+crates/zurvan-config/     TOML/JSON/YAML schema, validator, SecretString, compat & share URIs
+crates/zurvan-net/        Socket factory, Happy Eyeballs v2, splice/kTLS/io_uring, TPROXY/REDIRECT
+crates/zurvan-crypto/     AEAD, X25519, ML-KEM-768, BLAKE3, replay filter, HW caps
+crates/zurvan-tls/        rustls/aws-lc-rs PQC TLS, ECH, JA3/JA4/H2 profiles, REALITY
+crates/zurvan-dns/        DNS router, moka SWR cache, EDNS0 ECS, persistent FakeIP pool
+crates/zurvan-route/      Protocol sniffer, trie router, zero-copy mmap .zrs rule-sets
+crates/zurvan-transport/  XHTTP, WebSocket, HTTPUpgrade, gRPC, Mux, QUIC/Brutal, FinalMask
+crates/zurvan-proto/      VLESS/Vision/PQ, AnyTLS, Trojan, SS-2022, Hy2, TUIC v5, WG/AWG, Mixed
+crates/zurvan-tun/        Cross-platform TUN abstraction, userspace L3->L4 stack, RAII routes
+crates/zurvan-core/       Outbound chaining/groups/circuit breakers, hot reload, anti-DoS
+crates/zurvan-api/        Control plane user/billing API, Clash REST/WS API, Prometheus /metrics
+crates/zurvan-ffi/        C ABI & mobile SDK (cdylib/staticlib, --features mobile, zurvan.h)
+crates/zurvan-cli/        Unified zurvan CLI binary (full & lite profiles)
+benchmarks/               Criterion baseline docs and reproduction commands
+packaging/                Hardened systemd service unit
+scripts/                  Linux tc netem chaos lab and 72h soak monitor
+tests/interop/            Docker Compose cross-core interoperability lab
+```
+
+## Security
+
+Do not report security-sensitive issues or vulnerabilities in public issues. Read [SECURITY.md](SECURITY.md) and send private reports to `ZethRise@proton.me`.
+
+## License
+
+Zurvan is dual-licensed under the **MIT** or **Apache-2.0** license (see [Cargo.toml](Cargo.toml)).
+
+## Credits
+
+- Built and maintained by [ZethRise](https://github.com/ZethRise).
