@@ -7,7 +7,9 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use aes::Aes256;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -29,12 +31,20 @@ pub enum XrayRelayKey {
     MlKem768(Vec<u8>),
 }
 
+#[derive(Debug, Clone)]
+struct ZeroRttSession {
+    expire: Instant,
+    pfs_key: [u8; 64],
+    ticket: [u8; 16],
+}
+
 /// Parsed Xray-core `mlkem768x25519plus` client encryption config.
 #[derive(Debug, Clone)]
 pub struct XrayVlessEncConfig {
     pub xor_mode: u8,
     pub allow_0rtt: bool,
     pub keys: Vec<XrayRelayKey>,
+    session: Arc<RwLock<Option<ZeroRttSession>>>,
 }
 
 impl XrayVlessEncConfig {
@@ -94,6 +104,7 @@ impl XrayVlessEncConfig {
             xor_mode,
             allow_0rtt,
             keys,
+            session: Arc::new(RwLock::new(None)),
         })
     }
 }
@@ -153,6 +164,11 @@ impl XrayAead {
 
 #[derive(Debug)]
 enum ReadPhase {
+    /// Client 0-RTT: reading the server's 16-byte random prefix before deriving `read_aead`.
+    ServerRandom {
+        buf: [u8; 16],
+        pos: usize,
+    },
     PeerPadding {
         buf: Vec<u8>,
         pos: usize,
@@ -220,9 +236,13 @@ impl XrayCtr {
 pub struct XrayVlessEncStream<S> {
     inner: S,
     write_aead: XrayAead,
-    read_aead: XrayAead,
+    read_aead: Option<XrayAead>,
     write_hdr_ctr: Option<XrayCtr>,
     read_hdr_ctr: Option<XrayCtr>,
+    united_key: Vec<u8>,
+    xor_mode: u8,
+    session_cache: Option<Arc<RwLock<Option<ZeroRttSession>>>>,
+    pre_write: Option<Vec<u8>>,
     read_phase: ReadPhase,
     plain_read_buf: BytesMut,
     wire_write_buf: BytesMut,
@@ -230,7 +250,8 @@ pub struct XrayVlessEncStream<S> {
 }
 
 impl<S: ProxyStream> XrayVlessEncStream<S> {
-    /// Perform the Xray-core 1-RTT `mlkem768x25519plus` client handshake over `stream`.
+    /// Perform the Xray-core `mlkem768x25519plus` client handshake over `stream`,
+    /// using cached 0-RTT session tickets whenever `allow_0rtt` is enabled and valid.
     #[allow(clippy::too_many_lines)]
     pub async fn connect(mut stream: S, config: &XrayVlessEncConfig) -> Result<Self> {
         if config.keys.len() != 1 {
@@ -264,6 +285,53 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         }
 
         let mut nfs_aead = XrayAead::new(&iv, &nfs_key)?;
+
+        // Fast 0-RTT path when a valid cached session ticket is available.
+        if config.allow_0rtt
+            && let Ok(guard) = config.session.read()
+            && let Some(sess) = guard.as_ref()
+            && Instant::now() < sess.expire
+        {
+            let mut united_key = Vec::with_capacity(96);
+            united_key.extend_from_slice(&sess.pfs_key);
+            united_key.extend_from_slice(&nfs_key);
+
+            let len_ct = nfs_aead.seal(&32_u16.to_be_bytes(), &[])?;
+            let ticket_ct = nfs_aead.seal(&sess.ticket, &[])?;
+
+            let mut pre_write =
+                Vec::with_capacity(iv.len() + relay_bytes.len() + len_ct.len() + ticket_ct.len());
+            pre_write.extend_from_slice(&iv);
+            pre_write.extend_from_slice(&relay_bytes);
+            pre_write.extend_from_slice(&len_ct);
+            pre_write.extend_from_slice(&ticket_ct);
+
+            let write_aead = XrayAead::new(&ticket_ct, &united_key)?;
+            let write_hdr_ctr = if config.xor_mode == 2 {
+                Some(XrayCtr::new(&united_key, &iv)?)
+            } else {
+                None
+            };
+
+            return Ok(Self {
+                inner: stream,
+                write_aead,
+                read_aead: None,
+                write_hdr_ctr,
+                read_hdr_ctr: None,
+                united_key,
+                xor_mode: config.xor_mode,
+                session_cache: Some(Arc::clone(&config.session)),
+                pre_write: Some(pre_write),
+                read_phase: ReadPhase::ServerRandom {
+                    buf: [0_u8; 16],
+                    pos: 0,
+                },
+                plain_read_buf: BytesMut::new(),
+                wire_write_buf: BytesMut::new(),
+                pending_write_plain: 0,
+            });
+        }
 
         // Ephemeral PFS keypair: ML-KEM-768 (1184B ek) || X25519 (32B pub)
         let mlkem_kp = MlKem768Keypair::generate();
@@ -330,6 +398,24 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         stream.read_exact(&mut enc_ticket).await?;
         let ticket_plain = read_aead.open(&enc_ticket, &[])?;
 
+        if config.allow_0rtt && ticket_plain.len() == 16 {
+            let seconds = u16::from_be_bytes([ticket_plain[0], ticket_plain[1]]);
+            if seconds > 0 {
+                let mut pfs_key = [0_u8; 64];
+                pfs_key[..32].copy_from_slice(mlkem_ss.as_bytes());
+                pfs_key[32..].copy_from_slice(x25519_ss.as_bytes());
+                let mut ticket = [0_u8; 16];
+                ticket.copy_from_slice(&ticket_plain);
+                if let Ok(mut guard) = config.session.write() {
+                    *guard = Some(ZeroRttSession {
+                        expire: Instant::now() + Duration::from_secs(u64::from(seconds)),
+                        pfs_key,
+                        ticket,
+                    });
+                }
+            }
+        }
+
         // Read encrypted peer padding length (18B) and decrypt with read_aead (nonce = 2)
         let mut enc_pad_len = [0_u8; 18];
         stream.read_exact(&mut enc_pad_len).await?;
@@ -369,9 +455,13 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         Ok(Self {
             inner: stream,
             write_aead,
-            read_aead,
+            read_aead: Some(read_aead),
             write_hdr_ctr,
             read_hdr_ctr,
+            united_key,
+            xor_mode: config.xor_mode,
+            session_cache: None,
+            pre_write: None,
             read_phase,
             plain_read_buf: BytesMut::new(),
             wire_write_buf: BytesMut::new(),
@@ -397,6 +487,48 @@ impl<S: AsyncRead + Unpin> AsyncRead for XrayVlessEncStream<S> {
             }
 
             match &mut this.read_phase {
+                ReadPhase::ServerRandom { buf: sbuf, pos } => {
+                    let mut tmp = ReadBuf::new(&mut sbuf[*pos..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = tmp.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            *pos += n;
+                            if *pos == 16 {
+                                let server_random = *sbuf;
+                                let aead = match XrayAead::new(&server_random, &this.united_key) {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            e.to_string(),
+                                        )));
+                                    }
+                                };
+                                this.read_aead = Some(aead);
+                                if this.xor_mode == 2 {
+                                    match XrayCtr::new(&this.united_key, &server_random) {
+                                        Ok(c) => this.read_hdr_ctr = Some(c),
+                                        Err(e) => {
+                                            return Poll::Ready(Err(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                e.to_string(),
+                                            )));
+                                        }
+                                    }
+                                }
+                                this.read_phase = ReadPhase::Header {
+                                    hdr: [0_u8; 5],
+                                    pos: 0,
+                                };
+                            }
+                        }
+                    }
+                }
                 ReadPhase::PeerPadding { buf: pbuf, pos } => {
                     let mut tmp = ReadBuf::new(&mut pbuf[*pos..]);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
@@ -410,7 +542,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for XrayVlessEncStream<S> {
                             *pos += n;
                             if *pos == pbuf.len() {
                                 let padding_ct = std::mem::take(pbuf);
-                                if let Err(e) = this.read_aead.open(&padding_ct, &[]) {
+                                let Some(read_aead) = this.read_aead.as_mut() else {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "missing Xray read AEAD",
+                                    )));
+                                };
+                                if let Err(e) = read_aead.open(&padding_ct, &[]) {
                                     return Poll::Ready(Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         e.to_string(),
@@ -446,11 +584,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for XrayVlessEncStream<S> {
                                     || h[2] != 3
                                     || !(17..=16640).contains(&len)
                                 {
+                                    if let Some(cache) = this.session_cache.take()
+                                        && let Ok(mut guard) = cache.write()
+                                        && guard.as_ref().is_some_and(|s| {
+                                            this.united_key.starts_with(&s.pfs_key)
+                                        })
+                                    {
+                                        *guard = None;
+                                    }
                                     return Poll::Ready(Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         format!("invalid Xray VLESS record header: {h:?}"),
                                     )));
                                 }
+                                this.session_cache = None;
                                 this.read_phase = ReadPhase::Body {
                                     hdr: h,
                                     buf: vec![0_u8; len],
@@ -481,7 +628,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for XrayVlessEncStream<S> {
                             if *pos == body_buf.len() {
                                 let h = *hdr;
                                 let body_ct = std::mem::take(body_buf);
-                                let plain = match this.read_aead.open(&body_ct, &h) {
+                                let Some(read_aead) = this.read_aead.as_mut() else {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "missing Xray read AEAD",
+                                    )));
+                                };
+                                let plain = match read_aead.open(&body_ct, &h) {
                                     Ok(p) => p,
                                     Err(e) => {
                                         return Poll::Ready(Err(io::Error::new(
@@ -526,7 +679,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for XrayVlessEncStream<S> {
             if let Some(ctr) = &mut this.write_hdr_ctr {
                 ctr.xor_in_place(&mut wire_hdr);
             }
-            this.wire_write_buf.reserve(5 + ct.len());
+            let pre = this.pre_write.take();
+            let pre_len = pre.as_ref().map_or(0, Vec::len);
+            this.wire_write_buf.reserve(pre_len + 5 + ct.len());
+            if let Some(pre_bytes) = pre {
+                this.wire_write_buf.extend_from_slice(&pre_bytes);
+            }
             this.wire_write_buf.extend_from_slice(&wire_hdr);
             this.wire_write_buf.extend_from_slice(&ct);
             this.pending_write_plain = chunk_len;
@@ -801,5 +959,78 @@ mod tests {
         assert_eq!(cfg.xor_mode, 0);
         assert!(cfg.allow_0rtt);
         assert_eq!(cfg.keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_session_resumes_immediately_and_exchanges_records() {
+        let server_kp = X25519Keypair::generate();
+        let pub_b64 = URL_SAFE_NO_PAD.encode(server_kp.public_bytes());
+        let cfg = XrayVlessEncConfig::parse(&format!("mlkem768x25519plus.native.0rtt.{pub_b64}"))
+            .unwrap();
+
+        // Seed a valid cached 0-RTT session ticket (as populated by the first 1-RTT handshake).
+        let pfs_key = [0x42_u8; 64];
+        let mut ticket = [0x11_u8; 16];
+        ticket[0..2].copy_from_slice(&600_u16.to_be_bytes());
+        *cfg.session.write().unwrap() = Some(ZeroRttSession {
+            expire: Instant::now() + Duration::from_secs(600),
+            pfs_key,
+            ticket,
+        });
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        // 0-RTT connect MUST complete immediately without reading from server_io.
+        let mut client = XrayVlessEncStream::connect(client_io, &cfg).await.unwrap();
+        assert!(client.pre_write.is_some());
+
+        let server_task = tokio::spawn(async move {
+            // Read 98-byte 0-RTT ClientHello: 16B IV + 32B X25519 pub + 18B len_ct + 32B ticket_ct
+            let mut hello = [0_u8; 98];
+            server_io.read_exact(&mut hello).await.unwrap();
+            let iv = &hello[0..16];
+            let mut cli_pub = [0_u8; 32];
+            cli_pub.copy_from_slice(&hello[16..48]);
+            let nfs_ss = server_kp.diffie_hellman(&cli_pub);
+            let mut nfs_aead = XrayAead::new(iv, nfs_ss.as_bytes()).unwrap();
+            let len_plain = nfs_aead.open(&hello[48..66], &[]).unwrap();
+            assert_eq!(len_plain, 32_u16.to_be_bytes());
+            let ticket_plain = nfs_aead.open(&hello[66..98], &[]).unwrap();
+            assert_eq!(ticket_plain.as_slice(), &ticket);
+
+            let mut united = Vec::with_capacity(96);
+            united.extend_from_slice(&pfs_key);
+            united.extend_from_slice(nfs_ss.as_bytes());
+            let mut srv_read = XrayAead::new(&hello[66..98], &united).unwrap();
+
+            // Read first encrypted application record coalesced right after ClientHello.
+            let mut hdr = [0_u8; 5];
+            server_io.read_exact(&mut hdr).await.unwrap();
+            let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+            let mut body = vec![0_u8; rec_len];
+            server_io.read_exact(&mut body).await.unwrap();
+            let msg = srv_read.open(&body, &hdr).unwrap();
+            assert_eq!(msg, b"hello-0rtt");
+
+            // Send 16B server_random + encrypted reply record.
+            let server_random = [0x99_u8; 16];
+            server_io.write_all(&server_random).await.unwrap();
+            let mut srv_write = XrayAead::new(&server_random, &united).unwrap();
+            let reply = b"pong-0rtt";
+            let rlen = (reply.len() + 16) as u16;
+            let rhdr = [23_u8, 3, 3, (rlen >> 8) as u8, rlen as u8];
+            let rct = srv_write.seal(reply, &rhdr).unwrap();
+            server_io.write_all(&rhdr).await.unwrap();
+            server_io.write_all(&rct).await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        client.write_all(b"hello-0rtt").await.unwrap();
+        client.flush().await.unwrap();
+        assert!(client.pre_write.is_none());
+
+        let mut got = [0_u8; 9];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pong-0rtt");
+        server_task.await.unwrap();
     }
 }
