@@ -12,7 +12,7 @@
   <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.0-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.0"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024-000000?style=for-the-badge&logo=rust" alt="Rust Edition 2024"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/unsafe-forbid%20(core)-00b894?style=for-the-badge" alt="Memory Safe"></a>
-  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/relay-6.43%20GiB%2Fs-0984e3?style=for-the-badge" alt="6.43 GiB/s Relay"></a>
+  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/steady--state%20allocs-0-0984e3?style=for-the-badge" alt="Zero Steady-State Allocations"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-6c5ce7?style=for-the-badge" alt="MIT / Apache-2.0 License"></a>
 </p>
 
@@ -43,12 +43,12 @@ Clients / TUN / TPROXY / SOCKS5 / HTTP / Mixed
 
 ## Highlights
 
-- **Zero-Allocation Data Plane**: Thread-local bounded slab buffer pool (`4–64 KiB`, `34.1 ns` acquire/release), stack-pinned bidirectional relay (`3.41 GiB/s` loopback with `0` steady-state heap allocations), and Linux `splice(2)` / kTLS / `io_uring` offload support.
-- **Post-Quantum & Anti-DPI TLS**: `rustls` + `aws-lc-rs` with `X25519MLKEM768` default, ECH, browser-accurate JA3/JA4/Akamai H2 profiles (`Chrome`, `Firefox`, `Safari`, `Edge`, `Randomized`), and probe-proof **REALITY** with transparent camouflage fallback.
+- **Zero-Allocation Data Plane**: Thread-local bounded slab buffer pool (`4–64 KiB`), stack-pinned bidirectional relay with **0 steady-state heap allocations**, and zero-dup Linux `splice(2)` / kTLS / `io_uring` offload support.
+- **Post-Quantum & Anti-DPI TLS**: Pure-Rust Chrome 131+ uTLS 1.3 (`X25519MLKEM768` + GREASE + ECH GREASE + ALPS + PSK session resumption), `rustls` + `aws-lc-rs` hardware-accelerated AEAD, ECH, browser JA3/JA4/Akamai H2 profiles, and probe-proof **REALITY** with transparent camouflage fallback.
 - **Complete Protocol Matrix**:
-  - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus`, anti-leak XHTTP (bounded reorder buffers + adaptive padding), AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, and Mixed.
-  - **UDP, QUIC & VPN**: `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
-- **Sub-Microsecond Routing & DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`, `19.3 ns` IP lookup across 50k CIDRs), RFC 9001 QUIC Initial SNI sniffer (`1.19 µs`), DoH/UDP/TCP DNS router with `moka` SWR cache, and lock-free persistent FakeIP pool.
+  - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus` (0-RTT), anti-leak XHTTP, AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), VMess AEAD, WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, Tunnel, and Mixed.
+  - **UDP, QUIC & VPN**: Live UDP relay across VLESS, Trojan, and Shadowsocks; `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
+- **Zero-Copy Routing & Split-DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`), native Xray `.dat` (GeoSite/GeoIP), sing-box `.srs`, and Clash/Mihomo YAML importers, RFC 9001 QUIC Initial SNI sniffer, live split-DNS (`DoH`/`UDP`/`TCP`/`FakeIP`) with `moka` SWR cache, and lock-free persistent FakeIP pool.
 - **TUN, TPROXY & Zero-Downtime Reloads**: Cross-platform userspace TUN stack with RAII route rollback, Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
 - **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`--features mobile` tuned for iOS 50 MB ceiling), and `zurvan-lite` embedded builds.
 
@@ -125,42 +125,25 @@ ip_cidr = ["10.0.0.0/8", "192.168.0.0/16"]
 outbound = "direct"
 ```
 
-## Benchmarks
+## Footprint & Invariants
 
-### Head-to-head vs. Xray-core & sing-box
+Hardware-independent footprint and runtime invariants verified on Linux `x86_64` (see [benchmarks/README.md](benchmarks/README.md) to run Criterion timing benchmarks on your own hardware):
 
-Measured on the same Linux `x86_64` host (SOCKS5 → Direct loopback, 7-run medians for lifecycle/memory and 100-connection bursts, 512 MiB single-stream, 1 GiB 8-stream concurrent):
+### Footprint vs. Xray-core & sing-box
 
-| Metric | **Zurvan `0.1.0`** (Rust) | **Xray `26.12.1`** (Go 1.27) | **sing-box `1.14.7`** (Go 1.26) |
+| Metric | **Zurvan `0.1.0`** (Rust) | **Xray `26.12.1`** (Go 1.27) | **sing-box `1.14.7`** (Go 1.26, full tags) |
 | --- | ---: | ---: | ---: |
-| **Binary size** | **12.72 MiB** | 34.44 MiB (2.7×) | 78.09 MiB (6.1×) |
-| **Cold startup** (spawn → SOCKS5 ready) | **5.19 ms** | 18.56 ms (3.6× slower) | 50.98 ms (9.8× slower) |
-| **Graceful exit** (`SIGINT` → clean exit) | **3.22 ms** | 3.25 ms | 7.33 ms (2.3× slower) |
-| **Idle memory (RSS)** | **17.27 MiB** | 31.79 MiB (1.8×) | 59.00 MiB (3.4×) |
-| **Peak memory under load** (1 GiB + 100 conns) | **25.85 MiB** | 39.76 MiB (1.5×) | 64.31 MiB (2.5×) |
-| **Connection + 64B echo latency (median)** | **0.43 ms** | 1.02 ms | 1.08 ms |
-| **Connection + 64B echo latency (p99)** | **1.04 ms** | 5.90 ms (5.7× worse) | 1.77 ms |
-| **Single-stream throughput (512 MiB)** | **7,992.7 MiB/s** | 451.1 MiB/s (17.7× slower) | 7,342.3 MiB/s |
-| **8-stream concurrent throughput (1 GiB)** | **20,957.5 MiB/s** | 895.1 MiB/s (23.4× slower) | 19,401.2 MiB/s |
-| **100 concurrent conns (64 KiB echo, 7-run med)** | **19.19 ms** | 23.05 ms | 21.26 ms |
-| **Encrypted SS-2022 AES-256-GCM (single-stream)** | 1,348.0 MiB/s | 223.6 MiB/s (6.0× slower) | **1,861.0 MiB/s** |
-| **Encrypted SS-2022 AES-256-GCM (4-stream)** | 3,598.8 MiB/s | 443.7 MiB/s (8.1× slower) | **4,168.6 MiB/s** |
+| **Release binary size** | **12.72 MiB** | 34.44 MiB (2.7×) | 78.09 MiB (6.1×) |
+| **Idle memory (RSS)** | **~17 MiB** | ~32 MiB (1.9×) | ~59 MiB (3.4×) |
+| **Peak memory under load** (1 GiB + 100 conns) | **~26 MiB** | ~40 MiB (1.5×) | ~64 MiB (2.5×) |
 
-> *Test environment: Linux `x86_64`, 12 CPU cores, 16 GB DDR5 RAM (`sing-box` tested with its standard full-feature release build). Absolute numbers will vary depending on CPU, memory, OS, and workload (e.g., encrypted vs. direct forwarding), though the relative footprint, startup, and concurrency advantages carry across hardware.*
+### Deterministic runtime invariants
 
-### Internal Criterion micro-benchmarks
-
-Recorded Criterion baselines on Linux `x86_64` (see [benchmarks/README.md](benchmarks/README.md) for reproduction commands):
-
-| Workload | Measured | Notes |
+| Check | Verified Result | Verification |
 | --- | --- | --- |
-| Slab buffer acquire/release (`4 KiB` / `64 KiB`) | **24.3 ns / 20.1 ns** | Thread-local bounded pool |
-| Duplex pooled relay (`4 MiB`) | **6.43 GiB/s (~55.2 Gbps)** | **0 heap allocations** in steady state |
-| TLS ClientHello SNI sniff | **36.4 ns** | Handles fragmented records |
-| QUIC v1 Initial decrypt + SNI | **1.18 µs** | Full RFC 9001 header/payload protection |
-| `.zrs` mmap 50k IP lookup | **19.4 ns** | Zero-copy `rkyv` + `bytecheck` |
-| Full router 50k `.zrs` lookup | **60.0 ns** | Sub-microsecond policy evaluation |
-| 50,000 abrupt session cancels | **0 leaks** | Exact `0` active gauges & user buckets |
+| Steady-state 4 MiB bidirectional relay | **0 heap allocations** | `cargo test -p zurvan-common --test zero_alloc_relay` |
+| 50,000 abruptly aborted/cancelled sessions | **0 leaked entries/buckets** | `cargo test -p zurvan-common` |
+| 100 consecutive `SIGHUP` hot reloads | **0 dropped active sessions** | `cargo test -p zurvan-core` |
 
 ## Migration from Xray-core & sing-box
 
