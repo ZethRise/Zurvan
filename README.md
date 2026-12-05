@@ -13,7 +13,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024-000000?style=for-the-badge&logo=rust" alt="Rust Edition 2024"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/unsafe-forbid%20(core)-00b894?style=for-the-badge" alt="Memory Safe"></a>
   <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/steady--state%20allocs-0-0984e3?style=for-the-badge" alt="Zero Steady-State Allocations"></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-6c5ce7?style=for-the-badge" alt="MIT / Apache-2.0 License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-6c5ce7?style=for-the-badge" alt="MPL-2.0 License"></a>
 </p>
 
 > **v0.1.0** — Zurvan is a next-generation proxy core engineered from scratch in Rust to deliver predictable low RSS memory, zero-allocation steady-state relaying, zero-leak long-running stability, and modern censorship resilience.
@@ -188,7 +188,7 @@ Do not report security-sensitive issues or vulnerabilities in public issues. Rea
 
 ## License
 
-Zurvan is dual-licensed under the **MIT** or **Apache-2.0** license (see [Cargo.toml](Cargo.toml)).
+Zurvan is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** (see [LICENSE](LICENSE)).
 
 ## Credits
 

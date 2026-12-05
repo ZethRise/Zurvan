@@ -21,7 +21,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 authors = ["Zurvan Contributors"]
 repository = "https://github.com/zurvan-proxy/zurvan"
 
