@@ -33,6 +33,20 @@ pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+/// Returns a `rustls` [`CryptoProvider`] prioritizing classical `X25519` first (with
+/// `X25519MLKEM768` still offered as fallback) so the initial TLS 1.3 `ClientHello` fits
+/// inside a single TCP MSS packet (~300 bytes) instead of splitting across two segments.
+pub fn compact_crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc::default_provider();
+    provider.kx_groups = vec![
+        aws_lc::kx_group::X25519,
+        aws_lc::kx_group::SECP256R1,
+        aws_lc::kx_group::SECP384R1,
+        aws_lc::kx_group::X25519MLKEM768,
+    ];
+    Arc::new(provider)
+}
+
 /// Parses a PEM certificate chain and private key into a `rustls` [`CertifiedKey`].
 pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>> {
     let mut cert_reader = BufReader::new(cert_pem);
@@ -241,6 +255,10 @@ pub struct TlsClientOptions {
     pub client_key_pem: Option<Vec<u8>>,
     /// Raw RFC 9460 `ECHConfigList` bytes (fetched from DNS HTTPS record or configured statically).
     pub ech_config_list: Option<Vec<u8>>,
+    /// When `true` (default), sends a hybrid `X25519MLKEM768` key share in the initial
+    /// `ClientHello`. Set `false` to prioritize compact single-packet `X25519` key shares
+    /// (avoiding 2-segment ClientHello splits on lossy or DPI-throttled links).
+    pub prefer_pq_kx: bool,
 }
 
 impl Default for TlsClientOptions {
@@ -251,6 +269,7 @@ impl Default for TlsClientOptions {
             client_cert_pem: None,
             client_key_pem: None,
             ech_config_list: None,
+            prefer_pq_kx: true,
         }
     }
 }
@@ -279,7 +298,11 @@ impl TlsClient {
             }
         }
 
-        let provider = pq_crypto_provider();
+        let provider = if options.prefer_pq_kx {
+            pq_crypto_provider()
+        } else {
+            compact_crypto_provider()
+        };
         let builder = if let Some(ech_bytes) = options.ech_config_list {
             let ech_cfg = EchConfig::new(
                 EchConfigListBytes::from(ech_bytes),

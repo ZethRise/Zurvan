@@ -104,6 +104,7 @@ impl VlessOutbound {
                     .collect();
                 tls_client = Some(TlsClient::new(TlsClientOptions {
                     alpn: tcp_alpn,
+                    prefer_pq_kx: false,
                     ..TlsClientOptions::default()
                 })?);
             }
