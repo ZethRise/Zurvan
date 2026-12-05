@@ -1,0 +1,5 @@
+# Exclude non-Rust build/packaging/FFI-header/helper files from GitHub Linguist language stats
+Dockerfile linguist-vendored
+scripts/** linguist-vendored
+crates/zurvan-ffi/include/** linguist-generated=true
+logo/** linguist-generated=true

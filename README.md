@@ -1,6 +1,10 @@
 # Zurvan
 
 <p align="center">
+  <img src="logo/png/3d/color/transparent/zurvan-mark-512.png" width="168" alt="Zurvan logo">
+</p>
+
+<p align="center">
   Clean-slate, memory-safe, ultra-fast universal proxy core in Rust with post-quantum TLS, REALITY, XHTTP, Hysteria 2, TUIC v5, and zero-copy routing.
 </p>
 
@@ -166,6 +170,7 @@ crates/zurvan-api/        Control plane user/billing API, Clash REST/WS API, Pro
 crates/zurvan-ffi/        C ABI & mobile SDK (cdylib/staticlib, --features mobile, zurvan.h)
 crates/zurvan-cli/        Unified zurvan CLI binary (full & lite profiles)
 benchmarks/               Criterion baseline docs and reproduction commands
+logo/                     Code-generated 2D/3D SVG & PNG brand assets, lockups, and backgrounds
 packaging/                Hardened systemd service unit
 scripts/                  Linux tc netem chaos lab and 72h soak monitor
 tests/interop/            Docker Compose cross-core interoperability lab
