@@ -144,6 +144,45 @@ enum Command {
         to: FormatArg,
     },
 
+    /// Measure TCP handshake ping and/or end-to-end Real Delay (HTTP 204) for share URIs or configs.
+    Ping {
+        /// Path to a TOML/JSON/YAML configuration file.
+        #[arg(short = 'c', long = "config", conflicts_with_all = ["uri", "sub"])]
+        config: Option<PathBuf>,
+
+        /// Single share URI (`vless://`, `trojan://`, `ss://`, `hy2://`, `tuic://`, `anytls://`).
+        #[arg(long = "uri", conflicts_with_all = ["config", "sub"])]
+        uri: Option<String>,
+
+        /// Path to a Base64 or newline-separated subscription file of share URIs.
+        #[arg(long = "sub", conflicts_with_all = ["config", "uri"])]
+        sub: Option<PathBuf>,
+
+        /// Probe mode: `both` (TCP + Real Delay), `tcp` (tcping only), or `real` (HTTP 204 through proxy).
+        #[arg(long = "mode", value_enum, default_value = "both")]
+        mode: PingModeArg,
+
+        /// Target HTTP/HTTPS URL for Real Delay probing.
+        #[arg(long = "url", default_value = zurvan_core::DEFAULT_PING_URL)]
+        url: String,
+
+        /// Per-probe timeout in milliseconds.
+        #[arg(long = "timeout", default_value_t = 5000)]
+        timeout_ms: u64,
+
+        /// Number of TCP ping samples per node.
+        #[arg(long = "count", default_value_t = 1)]
+        count: usize,
+
+        /// Maximum concurrent probes when testing multiple nodes.
+        #[arg(long = "concurrency", default_value_t = 16)]
+        concurrency: usize,
+
+        /// Output machine-readable JSON instead of a table.
+        #[arg(long = "json")]
+        json: bool,
+    },
+
     /// Display version, allocator, and build metadata.
     Version,
 
@@ -156,6 +195,13 @@ enum Command {
         #[arg(value_enum, default_value = "all")]
         kind: KeygenKind,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PingModeArg {
+    Both,
+    Tcp,
+    Real,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -240,6 +286,27 @@ fn main() -> ExitCode {
             from,
             to,
         } => cmd_convert(&input, output.as_ref(), from, to),
+        Command::Ping {
+            config,
+            uri,
+            sub,
+            mode,
+            url,
+            timeout_ms,
+            count,
+            concurrency,
+            json,
+        } => cmd_ping(
+            config.as_ref(),
+            uri.as_deref(),
+            sub.as_ref(),
+            mode,
+            &url,
+            timeout_ms,
+            count,
+            concurrency,
+            json,
+        ),
         Command::Version => {
             println!(
                 "zurvan {} (allocator: {}, profile: {}, target: {}/{})",
@@ -711,6 +778,175 @@ fn cmd_convert(
         println!("{rendered}");
     }
     ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn cmd_ping(
+    config_path: Option<&PathBuf>,
+    uri: Option<&str>,
+    sub_path: Option<&PathBuf>,
+    mode: PingModeArg,
+    url: &str,
+    timeout_ms: u64,
+    count: usize,
+    concurrency: usize,
+    as_json: bool,
+) -> ExitCode {
+    let cfg = if let Some(path) = config_path {
+        match load_from_file(path, None) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("error: failed to load config '{}': {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(raw_uri) = uri {
+        match parse_share_uri(raw_uri) {
+            Ok(ob) => Config {
+                outbounds: vec![ob],
+                ..Config::default()
+            },
+            Err(err) => {
+                eprintln!("error: invalid share URI: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if let Some(path) = sub_path {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "error: failed to read subscription '{}': {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        match zurvan_config::parse_subscription(&raw) {
+            Ok(outbounds) if !outbounds.is_empty() => Config {
+                outbounds,
+                ..Config::default()
+            },
+            Ok(_) => {
+                eprintln!(
+                    "error: subscription '{}' contained no valid nodes",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                eprintln!("error: failed to parse subscription: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        eprintln!("error: pass one of `--uri <uri>`, `-c <config>`, or `--sub <file>`");
+        return ExitCode::FAILURE;
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to create async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let timeout = std::time::Duration::from_millis(timeout_ms.max(100));
+    let exit_code = rt.block_on(async move {
+        let tcp_results = if matches!(mode, PingModeArg::Both | PingModeArg::Tcp) {
+            zurvan_core::ping_outbounds_tcp(&cfg.outbounds, timeout, count, concurrency).await
+        } else {
+            Vec::new()
+        };
+
+        let real_results = if matches!(mode, PingModeArg::Both | PingModeArg::Real) {
+            let mgr = match zurvan_core::build_outbounds_from_config(&cfg) {
+                Ok(m) => std::sync::Arc::new(m),
+                Err(err) => {
+                    eprintln!("error: failed to build outbounds for real-delay probe: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tags: Vec<String> = cfg
+                .outbounds
+                .iter()
+                .filter(|o| zurvan_core::extract_outbound_endpoint(o).is_some())
+                .map(|o| o.tag.clone())
+                .collect();
+            zurvan_core::ping_outbounds_real_delay(mgr, tags, url.to_owned(), timeout, concurrency)
+                .await
+        } else {
+            Vec::new()
+        };
+
+        if as_json {
+            let payload = serde_json::json!({
+                "tcp": tcp_results,
+                "real_delay": real_results,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+            );
+            return ExitCode::SUCCESS;
+        }
+
+        if !tcp_results.is_empty() {
+            println!("TCP Ping (samples={count}, timeout={timeout_ms}ms):");
+            for r in &tcp_results {
+                if let Some(avg) = r.avg_ms {
+                    println!(
+                        "  {:<24} {}:{} -> {} ms (min={} max={} ok={}/{})",
+                        r.tag,
+                        r.server,
+                        r.port,
+                        avg,
+                        r.min_ms.unwrap_or(avg),
+                        r.max_ms.unwrap_or(avg),
+                        r.received,
+                        r.sent
+                    );
+                } else {
+                    println!(
+                        "  {:<24} {}:{} -> FAIL ({})",
+                        r.tag,
+                        r.server,
+                        r.port,
+                        r.error.as_deref().unwrap_or("timeout")
+                    );
+                }
+            }
+        }
+
+        if !real_results.is_empty() {
+            println!("Real Delay Ping ({url}, timeout={timeout_ms}ms):");
+            for r in &real_results {
+                if let Some(ms) = r.rtt_ms {
+                    println!(
+                        "  {:<24} -> {} ms (HTTP {})",
+                        r.tag,
+                        ms,
+                        r.status_code.unwrap_or(0)
+                    );
+                } else {
+                    println!(
+                        "  {:<24} -> FAIL ({})",
+                        r.tag,
+                        r.error.as_deref().unwrap_or("timeout")
+                    );
+                }
+            }
+        }
+
+        ExitCode::SUCCESS
+    });
+
+    rt.shutdown_background();
+    exit_code
 }
 
 fn cmd_doctor() -> ExitCode {

@@ -226,6 +226,104 @@ async fn handle_connection(
                 json!({ "killed": killed }).to_string(),
             )
         }
+        ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
+            let name = p.trim_start_matches("/proxies/").trim_end_matches("/delay");
+            let url = query_param(query, "url")
+                .unwrap_or_else(|| zurvan_core::DEFAULT_PING_URL.to_owned());
+            let timeout_ms = query_param(query, "timeout")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(5000);
+            if let Some(engine) = cp.engine() {
+                let snap = engine.snapshot();
+                if let Some(ob) = snap.outbounds.get(name) {
+                    let res = zurvan_core::real_delay_ping(
+                        ob.as_ref(),
+                        &url,
+                        Duration::from_millis(timeout_ms),
+                    )
+                    .await;
+                    if let Some(delay) = res.rtt_ms {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({ "delay": delay, "status": res.status_code }).to_string(),
+                        )
+                    } else {
+                        (
+                            "504 Gateway Timeout",
+                            "application/json",
+                            json!({ "message": res.error.unwrap_or_else(|| "timeout".to_owned()) })
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        json!({ "message": format!("proxy '{name}' not found") }).to_string(),
+                    )
+                }
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "application/json",
+                    r#"{"message":"engine not attached"}"#.to_owned(),
+                )
+            }
+        }
+        ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/tcping") => {
+            let name = p
+                .trim_start_matches("/proxies/")
+                .trim_end_matches("/tcping");
+            let timeout_ms = query_param(query, "timeout")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(5000);
+            let count = query_param(query, "count")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1);
+            if let Some(engine) = cp.engine() {
+                let snap = engine.snapshot();
+                let ep = snap
+                    .config
+                    .outbounds
+                    .iter()
+                    .find(|o| o.tag == name)
+                    .and_then(zurvan_core::extract_outbound_endpoint);
+                if let Some((server, port)) = ep {
+                    let res = zurvan_core::tcp_ping(
+                        name,
+                        server,
+                        port,
+                        Duration::from_millis(timeout_ms),
+                        count,
+                    )
+                    .await;
+                    let status = if res.avg_ms.is_some() {
+                        "200 OK"
+                    } else {
+                        "504 Gateway Timeout"
+                    };
+                    (
+                        status,
+                        "application/json",
+                        serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        json!({ "message": format!("remote proxy '{name}' not found") })
+                            .to_string(),
+                    )
+                }
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "application/json",
+                    r#"{"message":"engine not attached"}"#.to_owned(),
+                )
+            }
+        }
         ("PUT", p) if p.starts_with("/proxies/") => {
             let group = &p["/proxies/".len()..];
             let target = serde_json::from_str::<serde_json::Value>(body)
@@ -286,6 +384,37 @@ async fn handle_websocket(
     }
     let _ = ws.close(None).await;
     Ok(())
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(percent_decode_simple(v))
+        } else {
+            None
+        }
+    })
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn write_http_response(

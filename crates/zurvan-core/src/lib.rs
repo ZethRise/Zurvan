@@ -4,19 +4,24 @@
 
 pub mod lifecycle;
 pub mod outbound;
+pub mod ping;
 pub mod security;
 pub mod sysproxy;
 pub mod tproxy_inbound;
 pub mod tun_inbound;
 
 pub use lifecycle::{
-    CoreSnapshot, ListenerDiff, ListenerSpec, SignalEvent, ZurvanEngine, diff_listeners,
-    wait_for_signal,
+    CoreSnapshot, ListenerDiff, ListenerSpec, SignalEvent, ZurvanEngine,
+    build_outbounds_from_config, diff_listeners, wait_for_signal,
 };
 pub use outbound::{
     CircuitBreaker, CircuitBreakerConfig, CircuitState, DetourDialer, FallbackOutbound,
     GenerationCounter, LoadBalanceOutbound, LoadBalanceStrategy, OutboundManager, SelectorOutbound,
     UrlTestOutbound,
+};
+pub use ping::{
+    DEFAULT_PING_URL, ParsedPingUrl, RealDelayResult, TcpPingResult, extract_outbound_endpoint,
+    ping_outbounds_real_delay, ping_outbounds_tcp, real_delay_ping, tcp_ping,
 };
 pub use security::{
     AntiDosConfig, AntiDosGuard, IpConnPermit, SandboxConfig, generate_systemd_unit,

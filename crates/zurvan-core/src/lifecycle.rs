@@ -625,7 +625,7 @@ fn spawn_live_inbound(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
+pub fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
     let mut mgr = OutboundManager::new(CircuitBreakerConfig::default());
     for ob in &cfg.outbounds {
         let built: Arc<dyn zurvan_common::Outbound> = match &ob.settings {

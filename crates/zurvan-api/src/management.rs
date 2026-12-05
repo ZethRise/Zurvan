@@ -225,6 +225,11 @@ impl ControlPlane {
         self.tracker.kill_session(SessionId::from_raw(session_id))
     }
 
+    /// Access the underlying [`ZurvanEngine`] if attached.
+    pub fn engine(&self) -> Option<&Arc<ZurvanEngine>> {
+        self.engine.as_ref()
+    }
+
     /// Access the shared [`ConnectionTracker`].
     pub fn tracker(&self) -> &Arc<ConnectionTracker> {
         &self.tracker
