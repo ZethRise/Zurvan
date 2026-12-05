@@ -19,7 +19,7 @@ impl Default for LinuxSpliceFastPath {
     fn default() -> Self {
         Self {
             pipe_capacity: 256 * 1024,
-            chunk_size: 64 * 1024,
+            chunk_size: 256 * 1024,
         }
     }
 }
@@ -38,11 +38,23 @@ impl FastPathHook for LinuxSpliceFastPath {
     {
         #[cfg(target_os = "linux")]
         {
+            let pipe_cap = self.pipe_capacity;
+            let chunk = self.chunk_size;
+            if a.as_tcp_stream().is_some() && b.as_tcp_stream().is_some() {
+                return Box::pin(async move {
+                    let (Some(a_tcp), Some(b_tcp)) = (a.as_tcp_stream(), b.as_tcp_stream()) else {
+                        return Ok(None);
+                    };
+                    let (up, down) = linux_impl::splice_bidirectional_tcp(
+                        a_tcp, b_tcp, pipe_cap, chunk, counters, cancel,
+                    )
+                    .await?;
+                    Ok(Some((up, down)))
+                });
+            }
             let (Some(a_fd), Some(b_fd)) = (a.splice_raw_fd(), b.splice_raw_fd()) else {
                 return Box::pin(async { Ok(None) });
             };
-            let pipe_cap = self.pipe_capacity;
-            let chunk = self.chunk_size;
             Box::pin(async move {
                 let (up, down) =
                     linux_impl::splice_bidirectional(a_fd, b_fd, pipe_cap, chunk, counters, cancel)
@@ -60,10 +72,13 @@ impl FastPathHook for LinuxSpliceFastPath {
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
+    use std::cell::RefCell;
     use std::io;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+    use tokio::io::Interest;
     use tokio::io::unix::AsyncFd;
+    use tokio::net::TcpStream;
     use tokio_util::sync::CancellationToken;
     use zurvan_common::{Result, TrafficCounters, ZurvanError};
 
@@ -89,9 +104,58 @@ mod linux_impl {
     struct PipePair {
         read_fd: RawFd,
         write_fd: RawFd,
+        capacity: usize,
+    }
+
+    const MAX_TLS_PIPES: usize = 4;
+    const MAX_POOLED_PIPES: usize = 32;
+    static PIPE_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<PipePair>>> =
+        std::sync::OnceLock::new();
+
+    thread_local! {
+        static LOCAL_PIPES: RefCell<Vec<PipePair>> = const { RefCell::new(Vec::new()) };
     }
 
     impl PipePair {
+        fn acquire(capacity: usize) -> io::Result<Self> {
+            let local = LOCAL_PIPES.with(|cell| {
+                let mut v = cell.borrow_mut();
+                v.iter()
+                    .rposition(|p| p.capacity == capacity)
+                    .map(|pos| v.swap_remove(pos))
+            });
+            if let Some(p) = local {
+                return Ok(p);
+            }
+            let pool = PIPE_POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(64)));
+            if let Ok(mut guard) = pool.lock()
+                && let Some(pos) = guard.iter().rposition(|p| p.capacity == capacity)
+            {
+                return Ok(guard.swap_remove(pos));
+            }
+            Self::new(capacity)
+        }
+
+        fn release_clean(self) {
+            let overflow = LOCAL_PIPES.with(|cell| {
+                let mut v = cell.borrow_mut();
+                if v.len() < MAX_TLS_PIPES {
+                    v.push(self);
+                    None
+                } else {
+                    Some(self)
+                }
+            });
+            if let Some(pipe) = overflow {
+                let pool = PIPE_POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(64)));
+                if let Ok(mut guard) = pool.lock()
+                    && guard.len() < MAX_POOLED_PIPES
+                {
+                    guard.push(pipe);
+                }
+            }
+        }
+
         fn new(capacity: usize) -> io::Result<Self> {
             let mut fds = [0 as RawFd; 2];
             // SAFETY: `fds` is a valid mutable 2-element `c_int` array passed to `pipe2`.
@@ -103,6 +167,7 @@ mod linux_impl {
             let pair = Self {
                 read_fd: fds[0],
                 write_fd: fds[1],
+                capacity,
             };
             // Best-effort pipe capacity tuning (may fail if above /proc/sys/fs/pipe-max-size).
             if let Ok(cap_i32) = libc::c_int::try_from(capacity) {
@@ -155,6 +220,97 @@ mod linux_impl {
         }
     }
 
+    /// Zero-dup, zero-epoll-registration `splice(2)` directly over Tokio's existing `TcpStream`s.
+    pub(super) async fn splice_bidirectional_tcp(
+        a: &TcpStream,
+        b: &TcpStream,
+        pipe_cap: usize,
+        chunk_size: usize,
+        counters: &TrafficCounters,
+        cancel: &CancellationToken,
+    ) -> Result<(u64, u64)> {
+        let a_to_b = splice_one_way_tcp(a, b, pipe_cap, chunk_size, counters, true, cancel);
+        let b_to_a = splice_one_way_tcp(b, a, pipe_cap, chunk_size, counters, false, cancel);
+        tokio::try_join!(a_to_b, b_to_a)
+    }
+
+    async fn splice_one_way_tcp(
+        src: &TcpStream,
+        dst: &TcpStream,
+        pipe_cap: usize,
+        chunk_size: usize,
+        counters: &TrafficCounters,
+        is_up: bool,
+        cancel: &CancellationToken,
+    ) -> Result<u64> {
+        let pipe = PipePair::acquire(pipe_cap)?;
+        let src_fd = src.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        let mut total = 0_u64;
+        let mut in_pipe = 0_usize;
+
+        let res: Result<u64> = 'relay: loop {
+            while in_pipe > 0 {
+                match dst.try_io(Interest::WRITABLE, || {
+                    splice_once(pipe.read_fd, dst_fd, in_pipe)
+                }) {
+                    Ok(0) => {
+                        break 'relay Err(ZurvanError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "splice wrote 0 bytes to destination socket",
+                        )));
+                    }
+                    Ok(written) => {
+                        in_pipe -= written;
+                        total = total.saturating_add(written as u64);
+                        if is_up {
+                            counters.record_up(written as u64);
+                        } else {
+                            counters.record_down(written as u64);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
+                            res = dst.writable() => if let Err(e) = res {
+                                break 'relay Err(ZurvanError::Io(e));
+                            },
+                        }
+                    }
+                    Err(err) => break 'relay Err(ZurvanError::Io(err)),
+                }
+            }
+
+            match src.try_io(Interest::READABLE, || {
+                splice_once(src_fd, pipe.write_fd, chunk_size)
+            }) {
+                Ok(0) => {
+                    shutdown_wr(dst_fd);
+                    break 'relay Ok(total);
+                }
+                Ok(read_n) => {
+                    in_pipe = read_n;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
+                        res = src.readable() => if let Err(e) = res {
+                            break 'relay Err(ZurvanError::Io(e));
+                        },
+                    }
+                }
+                Err(err) => break 'relay Err(ZurvanError::Io(err)),
+            }
+        };
+
+        if in_pipe == 0 {
+            pipe.release_clean();
+        }
+        res
+    }
+
     pub(super) async fn splice_bidirectional(
         a_fd: RawFd,
         b_fd: RawFd,
@@ -171,16 +327,15 @@ mod linux_impl {
             unsafe { AsyncFd::register(owned) }
                 .map_err(|err| ZurvanError::Other(format!("AsyncFd register failed: {err}")))
         };
-        let a_read = register_dup(a_fd)?;
-        let b_write = register_dup(b_fd)?;
-        let b_read = register_dup(b_fd)?;
-        let a_write = register_dup(a_fd)?;
+        // Only 2 AsyncFds (instead of 4): `readable()` and `writable()` safely share `&AsyncFd`.
+        let a_async = register_dup(a_fd)?;
+        let b_async = register_dup(b_fd)?;
 
         let a_to_b = splice_one_way(
-            &a_read, &b_write, pipe_cap, chunk_size, counters, true, cancel,
+            &a_async, &b_async, pipe_cap, chunk_size, counters, true, cancel,
         );
         let b_to_a = splice_one_way(
-            &b_read, &a_write, pipe_cap, chunk_size, counters, false, cancel,
+            &b_async, &a_async, pipe_cap, chunk_size, counters, false, cancel,
         );
 
         tokio::try_join!(a_to_b, b_to_a)
@@ -195,21 +350,46 @@ mod linux_impl {
         is_up: bool,
         cancel: &CancellationToken,
     ) -> Result<u64> {
-        let pipe = PipePair::new(pipe_cap)?;
+        let pipe = PipePair::acquire(pipe_cap)?;
         let mut total = 0_u64;
         let mut in_pipe = 0_usize;
 
-        loop {
+        let res: Result<u64> = 'relay: loop {
             // 1. Drain any bytes currently staged in the kernel pipe to `dst`.
             while in_pipe > 0 {
+                // Optimistic non-blocking splice before awaiting epoll writability.
+                match splice_once(pipe.read_fd, dst.as_raw_fd(), in_pipe) {
+                    Ok(0) => {
+                        break 'relay Err(ZurvanError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "splice wrote 0 bytes to destination socket",
+                        )));
+                    }
+                    Ok(written) => {
+                        in_pipe -= written;
+                        total = total.saturating_add(written as u64);
+                        if is_up {
+                            counters.record_up(written as u64);
+                        } else {
+                            counters.record_down(written as u64);
+                        }
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => break 'relay Err(ZurvanError::Io(err)),
+                }
+
                 let mut guard = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => return Err(ZurvanError::Cancelled),
-                    res = dst.writable() => res?,
+                    () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
+                    res = dst.writable() => match res {
+                        Ok(g) => g,
+                        Err(e) => break 'relay Err(ZurvanError::Io(e)),
+                    },
                 };
                 match splice_once(pipe.read_fd, dst.as_raw_fd(), in_pipe) {
                     Ok(0) => {
-                        return Err(ZurvanError::Io(io::Error::new(
+                        break 'relay Err(ZurvanError::Io(io::Error::new(
                             io::ErrorKind::WriteZero,
                             "splice wrote 0 bytes to destination socket",
                         )));
@@ -226,20 +406,36 @@ mod linux_impl {
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         guard.clear_ready();
                     }
-                    Err(err) => return Err(ZurvanError::Io(err)),
+                    Err(err) => break 'relay Err(ZurvanError::Io(err)),
                 }
             }
 
             // 2. Pull next chunk from `src` into the kernel pipe without copying to userspace.
+            match splice_once(src.as_raw_fd(), pipe.write_fd, chunk_size) {
+                Ok(0) => {
+                    shutdown_wr(dst.as_raw_fd());
+                    break 'relay Ok(total);
+                }
+                Ok(read_n) => {
+                    in_pipe = read_n;
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => break 'relay Err(ZurvanError::Io(err)),
+            }
+
             let mut guard = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(ZurvanError::Cancelled),
-                res = src.readable() => res?,
+                () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
+                res = src.readable() => match res {
+                    Ok(g) => g,
+                    Err(e) => break 'relay Err(ZurvanError::Io(e)),
+                },
             };
             match splice_once(src.as_raw_fd(), pipe.write_fd, chunk_size) {
                 Ok(0) => {
                     shutdown_wr(dst.as_raw_fd());
-                    return Ok(total);
+                    break 'relay Ok(total);
                 }
                 Ok(read_n) => {
                     in_pipe = read_n;
@@ -247,8 +443,14 @@ mod linux_impl {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     guard.clear_ready();
                 }
-                Err(err) => return Err(ZurvanError::Io(err)),
+                Err(err) => break 'relay Err(ZurvanError::Io(err)),
             }
+        };
+
+        // Only recycle the pipe into the pool when it is completely drained (in_pipe == 0).
+        if in_pipe == 0 {
+            pipe.release_clean();
         }
+        res
     }
 }

@@ -129,20 +129,20 @@ outbound = "direct"
 
 ### Head-to-head vs. Xray-core & sing-box
 
-Measured on the same Linux `x86_64` host (SOCKS5 → Direct loopback, 7-run medians for lifecycle/memory, 512 MiB single-stream, 1 GiB 8-stream concurrent, 100 concurrent 64 KiB echo bursts):
+Measured on the same Linux `x86_64` host (SOCKS5 → Direct loopback, 7-run medians for lifecycle/memory and 100-connection bursts, 512 MiB single-stream, 1 GiB 8-stream concurrent):
 
 | Metric | **Zurvan `0.1.0`** (Rust) | **Xray `26.12.1`** (Go 1.27) | **sing-box `1.14.7`** (Go 1.26) |
 | --- | ---: | ---: | ---: |
-| **Binary size** | **12.71 MiB** | 34.44 MiB (2.7×) | 78.09 MiB (6.1×) |
-| **Cold startup** (spawn → SOCKS5 ready) | **6.22 ms** | 20.28 ms (3.3× slower) | 47.00 ms (7.6× slower) |
-| **Graceful exit** (`SIGINT` → clean exit) | **3.24 ms** | 3.28 ms | 7.40 ms (2.3× slower) |
-| **Idle memory (RSS)** | **17.25 MiB** | 33.58 MiB (1.9×) | 59.51 MiB (3.4×) |
-| **Peak memory under load** (1 GiB + 100 conns) | **25.62 MiB** | 39.92 MiB (1.6×) | 65.25 MiB (2.5×) |
-| **Connection + 64B echo latency (median)** | **0.56 ms** | 0.65 ms | 0.63 ms |
-| **Connection + 64B echo latency (p99)** | 1.38 ms | 6.43 ms (4.7× worse) | **1.19 ms** |
-| **Single-stream throughput (512 MiB)** | 7,755.7 MiB/s | 441.5 MiB/s (17.6× slower) | **8,627.5 MiB/s** |
-| **8-stream concurrent throughput (1 GiB)** | **20,315.8 MiB/s** | 895.0 MiB/s (22.7× slower) | 20,068.8 MiB/s |
-| **100 concurrent conns (64 KiB echo)** | 54.72 ms | 66.94 ms | **41.25 ms** |
+| **Binary size** | **12.72 MiB** | 34.44 MiB (2.7×) | 78.09 MiB (6.1×) |
+| **Cold startup** (spawn → SOCKS5 ready) | **5.19 ms** | 18.56 ms (3.6× slower) | 50.98 ms (9.8× slower) |
+| **Graceful exit** (`SIGINT` → clean exit) | **3.22 ms** | 3.25 ms | 7.33 ms (2.3× slower) |
+| **Idle memory (RSS)** | **17.27 MiB** | 31.79 MiB (1.8×) | 59.00 MiB (3.4×) |
+| **Peak memory under load** (1 GiB + 100 conns) | **25.85 MiB** | 39.76 MiB (1.5×) | 64.31 MiB (2.5×) |
+| **Connection + 64B echo latency (median)** | **0.43 ms** | 1.02 ms | 1.08 ms |
+| **Connection + 64B echo latency (p99)** | **1.04 ms** | 5.90 ms (5.7× worse) | 1.77 ms |
+| **Single-stream throughput (512 MiB)** | **7,992.7 MiB/s** | 451.1 MiB/s (17.7× slower) | 7,342.3 MiB/s |
+| **8-stream concurrent throughput (1 GiB)** | **20,957.5 MiB/s** | 895.1 MiB/s (23.4× slower) | 19,401.2 MiB/s |
+| **100 concurrent conns (64 KiB echo, 7-run med)** | **19.19 ms** | 23.05 ms | 21.26 ms |
 
 ### Internal Criterion micro-benchmarks
 

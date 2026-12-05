@@ -174,7 +174,8 @@ impl TcpDialer {
             connect_fut.await?
         };
 
-        // Re-assert TCP_NODELAY after connect for cross-platform consistency.
+        // Re-assert TCP_NODELAY after connect on non-Linux platforms where pre-connect may not persist.
+        #[cfg(not(target_os = "linux"))]
         if self.options.nodelay {
             stream.set_nodelay(true)?;
         }

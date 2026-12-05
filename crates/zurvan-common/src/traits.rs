@@ -32,6 +32,12 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         None
     }
 
+    /// Returns a reference to the underlying `tokio::net::TcpStream` when this stream is a raw
+    /// TCP socket, allowing zero-syscall `splice(2)` reuse of Tokio's existing epoll registration.
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        None
+    }
+
     /// Indicates whether this stream is currently eligible for kernel zero-copy `splice(2)`.
     fn is_splice_eligible(&self) -> bool {
         #[cfg(unix)]
@@ -51,6 +57,10 @@ impl ProxyStream for tokio::net::TcpStream {
         use std::os::unix::io::AsRawFd;
         Some(self.as_raw_fd())
     }
+
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        Some(self)
+    }
 }
 
 impl ProxyStream for tokio::io::DuplexStream {}
@@ -59,6 +69,10 @@ impl<T: ProxyStream + ?Sized> ProxyStream for Box<T> {
     #[cfg(unix)]
     fn splice_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         (**self).splice_raw_fd()
+    }
+
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        (**self).as_tcp_stream()
     }
 
     fn is_splice_eligible(&self) -> bool {
