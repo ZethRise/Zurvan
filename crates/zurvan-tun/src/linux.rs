@@ -9,8 +9,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::process::Command;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::io::unix::AsyncFd;
+use tokio::sync::Mutex;
 use tracing::{debug, info};
 use zurvan_common::{Result, ZurvanError};
 
@@ -32,6 +33,7 @@ pub struct LinuxTunDevice {
     name: String,
     mtu: u16,
     fd: AsyncFd<OwnedFd>,
+    rx_scratch: Mutex<Vec<u8>>,
 }
 
 impl std::fmt::Debug for LinuxTunDevice {
@@ -40,7 +42,7 @@ impl std::fmt::Debug for LinuxTunDevice {
             .field("name", &self.name)
             .field("mtu", &self.mtu)
             .field("fd", &self.fd.get_ref().as_raw_fd())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -111,10 +113,12 @@ impl LinuxTunDevice {
             inet6 = ?cfg.inet6_address,
             "opened live Linux TUN interface"
         );
+        let cap = usize::from(cfg.mtu).max(2048) + 64;
         Ok(Self {
             name: actual_name,
             mtu: cfg.mtu,
             fd: async_fd,
+            rx_scratch: Mutex::new(vec![0_u8; cap]),
         })
     }
 }
@@ -135,30 +139,42 @@ fn set_nonblocking(fd: libc::c_int) -> Result<()> {
 }
 
 fn configure_linux_interface(name: &str, cfg: &TunConfig) -> Result<()> {
-    if let Some(v4) = cfg.inet4_address {
-        run_ip(&["addr", "replace", &v4.to_string(), "dev", name])?;
-    }
-    if let Some(v6) = cfg.inet6_address {
-        run_ip(&["-6", "addr", "replace", &v6.to_string(), "dev", name])?;
-    }
-    let mtu_str = cfg.mtu.to_string();
-    run_ip(&["link", "set", "dev", name, "mtu", &mtu_str, "up"])?;
-    Ok(())
-}
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::Stdio;
 
-fn run_ip(args: &[&str]) -> Result<()> {
-    debug!(cmd = %format!("ip {}", args.join(" ")), "configuring TUN interface");
-    let output = Command::new("ip")
-        .args(args)
-        .output()
+    let mut v4_batch = String::new();
+    if let Some(v4) = cfg.inet4_address {
+        let _ = writeln!(v4_batch, "addr replace {v4} dev {name}");
+    }
+    let _ = writeln!(v4_batch, "link set dev {name} mtu {} up", cfg.mtu);
+    debug!(batch = %v4_batch.trim(), "configuring TUN interface (batch)");
+
+    let mut child = Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(ZurvanError::Io)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(v4_batch.as_bytes())
+            .map_err(ZurvanError::Io)?;
+    }
+    let out = child.wait_with_output().map_err(ZurvanError::Io)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(ZurvanError::Other(format!(
-            "command `ip {}` failed: {}",
-            args.join(" "),
+            "TUN interface setup failed: {}",
             stderr.trim()
         )));
+    }
+
+    if let Some(v6) = cfg.inet6_address {
+        let _ = Command::new("ip")
+            .args(["-6", "addr", "replace", &v6.to_string(), "dev", name])
+            .output();
     }
     Ok(())
 }
@@ -196,14 +212,12 @@ impl TunDevice for LinuxTunDevice {
 
     fn recv_packet(&self) -> Pin<Box<dyn std::future::Future<Output = Result<Bytes>> + Send + '_>> {
         Box::pin(async move {
-            let cap = usize::from(self.mtu).max(2048) + 64;
-            let mut buf = BytesMut::zeroed(cap);
+            let mut buf = self.rx_scratch.lock().await;
             loop {
                 let mut guard = self.fd.readable().await.map_err(ZurvanError::Io)?;
                 match guard.try_io(|inner| read_nonblocking(inner.get_ref(), &mut buf)) {
                     Ok(Ok(n)) => {
-                        buf.truncate(n);
-                        return Ok(buf.freeze());
+                        return Ok(Bytes::copy_from_slice(&buf[..n]));
                     }
                     Ok(Err(err)) => return Err(ZurvanError::Io(err)),
                     Err(_would_block) => {}

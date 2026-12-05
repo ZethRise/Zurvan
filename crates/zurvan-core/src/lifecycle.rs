@@ -119,6 +119,7 @@ impl std::fmt::Debug for CoreSnapshot {
 #[derive(Debug)]
 struct ActiveListener {
     cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 /// OS signal events handled by the core lifecycle loop.
@@ -173,10 +174,11 @@ impl SessionHandler for LiveSessionHandler {
             let conn_cancel = svc.child_connection(meta.id);
             let guard = self.tracker.try_register(meta.clone(), conn_cancel)?;
 
-            let mut outbound_stream = snap
-                .outbounds
-                .dial_tcp_checked(&decision.outbound, &meta)
-                .await?;
+            let mut outbound_stream = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                res = snap.outbounds.dial_tcp_checked(&decision.outbound, &meta) => res?,
+            };
 
             let _stats = copy_bidirectional_with_hook(
                 &mut inbound_stream,
@@ -403,23 +405,40 @@ impl ZurvanEngine {
         Ok(diff)
     }
 
-    /// Gracefully shut down the engine and wait up to `drain_timeout` for active sessions.
+    /// Gracefully shut down the engine and wait up to `drain_timeout` for listeners
+    /// (including TUN/TPROXY route teardown) and active sessions to finish.
     pub async fn shutdown(&self, drain_timeout: Duration) -> usize {
         self.root_cancel.cancel();
-        if let Ok(mut map) = self.active_listeners.lock() {
-            let listeners = std::mem::take(&mut *map);
-            for (_, listener) in listeners {
-                listener.cancel.cancel();
-            }
-        }
+        let handles: Vec<tokio::task::JoinHandle<()>> =
+            if let Ok(mut map) = self.active_listeners.lock() {
+                let listeners = std::mem::take(&mut *map);
+                listeners
+                    .into_values()
+                    .map(|listener| {
+                        listener.cancel.cancel();
+                        listener.handle
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let deadline = Instant::now() + drain_timeout;
+        // Wait for inbound listeners (so RouteGuard / TproxyGuard finish their ~3ms batch cleanup).
+        for handle in handles {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(rem, handle).await;
+        }
+
         while self.tracker.snapshot().active_connections > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let remaining = self.tracker.snapshot().active_connections;
         if remaining > 0 {
-            warn!(
+            debug!(
                 remaining,
                 "graceful shutdown deadline expired with active sessions"
             );
@@ -634,7 +653,7 @@ fn spawn_live_inbound(
         }
     };
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         if let Err(err) = inbound.start(run_cancel).await {
             warn!(tag = %tag, addr = %bind_addr, error = %err, "inbound listener exited with error");
         }
@@ -642,6 +661,7 @@ fn spawn_live_inbound(
 
     Ok(ActiveListener {
         cancel: child_cancel,
+        handle,
     })
 }
 

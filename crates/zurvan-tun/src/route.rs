@@ -112,6 +112,58 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
     actions
 }
 
+/// Apply `ip` commands using `ip -batch -` (IPv4) and `ip -6 -batch -` (IPv6).
+fn run_ip_batch(cmds: &[&str]) -> zurvan_common::Result<()> {
+    let mut v4_script = String::new();
+    let mut v6_script = String::new();
+    for cmd in cmds {
+        if let Some(rest) = cmd.strip_prefix("ip -6 ") {
+            v6_script.push_str(rest);
+            v6_script.push('\n');
+        } else if let Some(rest) = cmd.strip_prefix("ip ") {
+            v4_script.push_str(rest);
+            v4_script.push('\n');
+        }
+    }
+    if !v4_script.is_empty() {
+        exec_ip_batch(&["-batch", "-"], &v4_script)?;
+    }
+    if !v6_script.is_empty() {
+        exec_ip_batch(&["-6", "-batch", "-"], &v6_script)?;
+    }
+    Ok(())
+}
+
+fn exec_ip_batch(args: &[&str], script: &str) -> zurvan_common::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("ip")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(zurvan_common::ZurvanError::Io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(zurvan_common::ZurvanError::Io)?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(zurvan_common::ZurvanError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(zurvan_common::ZurvanError::Other(format!(
+            "ip {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Callback invoked for each rollback command when [`RouteGuard`] drops.
 pub type RollbackExecutor = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -119,6 +171,7 @@ pub type RollbackExecutor = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct RouteGuard {
     applied: Mutex<Vec<RouteAction>>,
     executor: RollbackExecutor,
+    use_ip_batch: bool,
 }
 
 impl std::fmt::Debug for RouteGuard {
@@ -158,22 +211,52 @@ impl RouteGuard {
         Ok(Self {
             applied: Mutex::new(applied),
             executor: rollback_exec,
+            use_ip_batch: false,
         })
     }
 
     /// Apply a [`TunRouteConfig`] directly to the live OS routing table with RAII rollback.
+    ///
+    /// On Linux, batches all `ip` commands into a single `ip -batch -` invocation for
+    /// single-digit millisecond startup and teardown.
     pub fn apply_system(cfg: &TunRouteConfig) -> zurvan_common::Result<Self> {
         let plan = build_route_plan(cfg);
         let rollback_exec: RollbackExecutor = Arc::new(|cmd: &str| {
             let _ = run_route_cmd(cmd);
         });
+
+        if cfg!(target_os = "linux") && plan.iter().all(|a| a.apply_cmd.starts_with("ip ")) {
+            let apply_refs: Vec<&str> = plan.iter().map(|a| a.apply_cmd.as_str()).collect();
+            if let Err(err) = run_ip_batch(&apply_refs) {
+                // Best-effort batch rollback of anything partially applied.
+                let rb_refs: Vec<&str> =
+                    plan.iter().rev().map(|a| a.rollback_cmd.as_str()).collect();
+                let _ = run_ip_batch(&rb_refs);
+                return Err(err);
+            }
+            return Ok(Self {
+                applied: Mutex::new(plan),
+                executor: rollback_exec,
+                use_ip_batch: true,
+            });
+        }
+
         Self::apply_with(plan, run_route_cmd, rollback_exec)
     }
 
     /// Manually roll back all routes immediately (idempotent).
     pub fn rollback_now(&self) {
         if let Ok(mut applied) = self.applied.lock() {
-            for action in applied.drain(..).rev() {
+            let actions: Vec<RouteAction> = applied.drain(..).rev().collect();
+            if actions.is_empty() {
+                return;
+            }
+            if self.use_ip_batch && actions.iter().all(|a| a.rollback_cmd.starts_with("ip ")) {
+                let refs: Vec<&str> = actions.iter().map(|a| a.rollback_cmd.as_str()).collect();
+                let _ = run_ip_batch(&refs);
+                return;
+            }
+            for action in actions {
                 debug!(cmd = %action.rollback_cmd, "rolling back TUN route action");
                 (self.executor)(&action.rollback_cmd);
             }

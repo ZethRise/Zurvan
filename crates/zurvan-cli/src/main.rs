@@ -536,7 +536,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 Ok(zurvan_core::SignalEvent::Shutdown) | Err(_) => {
                     #[cfg(feature = "full")]
                     api_cancel.cancel();
-                    let remaining = engine.shutdown(std::time::Duration::from_secs(5)).await;
+                    let remaining = engine.shutdown(std::time::Duration::from_millis(300)).await;
                     println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
                     return ExitCode::SUCCESS;
                 }

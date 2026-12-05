@@ -177,14 +177,30 @@ impl TproxyGuard {
         let rollback_exec: TproxyRollbackExecutor = Arc::new(|cmd: &str| {
             let _ = run_shell_free_cmd(cmd);
         });
-        Self::apply_with(
-            &nft_ruleset,
-            &apply_ip,
-            teardown_ip,
-            run_nft_stdin,
-            run_shell_free_cmd,
+        let mut v4_script = String::new();
+        let mut v6_script = String::new();
+        for cmd in &apply_ip {
+            if let Some(rest) = cmd.strip_prefix("ip -6 ") {
+                v6_script.push_str(rest);
+                v6_script.push('\n');
+            } else if let Some(rest) = cmd.strip_prefix("ip ") {
+                v4_script.push_str(rest);
+                v4_script.push('\n');
+            }
+        }
+        run_nft_stdin(&nft_ruleset)?;
+        let res = run_ip_batch_stdin(&["-batch", "-"], &v4_script)
+            .and_then(|()| run_ip_batch_stdin(&["-6", "-batch", "-"], &v6_script));
+        if let Err(err) = res {
+            for td in &teardown_ip {
+                let _ = run_shell_free_cmd(td);
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            teardown_cmds: Mutex::new(teardown_ip),
             rollback_exec,
-        )
+        })
     }
 
     /// Apply TPROXY rules with injectable executors (for deterministic unit testing).
@@ -250,6 +266,35 @@ fn run_nft_stdin(ruleset: &str) -> Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ZurvanError::Other(format!(
             "nftables apply failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn run_ip_batch_stdin(args: &[&str], script: &str) -> Result<()> {
+    use std::io::Write;
+    if script.is_empty() {
+        return Ok(());
+    }
+    let mut child = Command::new("ip")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ZurvanError::Io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(ZurvanError::Io)?;
+    }
+    let output = child.wait_with_output().map_err(ZurvanError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ZurvanError::Other(format!(
+            "TPROXY ip {} failed: {}",
+            args.join(" "),
             stderr.trim()
         )));
     }
