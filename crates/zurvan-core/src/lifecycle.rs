@@ -16,19 +16,21 @@ use zurvan_common::{
 };
 use zurvan_config::{
     BlockMode as CfgBlockMode, Config, InboundConfig, InboundSettings, OutboundSettings,
-    RouteRuleConfig, RuleAction as CfgRuleAction, TransportConfig, validate_config,
+    RouteRuleConfig, RuleAction as CfgRuleAction, TlsServerConfig, TransportConfig,
+    validate_config,
 };
 use zurvan_dns::{FakeIpPool, FakeIpPoolConfig, answer_fakeip_dns_packet};
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
-    AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound, DirectOutbound,
-    DirectOutboundConfig, HttpInbound, HttpOutbound, HttpOutboundConfig, Hysteria2Outbound,
-    Hysteria2OutboundConfig, MixedInbound, SessionHandler, ShadowsocksOutbound,
-    ShadowsocksOutboundConfig, Socks5Inbound, Socks5Outbound, Socks5OutboundConfig, TrojanInbound,
-    TrojanOutbound, TrojanOutboundConfig, TrojanServer, TuicOutbound, TuicOutboundConfig,
-    TunnelInbound, VlessInbound, VlessOutbound, VlessOutboundConfig, VlessSecurity,
-    VlessServerSecurity, VlessTransport, VlessUserTable, VmessOutbound, VmessOutboundConfig,
-    VmessSecurity, WireGuardOutbound, WireGuardOutboundConfig, WireGuardPeerConfig,
+    AnyTlsInbound, AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound,
+    DirectOutbound, DirectOutboundConfig, HttpInbound, HttpOutbound, HttpOutboundConfig,
+    Hysteria2Inbound, Hysteria2Outbound, Hysteria2OutboundConfig, MixedInbound, SessionHandler,
+    ShadowsocksInbound, ShadowsocksOutbound, ShadowsocksOutboundConfig, Socks5Inbound,
+    Socks5Outbound, Socks5OutboundConfig, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,
+    TrojanServer, TuicInbound, TuicOutbound, TuicOutboundConfig, TunnelInbound, VlessInbound,
+    VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessServerSecurity, VlessTransport,
+    VlessUserTable, VmessOutbound, VmessOutboundConfig, VmessSecurity, WireGuardOutbound,
+    WireGuardOutboundConfig, WireGuardPeerConfig,
 };
 use zurvan_route::{
     MmapRuleSet, RouteActionKind, RouteContext, Router, RuleSpec, SniffConfig,
@@ -624,7 +626,7 @@ fn spawn_live_inbound(
             }
             Arc::new(HttpInbound::new(tag.clone(), bind_addr, auth, handler))
         }
-        InboundSettings::Vless { users, .. } => {
+        InboundSettings::Vless { users, tls, .. } => {
             let mut table = VlessUserTable::new();
             for u in users {
                 table.insert_uuid_str(
@@ -633,15 +635,16 @@ fn spawn_live_inbound(
                     u.flow.clone(),
                 )?;
             }
+            let security = build_vless_server_security(tls.as_ref())?;
             Arc::new(VlessInbound::new(
                 tag.clone(),
                 bind_addr,
                 table,
-                VlessServerSecurity::None,
+                security,
                 handler,
             ))
         }
-        InboundSettings::Trojan { users, .. } => {
+        InboundSettings::Trojan { users, tls, .. } => {
             let mut srv = TrojanServer::new(None);
             for u in users {
                 srv.add_user(
@@ -649,13 +652,51 @@ fn spawn_live_inbound(
                     u.password.expose(),
                 );
             }
+            let tls_srv = build_tls_server_opt(tls.as_ref())?;
             Arc::new(TrojanInbound::new(
                 tag.clone(),
                 bind_addr,
                 srv,
-                None,
+                tls_srv,
                 handler,
             ))
+        }
+        InboundSettings::Shadowsocks {
+            method, password, ..
+        } => Arc::new(ShadowsocksInbound::new(
+            tag.clone(),
+            bind_addr,
+            method,
+            password.expose(),
+            handler,
+        )?),
+        InboundSettings::AnyTls { users, tls } => {
+            let passwords: Vec<String> = users
+                .iter()
+                .map(|u| u.password.expose().to_owned())
+                .collect();
+            let tls_srv = build_tls_server_opt(tls.as_ref())?;
+            Arc::new(AnyTlsInbound::new(
+                tag.clone(),
+                bind_addr,
+                &passwords,
+                tls_srv,
+                handler,
+            ))
+        }
+        InboundSettings::Hysteria2 { up_mbps, tls, .. } => {
+            let resolver = build_sni_cert_resolver(tls.as_ref(), "hy2.zurvan.local")?;
+            Arc::new(Hysteria2Inbound::new(
+                tag.clone(),
+                bind_addr,
+                resolver,
+                *up_mbps,
+                handler,
+            ))
+        }
+        InboundSettings::Tuic { tls, .. } => {
+            let resolver = build_sni_cert_resolver(tls.as_ref(), "tuic.zurvan.local")?;
+            Arc::new(TuicInbound::new(tag.clone(), bind_addr, resolver, handler))
         }
         InboundSettings::Tun {
             interface_name,
@@ -745,12 +786,6 @@ fn spawn_live_inbound(
             };
             Arc::new(TunnelInbound::new(tag.clone(), bind_addr, target, handler))
         }
-        other => {
-            return Err(ZurvanError::Other(format!(
-                "inbound '{}' ({other:?}) live listener wiring is not yet enabled",
-                cfg.tag
-            )));
-        }
     };
 
     let handle = tokio::spawn(async move {
@@ -763,6 +798,107 @@ fn spawn_live_inbound(
         cancel: child_cancel,
         handle,
     })
+}
+
+fn build_sni_cert_resolver(
+    tls: Option<&TlsServerConfig>,
+    fallback_sni: &str,
+) -> Result<Arc<zurvan_tls::SniCertResolver>> {
+    let cert_key = if let Some(t) = tls
+        && let (Some(cert_path), Some(key_path)) = (&t.certificate_path, &t.key_path)
+    {
+        zurvan_tls::load_certified_key_from_files(cert_path, key_path)?
+    } else {
+        let sni = tls
+            .and_then(|t| t.server_name.clone())
+            .unwrap_or_else(|| fallback_sni.to_owned());
+        let (cert_pem, key_pem) = zurvan_tls::generate_self_signed_pem(vec![sni])?;
+        zurvan_tls::load_certified_key_from_pem(&cert_pem, &key_pem)?
+    };
+    Ok(zurvan_tls::SniCertResolver::new(
+        Some(cert_key),
+        std::collections::HashMap::new(),
+    ))
+}
+
+fn build_tls_server_opt(
+    tls: Option<&TlsServerConfig>,
+) -> Result<Option<Arc<zurvan_tls::TlsServer>>> {
+    let Some(t) = tls else {
+        return Ok(None);
+    };
+    if !t.enabled {
+        return Ok(None);
+    }
+    let resolver = build_sni_cert_resolver(Some(t), "zurvan.local")?;
+    let alpn = if t.alpn.is_empty() {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        t.alpn.iter().map(|a| a.as_bytes().to_vec()).collect()
+    };
+    let srv = zurvan_tls::TlsServer::new(
+        resolver,
+        zurvan_tls::TlsServerOptions {
+            alpn,
+            client_ca_pem: None,
+        },
+    )?;
+    Ok(Some(Arc::new(srv)))
+}
+
+fn build_vless_server_security(tls: Option<&TlsServerConfig>) -> Result<VlessServerSecurity> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+    use std::net::ToSocketAddrs as _;
+
+    let Some(t) = tls else {
+        return Ok(VlessServerSecurity::None);
+    };
+    if !t.enabled {
+        return Ok(VlessServerSecurity::None);
+    }
+    if let Some(r) = &t.reality
+        && r.enabled
+    {
+        let raw_key = URL_SAFE_NO_PAD
+            .decode(r.private_key.expose().trim())
+            .or_else(|_| URL_SAFE.decode(r.private_key.expose().trim()))
+            .or_else(|_| STANDARD.decode(r.private_key.expose().trim()))
+            .map_err(|e| {
+                ZurvanError::Protocol(format!("invalid REALITY private_key base64: {e}"))
+            })?;
+        let key_bytes: [u8; 32] = raw_key
+            .try_into()
+            .map_err(|_| ZurvanError::Protocol("REALITY private_key must be 32 bytes".into()))?;
+        let mut short_ids = Vec::with_capacity(r.short_ids.len());
+        for sid in &r.short_ids {
+            if !sid.expose().is_empty() {
+                short_ids.push(zurvan_tls::parse_short_id_hex(sid.expose())?);
+            }
+        }
+        let server_names = t
+            .server_name
+            .clone()
+            .map_or_else(|| vec![r.handshake_server.clone()], |s| vec![s]);
+        let dest = (r.handshake_server.as_str(), r.handshake_port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), r.handshake_port));
+        let srv = zurvan_tls::RealityServer::new(zurvan_tls::RealityServerConfig {
+            private_key: zurvan_crypto::SecretKey::new(key_bytes),
+            short_ids,
+            dest,
+            server_names,
+            max_time_diff_secs: 60,
+            handshake_timeout: Duration::from_secs(10),
+        });
+        return Ok(VlessServerSecurity::Reality(Arc::new(srv)));
+    }
+    match build_tls_server_opt(Some(t))? {
+        Some(srv) => Ok(VlessServerSecurity::Tls(srv)),
+        None => Ok(VlessServerSecurity::None),
+    }
 }
 
 /// Build an [`OutboundManager`] from `cfg` (including 2-pass `Selector`, `UrlTest`, `Fallback`,

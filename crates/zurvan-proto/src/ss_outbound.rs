@@ -15,7 +15,7 @@ use hkdf::Hkdf;
 use md5::{Digest as _, Md5};
 use rand::RngCore;
 use sha1::Sha1;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Host, Outbound, ProxyStream, Result,
     SessionMeta, ZurvanError,
@@ -82,7 +82,7 @@ impl ShadowsocksMethod {
         }
     }
 
-    fn as_ss2022(self) -> Option<Ss2022Cipher> {
+    pub(crate) fn as_ss2022(self) -> Option<Ss2022Cipher> {
         match self {
             Self::Ss2022Aes128Gcm => Some(Ss2022Cipher::Aes128Gcm),
             Self::Ss2022Aes256Gcm => Some(Ss2022Cipher::Aes256Gcm),
@@ -141,6 +141,59 @@ pub fn encode_ss_address(dest: &Address) -> Result<Vec<u8>> {
     }
     buf.extend_from_slice(&dest.port.to_be_bytes());
     Ok(buf)
+}
+
+/// Decode a SOCKS5-style target address (`[ATYP][addr][port_be]`) returning `(Address, bytes_consumed)`.
+pub fn decode_ss_address(buf: &[u8]) -> Result<(Address, usize)> {
+    if buf.is_empty() {
+        return Err(ZurvanError::Protocol("truncated SS address".to_owned()));
+    }
+    match buf[0] {
+        0x01 => {
+            if buf.len() < 7 {
+                return Err(ZurvanError::Protocol(
+                    "truncated SS IPv4 address".to_owned(),
+                ));
+            }
+            let ip = std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+            let port = u16::from_be_bytes([buf[5], buf[6]]);
+            Ok((
+                Address::from_socket_addr(std::net::SocketAddr::new(IpAddr::V4(ip), port)),
+                7,
+            ))
+        }
+        0x03 => {
+            if buf.len() < 2 {
+                return Err(ZurvanError::Protocol("truncated SS domain len".to_owned()));
+            }
+            let dlen = usize::from(buf[1]);
+            if buf.len() < 2 + dlen + 2 {
+                return Err(ZurvanError::Protocol("truncated SS domain".to_owned()));
+            }
+            let dom = std::str::from_utf8(&buf[2..2 + dlen])
+                .map_err(|_| ZurvanError::InvalidAddress("invalid UTF-8 SS domain".to_owned()))?;
+            let port = u16::from_be_bytes([buf[2 + dlen], buf[3 + dlen]]);
+            Ok((Address::from_domain(dom.to_owned(), port), 4 + dlen))
+        }
+        0x04 => {
+            if buf.len() < 19 {
+                return Err(ZurvanError::Protocol(
+                    "truncated SS IPv6 address".to_owned(),
+                ));
+            }
+            let mut octets = [0_u8; 16];
+            octets.copy_from_slice(&buf[1..17]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([buf[17], buf[18]]);
+            Ok((
+                Address::from_socket_addr(std::net::SocketAddr::new(IpAddr::V6(ip), port)),
+                19,
+            ))
+        }
+        atyp => Err(ZurvanError::Protocol(format!(
+            "unsupported SS address type 0x{atyp:02x}"
+        ))),
+    }
 }
 
 struct SsAeadState {
@@ -354,6 +407,106 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             wire_write_buf: BytesMut::new(),
             pending_write_plain: 0,
         })
+    }
+
+    /// Perform the Shadowsocks server-side TCP stream accept (Classic AEAD + SIP022 2022),
+    /// returning `(target_address, decrypted_stream)`.
+    pub async fn accept(
+        mut stream: S,
+        method: ShadowsocksMethod,
+        master_key: &[u8],
+    ) -> Result<(Address, Self)> {
+        let salt_len = method.key_len();
+        let mut client_salt = vec![0_u8; salt_len];
+        stream.read_exact(&mut client_salt).await?;
+
+        let read_subkey = if let Some(c2022) = method.as_ss2022() {
+            derive_session_subkey(c2022, master_key, &client_salt)
+        } else {
+            derive_classic_subkey(master_key, &client_salt, salt_len)?
+        };
+        let mut read_aead = SsAeadState::new(method.aead_alg(), &read_subkey)?;
+
+        let mut resp_salt = vec![0_u8; salt_len];
+        rand::rngs::OsRng.fill_bytes(&mut resp_salt);
+        let write_subkey = if let Some(c2022) = method.as_ss2022() {
+            derive_session_subkey(c2022, master_key, &resp_salt)
+        } else {
+            derive_classic_subkey(master_key, &resp_salt, salt_len)?
+        };
+        let mut write_aead = SsAeadState::new(method.aead_alg(), &write_subkey)?;
+
+        let mut plain_read_buf = BytesMut::new();
+        let mut init_resp = Vec::with_capacity(salt_len + 64);
+        init_resp.extend_from_slice(&resp_salt);
+
+        let dest = if method.is_2022() {
+            let mut fixed_ct = [0_u8; 11 + 16];
+            stream.read_exact(&mut fixed_ct).await?;
+            let fixed = read_aead.open(&fixed_ct)?;
+            if fixed.len() != 11 || fixed[0] != 0x00 {
+                return Err(ZurvanError::Protocol(
+                    "invalid SS-2022 client fixed header".to_owned(),
+                ));
+            }
+            let var_len = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
+            let mut var_ct = vec![0_u8; var_len + 16];
+            stream.read_exact(&mut var_ct).await?;
+            let var_hdr = read_aead.open(&var_ct)?;
+            let (addr, _consumed) = decode_ss_address(&var_hdr)?;
+
+            // SIP022 server response fixed header: [type=1][ts(8B)][client_salt][init_len=0(2B)]
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let mut resp_fixed = Vec::with_capacity(1 + 8 + salt_len + 2);
+            resp_fixed.push(0x01);
+            resp_fixed.extend_from_slice(&ts.to_be_bytes());
+            resp_fixed.extend_from_slice(&client_salt);
+            resp_fixed.extend_from_slice(&0_u16.to_be_bytes());
+            let sealed_resp = write_aead.seal(&resp_fixed)?;
+            init_resp.extend_from_slice(&sealed_resp);
+            addr
+        } else {
+            let mut len_ct = [0_u8; 18];
+            stream.read_exact(&mut len_ct).await?;
+            let len_plain = read_aead.open(&len_ct)?;
+            if len_plain.len() != 2 {
+                return Err(ZurvanError::Protocol("invalid SS chunk len".to_owned()));
+            }
+            let payload_len = usize::from(u16::from_be_bytes([len_plain[0], len_plain[1]]));
+            let mut body_ct = vec![0_u8; payload_len + 16];
+            stream.read_exact(&mut body_ct).await?;
+            let body = read_aead.open(&body_ct)?;
+            let (addr, consumed) = decode_ss_address(&body)?;
+            if consumed < body.len() {
+                plain_read_buf.extend_from_slice(&body[consumed..]);
+            }
+            addr
+        };
+
+        stream.write_all(&init_resp).await?;
+        stream.flush().await?;
+
+        Ok((
+            dest,
+            Self {
+                inner: stream,
+                method,
+                master_key: master_key.to_vec(),
+                req_salt: client_salt,
+                write_aead,
+                read_aead: Some(read_aead),
+                read_phase: SsReadPhase::ChunkLen {
+                    buf: [0_u8; 18],
+                    pos: 0,
+                },
+                plain_read_buf,
+                wire_write_buf: BytesMut::new(),
+                pending_write_plain: 0,
+            },
+        ))
     }
 }
 

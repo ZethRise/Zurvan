@@ -7,6 +7,7 @@ pub mod hysteria2;
 pub mod inbound;
 pub mod outbound;
 pub mod proxy_outbound;
+pub mod server_inbounds;
 pub mod ss2022;
 pub mod ss_outbound;
 pub mod trojan;
@@ -37,9 +38,10 @@ pub use outbound::{
 pub use proxy_outbound::{
     HttpOutbound, HttpOutboundConfig, Socks5Outbound, Socks5OutboundConfig, TunnelInbound,
 };
+pub use server_inbounds::{AnyTlsInbound, Hysteria2Inbound, ShadowsocksInbound, TuicInbound};
 pub use ss_outbound::{
     ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig, ShadowsocksTcpStream,
-    derive_classic_subkey, encode_ss_address, evp_bytes_to_key,
+    decode_ss_address, derive_classic_subkey, encode_ss_address, evp_bytes_to_key,
 };
 pub use ss2022::{
     Ss2022Cipher, Ss2022Codec, Ss2022IdentityTable, decode_psk, derive_session_subkey,
