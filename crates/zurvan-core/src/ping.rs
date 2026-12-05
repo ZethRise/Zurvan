@@ -146,6 +146,9 @@ pub fn extract_outbound_endpoint(ob: &OutboundConfig) -> Option<(String, u16)> {
 }
 
 /// Measure direct TCP 3-way handshake latency (`tcping`) to `server:port`.
+///
+/// DNS resolution is performed once *before* timing so the reported RTT reflects pure
+/// TCP handshake latency rather than local DNS resolver jitter.
 pub async fn tcp_ping(
     tag: impl Into<String>,
     server: impl Into<String>,
@@ -156,12 +159,37 @@ pub async fn tcp_ping(
     let tag = tag.into();
     let server = server.into();
     let samples = count.max(1);
+
+    let addrs = match zurvan_net::resolve_host_cached(&server, port, timeout).await {
+        Ok(a) => a,
+        Err(err) => {
+            return TcpPingResult {
+                tag,
+                server,
+                port,
+                sent: samples,
+                received: 0,
+                min_ms: None,
+                avg_ms: None,
+                max_ms: None,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+    let target = addrs[0];
+    let dialer = zurvan_net::TcpDialer::new(zurvan_net::TcpDialerOptions {
+        nodelay: true,
+        fwmark: zurvan_net::default_outbound_fwmark(),
+        connect_timeout: Some(timeout),
+        ..zurvan_net::TcpDialerOptions::default()
+    });
+
     let mut rtts = Vec::with_capacity(samples);
     let mut last_err = None;
 
     for _ in 0..samples {
         let start = Instant::now();
-        match zurvan_net::connect_tcp_host(&server, port, timeout).await {
+        match dialer.connect(target).await {
             Ok(_stream) => {
                 let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 rtts.push(elapsed_ms.max(1));
@@ -203,7 +231,14 @@ pub async fn tcp_ping(
     }
 }
 
-/// Measure end-to-end real delay by tunneling an HTTP/HTTPS `GET` request through `outbound`.
+/// Measure end-to-end unified real delay (`urltest`) through `outbound`.
+///
+/// Matches `sing-box` (`unified_delay`) / Clash Meta / v2rayN: opens the tunnel and sends a
+/// warm-up `HEAD` request with `Connection: keep-alive` to complete TCP/TLS/proxy handshakes,
+/// then measures a second `HEAD` request over the already-open tunnel so the reported RTT
+/// reflects true application round-trip latency (falling back to the first request's RTT if
+/// the target closes the connection).
+#[allow(clippy::too_many_lines)]
 pub async fn real_delay_ping(
     outbound: &dyn Outbound,
     url: &str,
@@ -235,8 +270,8 @@ pub async fn real_delay_ping(
         "ping",
     );
 
-    let start = Instant::now();
     let probe = async {
+        let first_start = Instant::now();
         let raw_stream = outbound.dial_tcp(&meta).await?;
         let mut stream: BoxedStream = if parsed.tls {
             let tls_client = TlsClient::new(TlsClientOptions {
@@ -253,39 +288,60 @@ pub async fn real_delay_ping(
         } else {
             format!("{}:{}", parsed.host, parsed.port)
         };
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: zurvan-ping/0.1\r\nConnection: close\r\n\r\n",
+
+        // 1. Warm-up request (completes TCP + TLS + proxy handshake & primes keep-alive).
+        let warmup_req = format!(
+            "HEAD {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: zurvan-ping/0.1\r\nConnection: keep-alive\r\n\r\n",
             parsed.path
         );
         stream
-            .write_all(req.as_bytes())
+            .write_all(warmup_req.as_bytes())
             .await
             .map_err(ZurvanError::Io)?;
         stream.flush().await.map_err(ZurvanError::Io)?;
 
-        let mut buf = [0_u8; 512];
-        let n = stream.read(&mut buf).await.map_err(ZurvanError::Io)?;
-        if n == 0 {
-            return Err(ZurvanError::Closed("empty HTTP response from probe target"));
+        let first_head = read_http_headers(&mut stream).await?;
+        let first_code = parse_http_status_code(&first_head)?;
+        let first_rtt = u64::try_from(first_start.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+
+        // If target asked to close the connection, return the first measurement.
+        if first_head
+            .to_ascii_lowercase()
+            .contains("connection: close")
+        {
+            return Ok::<(u16, u64), ZurvanError>((first_code, first_rtt));
         }
-        let first_line = String::from_utf8_lossy(&buf[..n]);
-        let status_code = parse_http_status_code(&first_line)?;
-        Ok::<u16, ZurvanError>(status_code)
+
+        // 2. Measure true unified RTT on the already-open keep-alive tunnel.
+        let rtt_start = Instant::now();
+        let probe_req = format!(
+            "HEAD {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: zurvan-ping/0.1\r\nConnection: close\r\n\r\n",
+            parsed.path
+        );
+        if stream.write_all(probe_req.as_bytes()).await.is_ok()
+            && stream.flush().await.is_ok()
+            && let Ok(second_head) = read_http_headers(&mut stream).await
+            && let Ok(second_code) = parse_http_status_code(&second_head)
+        {
+            let unified_rtt = u64::try_from(rtt_start.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            return Ok((second_code, unified_rtt));
+        }
+
+        Ok((first_code, first_rtt))
     };
 
     match tokio::time::timeout(timeout, probe).await {
-        Ok(Ok(code)) => {
-            let rtt = u64::try_from(start.elapsed().as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            RealDelayResult {
-                tag,
-                url: url.to_owned(),
-                status_code: Some(code),
-                rtt_ms: Some(rtt),
-                error: None,
-            }
-        }
+        Ok(Ok((code, rtt))) => RealDelayResult {
+            tag,
+            url: url.to_owned(),
+            status_code: Some(code),
+            rtt_ms: Some(rtt),
+            error: None,
+        },
         Ok(Err(err)) => RealDelayResult {
             tag,
             url: url.to_owned(),
@@ -301,6 +357,26 @@ pub async fn real_delay_ping(
             error: Some(format!("timeout after {}ms", timeout.as_millis())),
         },
     }
+}
+
+/// Read HTTP response headers up to `\r\n\r\n` (capped at 4 KiB).
+async fn read_http_headers(stream: &mut BoxedStream) -> Result<String> {
+    let mut acc = Vec::with_capacity(512);
+    let mut chunk = [0_u8; 512];
+    while acc.len() < 4096 {
+        let n = stream.read(&mut chunk).await.map_err(ZurvanError::Io)?;
+        if n == 0 {
+            break;
+        }
+        acc.extend_from_slice(&chunk[..n]);
+        if acc.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    if acc.is_empty() {
+        return Err(ZurvanError::Closed("empty HTTP response from probe target"));
+    }
+    Ok(String::from_utf8_lossy(&acc).into_owned())
 }
 
 fn parse_http_status_code(response_head: &str) -> Result<u16> {

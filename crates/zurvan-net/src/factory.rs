@@ -303,6 +303,10 @@ fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSock
 
 static DEFAULT_OUTBOUND_FWMARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+type DnsCacheMap = std::collections::HashMap<(String, u16), (Vec<SocketAddr>, std::time::Instant)>;
+static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<DnsCacheMap>> = std::sync::OnceLock::new();
+const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Set a process-wide default Linux `SO_MARK` (`fwmark`) applied to outbound TCP connections
 /// when TUN or TPROXY is active, preventing routing loops without blocking startup on DNS.
 pub fn set_default_outbound_fwmark(mark: Option<u32>) {
@@ -315,6 +319,48 @@ pub fn default_outbound_fwmark() -> Option<u32> {
         0 => None,
         m => Some(m),
     }
+}
+
+/// Resolve `host:port` with a 60-second in-process cache, sorting IPv4 addresses first.
+pub async fn resolve_host_cached(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let cache = DNS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (host.to_owned(), port);
+    if let Ok(guard) = cache.lock()
+        && let Some((addrs, ts)) = guard.get(&key)
+        && ts.elapsed() < DNS_CACHE_TTL
+        && !addrs.is_empty()
+    {
+        return Ok(addrs.clone());
+    }
+
+    let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "outbound dns lookup",
+            duration: timeout,
+        })?
+        .map_err(ZurvanError::Io)?;
+
+    let mut addrs: Vec<SocketAddr> = resolved.collect();
+    // Prefer IPv4 addresses first so broken ISP IPv6 never adds multi-second delays.
+    addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+    if addrs.is_empty() {
+        return Err(ZurvanError::Other(format!(
+            "DNS returned no addresses for '{host}:{port}'"
+        )));
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (addrs.clone(), std::time::Instant::now()));
+    }
+    Ok(addrs)
 }
 
 /// Resolve `host:port` and connect a TCP stream with `TCP_NODELAY` and the active
@@ -332,22 +378,7 @@ pub async fn connect_tcp_host(
         ..TcpDialerOptions::default()
     });
 
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return dialer.connect(SocketAddr::new(ip, port)).await;
-    }
-
-    let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| ZurvanError::Timeout {
-            operation: "outbound dns lookup",
-            duration: timeout,
-        })?
-        .map_err(ZurvanError::Io)?;
-
-    let mut addrs: Vec<SocketAddr> = resolved.collect();
-    // Prefer IPv4 addresses first so broken ISP IPv6 never adds multi-second delays.
-    addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
-
+    let addrs = resolve_host_cached(host, port, timeout).await?;
     let mut last_err = None;
     for addr in addrs {
         match dialer.connect(addr).await {
@@ -355,7 +386,6 @@ pub async fn connect_tcp_host(
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        ZurvanError::Other(format!("DNS returned no addresses for '{host}:{port}'"))
-    }))
+    Err(last_err
+        .unwrap_or_else(|| ZurvanError::Other(format!("failed to connect to '{host}:{port}'"))))
 }
