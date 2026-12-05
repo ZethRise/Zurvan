@@ -116,6 +116,21 @@ pub fn extract_outbound_endpoint(ob: &OutboundConfig) -> Option<(String, u16)> {
             server_port,
             ..
         }
+        | OutboundSettings::Vmess {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::Socks {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::Http {
+            server,
+            server_port,
+            ..
+        }
         | OutboundSettings::Trojan {
             server,
             server_port,
@@ -137,6 +152,11 @@ pub fn extract_outbound_endpoint(ob: &OutboundConfig) -> Option<(String, u16)> {
             ..
         }
         | OutboundSettings::Tuic {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::WireGuard {
             server,
             server_port,
             ..

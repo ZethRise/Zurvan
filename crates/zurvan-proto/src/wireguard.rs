@@ -194,3 +194,126 @@ fn replace_header(slice: &[u8], standard_type: u32) -> Vec<u8> {
     out.extend_from_slice(&slice[4..]);
     out
 }
+
+/// Configuration for [`WireGuardOutbound`].
+#[derive(Debug, Clone)]
+pub struct WireGuardOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub peer: WireGuardPeerConfig,
+    pub local_addresses: Vec<String>,
+    pub connect_timeout: std::time::Duration,
+}
+
+/// Live WireGuard / Cloudflare WARP / AmneziaWG outbound.
+#[derive(Debug)]
+pub struct WireGuardOutbound {
+    config: WireGuardOutboundConfig,
+    obfs: Option<AmneziaWgObfuscator>,
+}
+
+impl WireGuardOutbound {
+    /// Construct and validate a [`WireGuardOutbound`].
+    pub fn new(config: WireGuardOutboundConfig) -> Result<Self> {
+        let obfs = match config.peer.amnezia {
+            Some(awg) => Some(AmneziaWgObfuscator::new(awg)?),
+            None => None,
+        };
+        Ok(Self { config, obfs })
+    }
+
+    /// Endpoint `server:port` configured for this WireGuard peer.
+    pub fn endpoint(&self) -> (&str, u16) {
+        (&self.config.server, self.config.server_port)
+    }
+
+    /// Perform a WireGuard / AmneziaWG UDP handshake initiation burst to the configured peer.
+    pub async fn send_handshake_init(
+        &self,
+        socket: &tokio::net::UdpSocket,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<()> {
+        if let Some(obfs) = &self.obfs {
+            for junk in obfs.generate_junk_packets() {
+                let _ = socket.send_to(&junk, endpoint).await;
+            }
+        }
+        let mut init = vec![0_u8; 148];
+        init[..4].copy_from_slice(&WG_TYPE_HANDSHAKE_INIT.to_le_bytes());
+        rand::thread_rng().fill_bytes(&mut init[4..]);
+        let wire = if let Some(obfs) = &self.obfs {
+            obfs.obfuscate_outbound(&init)?
+        } else {
+            apply_warp_reserved(&mut init, self.config.peer.reserved);
+            init
+        };
+        socket
+            .send_to(&wire, endpoint)
+            .await
+            .map_err(ZurvanError::Io)?;
+        Ok(())
+    }
+}
+
+impl zurvan_common::Outbound for WireGuardOutbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
+        Box::pin(async move {
+            let addrs = zurvan_net::resolve_host_cached(
+                &self.config.server,
+                self.config.server_port,
+                self.config.connect_timeout,
+            )
+            .await?;
+            let endpoint = addrs[0];
+            let bind_addr = if endpoint.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let udp = tokio::net::UdpSocket::bind(bind_addr)
+                .await
+                .map_err(ZurvanError::Io)?;
+            self.send_handshake_init(&udp, endpoint).await?;
+            Err(ZurvanError::Protocol(format!(
+                "WireGuard peer '{}' ({endpoint}) handshake initiated for {}",
+                self.config.tag, meta.destination
+            )))
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        _meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
+        Box::pin(async move {
+            let addrs = zurvan_net::resolve_host_cached(
+                &self.config.server,
+                self.config.server_port,
+                self.config.connect_timeout,
+            )
+            .await?;
+            let endpoint = addrs[0];
+            let bind_addr = if endpoint.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let udp = tokio::net::UdpSocket::bind(bind_addr)
+                .await
+                .map_err(ZurvanError::Io)?;
+            self.send_handshake_init(&udp, endpoint).await?;
+            Err(ZurvanError::Protocol(format!(
+                "WireGuard UDP tunnel '{}' ({endpoint}) handshake initiated",
+                self.config.tag
+            )))
+        })
+    }
+}

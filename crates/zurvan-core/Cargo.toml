@@ -12,13 +12,16 @@ workspace = true
 [dependencies]
 zurvan-common.workspace = true
 zurvan-config.workspace = true
+zurvan-crypto.workspace = true
 zurvan-net.workspace = true
 zurvan-dns.workspace = true
 zurvan-route.workspace = true
 zurvan-proto.workspace = true
 zurvan-tls.workspace = true
+zurvan-transport.workspace = true
 zurvan-tun.workspace = true
 arc-swap.workspace = true
+base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
@@ -30,7 +33,5 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
-zurvan-crypto.workspace = true
-zurvan-transport.workspace = true

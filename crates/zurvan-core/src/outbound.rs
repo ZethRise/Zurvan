@@ -718,3 +718,88 @@ impl GenerationCounter {
         self.0.load(Ordering::Acquire)
     }
 }
+
+/// Multiplexing outbound wrapper pooling multiple logical TCP streams over a single
+/// underlying [`zurvan_transport::MuxSession`] transport connection.
+pub struct MuxOutbound {
+    tag: String,
+    inner: Arc<dyn Outbound>,
+    config: zurvan_transport::MuxConfig,
+    cancel: tokio_util::sync::CancellationToken,
+    session: tokio::sync::Mutex<Option<Arc<zurvan_transport::MuxSession>>>,
+}
+
+impl std::fmt::Debug for MuxOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuxOutbound")
+            .field("tag", &self.tag)
+            .field("inner", &self.inner.tag())
+            .field("stream_channel_depth", &self.config.stream_channel_depth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MuxOutbound {
+    /// Wrap `inner` with stream multiplexing using `config`.
+    pub fn new(
+        tag: impl Into<String>,
+        inner: Arc<dyn Outbound>,
+        config: zurvan_transport::MuxConfig,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            inner,
+            config,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            session: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn get_or_open_session(
+        &self,
+        meta: &SessionMeta,
+    ) -> Result<Arc<zurvan_transport::MuxSession>> {
+        let mut guard = self.session.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let raw = self.inner.dial_tcp(meta).await?;
+        let sess = zurvan_transport::MuxSession::new(raw, true, self.config, &self.cancel);
+        *guard = Some(Arc::clone(&sess));
+        Ok(sess)
+    }
+}
+
+impl Outbound for MuxOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a SessionMeta,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn ProxyStream>>> + Send + 'a>> {
+        Box::pin(async move {
+            let sess = self.get_or_open_session(meta).await?;
+            if let Ok(stream) = sess.open_stream().await {
+                Ok(Box::new(stream) as Box<dyn ProxyStream>)
+            } else {
+                // Session saturated or closed -> open a fresh mux carrier and retry once.
+                {
+                    let mut guard = self.session.lock().await;
+                    *guard = None;
+                }
+                let fresh = self.get_or_open_session(meta).await?;
+                let stream = fresh.open_stream().await?;
+                Ok(Box::new(stream) as Box<dyn ProxyStream>)
+            }
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        meta: &'a SessionMeta,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
+        self.inner.dial_udp(meta)
+    }
+}

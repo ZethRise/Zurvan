@@ -19,8 +19,8 @@ pub use lifecycle::{
 pub use observatory::{Observatory, ObservatoryGroupSpec, ObservatoryNodeStatus};
 pub use outbound::{
     CircuitBreaker, CircuitBreakerConfig, CircuitState, DetourDialer, FallbackOutbound,
-    GenerationCounter, LoadBalanceOutbound, LoadBalanceStrategy, OutboundManager, SelectorOutbound,
-    UrlTestOutbound,
+    GenerationCounter, LoadBalanceOutbound, LoadBalanceStrategy, MuxOutbound, OutboundManager,
+    SelectorOutbound, UrlTestOutbound,
 };
 pub use ping::{
     DEFAULT_PING_URL, ParsedPingUrl, RealDelayResult, TcpPingResult, extract_outbound_endpoint,

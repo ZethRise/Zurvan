@@ -22,11 +22,13 @@ use zurvan_dns::{FakeIpPool, FakeIpPoolConfig, answer_fakeip_dns_packet};
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
     AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound, DirectOutbound,
-    DirectOutboundConfig, HttpInbound, Hysteria2Outbound, Hysteria2OutboundConfig, MixedInbound,
-    SessionHandler, ShadowsocksOutbound, ShadowsocksOutboundConfig, Socks5Inbound, TrojanInbound,
+    DirectOutboundConfig, HttpInbound, HttpOutbound, HttpOutboundConfig, Hysteria2Outbound,
+    Hysteria2OutboundConfig, MixedInbound, SessionHandler, ShadowsocksOutbound,
+    ShadowsocksOutboundConfig, Socks5Inbound, Socks5Outbound, Socks5OutboundConfig, TrojanInbound,
     TrojanOutbound, TrojanOutboundConfig, TrojanServer, TuicOutbound, TuicOutboundConfig,
-    VlessInbound, VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessServerSecurity,
-    VlessTransport, VlessUserTable,
+    TunnelInbound, VlessInbound, VlessOutbound, VlessOutboundConfig, VlessSecurity,
+    VlessServerSecurity, VlessTransport, VlessUserTable, VmessOutbound, VmessOutboundConfig,
+    VmessSecurity, WireGuardOutbound, WireGuardOutboundConfig, WireGuardPeerConfig,
 };
 use zurvan_route::{
     MmapRuleSet, RouteActionKind, RouteContext, Router, RuleSpec, SniffConfig,
@@ -732,6 +734,17 @@ fn spawn_live_inbound(
             Vec::new(),
             handler,
         )),
+        InboundSettings::Tunnel {
+            target_host,
+            target_port,
+        } => {
+            let target = if let Ok(ip) = target_host.parse::<IpAddr>() {
+                zurvan_common::Address::from_socket_addr(SocketAddr::new(ip, *target_port))
+            } else {
+                zurvan_common::Address::from_domain(target_host.clone(), *target_port)
+            };
+            Arc::new(TunnelInbound::new(tag.clone(), bind_addr, target, handler))
+        }
         other => {
             return Err(ZurvanError::Other(format!(
                 "inbound '{}' ({other:?}) live listener wiring is not yet enabled",
@@ -859,6 +872,133 @@ pub fn build_outbounds_with_observatory(
                     connect_timeout: Duration::from_secs(10),
                 })?;
                 Arc::new(vless_ob)
+            }
+            OutboundSettings::Vmess {
+                server,
+                server_port,
+                uuid,
+                security: cipher_name,
+                tls,
+                transport,
+            } => {
+                let parsed_uuid = uuid::Uuid::parse_str(uuid.expose()).map_err(|e| {
+                    ZurvanError::Other(format!("invalid VMess UUID in '{}': {e}", ob.tag))
+                })?;
+                let cipher = VmessSecurity::parse(cipher_name.as_deref().unwrap_or("auto"))?;
+                let sec = match tls {
+                    Some(t) if t.enabled => VlessSecurity::Tls {
+                        server_name: t.server_name.clone().unwrap_or_else(|| server.clone()),
+                        alpn: t.alpn.clone(),
+                    },
+                    _ => VlessSecurity::None,
+                };
+                let tr = match transport {
+                    Some(TransportConfig::Ws { path, .. }) => VlessTransport::Ws {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: None,
+                    },
+                    Some(TransportConfig::HttpUpgrade { path, host }) => {
+                        VlessTransport::HttpUpgrade {
+                            path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                            host: host.clone(),
+                        }
+                    }
+                    Some(TransportConfig::Grpc { service_name }) => VlessTransport::Grpc {
+                        service_name: service_name
+                            .clone()
+                            .unwrap_or_else(|| "GunService".to_owned()),
+                        host: None,
+                    },
+                    Some(TransportConfig::Xhttp { path, host, mode }) => VlessTransport::Xhttp {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: host.clone(),
+                        mode: mode.clone(),
+                    },
+                    _ => VlessTransport::Raw,
+                };
+                Arc::new(VmessOutbound::new(VmessOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    uuid: *parsed_uuid.as_bytes(),
+                    cipher,
+                    security: sec,
+                    transport: tr,
+                    connect_timeout: Duration::from_secs(10),
+                })?)
+            }
+            OutboundSettings::Socks {
+                server,
+                server_port,
+                username,
+                password,
+            } => Arc::new(Socks5Outbound::new(Socks5OutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                username: username.clone(),
+                password: password.as_ref().map(|p| p.expose().to_owned()),
+                connect_timeout: Duration::from_secs(10),
+            })),
+            OutboundSettings::Http {
+                server,
+                server_port,
+                username,
+                password,
+                tls,
+            } => Arc::new(HttpOutbound::new(HttpOutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                username: username.clone(),
+                password: password.as_ref().map(|p| p.expose().to_owned()),
+                tls: tls.as_ref().is_some_and(|t| t.enabled),
+                connect_timeout: Duration::from_secs(10),
+            })),
+            OutboundSettings::WireGuard {
+                server,
+                server_port,
+                private_key,
+                peer_public_key,
+                pre_shared_key,
+                local_address,
+                mtu,
+            } => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::STANDARD;
+                let decode32 = |b64: &str, label: &str| -> Result<[u8; 32]> {
+                    let raw = STANDARD.decode(b64.trim()).map_err(|e| {
+                        ZurvanError::Other(format!("invalid WireGuard {label} base64: {e}"))
+                    })?;
+                    raw.try_into().map_err(|_| {
+                        ZurvanError::Other(format!("WireGuard {label} must be 32 bytes"))
+                    })
+                };
+                let priv_bytes = decode32(private_key.expose(), "private_key")?;
+                let pub_bytes = decode32(peer_public_key, "peer_public_key")?;
+                let psk = match pre_shared_key {
+                    Some(s) => Some(zurvan_crypto::SecretKey::new(decode32(
+                        s.expose(),
+                        "pre_shared_key",
+                    )?)),
+                    None => None,
+                };
+                Arc::new(WireGuardOutbound::new(WireGuardOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    peer: WireGuardPeerConfig {
+                        private_key: zurvan_crypto::SecretKey::new(priv_bytes),
+                        peer_public_key: pub_bytes,
+                        preshared_key: psk,
+                        reserved: [0, 0, 0],
+                        mtu: mtu.unwrap_or(1420),
+                        keepalive_secs: 25,
+                        amnezia: None,
+                    },
+                    local_addresses: local_address.iter().map(ToString::to_string).collect(),
+                    connect_timeout: Duration::from_secs(10),
+                })?)
             }
             OutboundSettings::Trojan {
                 server,

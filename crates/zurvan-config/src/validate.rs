@@ -179,6 +179,12 @@ fn validate_inbound_settings(
         | InboundSettings::Mixed { .. }
         | InboundSettings::Tproxy { .. }
         | InboundSettings::Redirect => {}
+        InboundSettings::Tunnel {
+            target_host,
+            target_port,
+        } => {
+            validate_remote_endpoint(prefix, target_host, *target_port, issues);
+        }
     }
 }
 
@@ -391,6 +397,12 @@ fn validate_outbound_settings(
 ) {
     match settings {
         OutboundSettings::Vless {
+            server,
+            server_port,
+            uuid,
+            ..
+        }
+        | OutboundSettings::Vmess {
             server,
             server_port,
             uuid,

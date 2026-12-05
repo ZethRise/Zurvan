@@ -272,6 +272,10 @@ pub enum InboundSettings {
         network: Option<String>,
     },
     Redirect,
+    Tunnel {
+        target_host: String,
+        target_port: u16,
+    },
 }
 
 /// Basic username/password credential for SOCKS5/HTTP inbounds.
@@ -411,6 +415,17 @@ pub enum OutboundSettings {
         flow: Option<String>,
         #[serde(default)]
         encryption: Option<SecretString>,
+        #[serde(default)]
+        tls: Option<TlsClientConfig>,
+        #[serde(default)]
+        transport: Option<TransportConfig>,
+    },
+    Vmess {
+        server: String,
+        server_port: u16,
+        uuid: SecretString,
+        #[serde(default)]
+        security: Option<String>,
         #[serde(default)]
         tls: Option<TlsClientConfig>,
         #[serde(default)]

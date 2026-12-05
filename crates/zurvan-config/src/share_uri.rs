@@ -93,6 +93,11 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
         .ok_or_else(|| uri_err("missing scheme:// separator"))?;
     let scheme_lc = scheme.to_ascii_lowercase();
 
+    // V2RayN `vmess://<base64-json>` format
+    if scheme_lc == "vmess" {
+        return parse_vmess_uri(rest);
+    }
+
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (a, Some(percent_decode(b))),
         None => (rest, None),
@@ -250,6 +255,47 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
             password: SecretString::new(percent_decode(userinfo_raw)),
             tls: build_tls(true),
         },
+        "socks" | "socks5" => {
+            let decoded = percent_decode(userinfo_raw);
+            let (u, p) = match decoded.split_once(':') {
+                Some((user, pass)) => (Some(user.to_owned()), Some(SecretString::new(pass))),
+                None if !decoded.is_empty() => (Some(decoded), None),
+                None => (None, None),
+            };
+            OutboundSettings::Socks {
+                server,
+                server_port,
+                username: u,
+                password: p,
+            }
+        }
+        "http" | "https" => {
+            let decoded = percent_decode(userinfo_raw);
+            let (u, p) = match decoded.split_once(':') {
+                Some((user, pass)) => (Some(user.to_owned()), Some(SecretString::new(pass))),
+                None if !decoded.is_empty() => (Some(decoded), None),
+                None => (None, None),
+            };
+            OutboundSettings::Http {
+                server,
+                server_port,
+                username: u,
+                password: p,
+                tls: if scheme_lc == "https" {
+                    Some(TlsClientConfig {
+                        enabled: true,
+                        server_name: None,
+                        alpn: Vec::new(),
+                        fingerprint: None,
+                        insecure: false,
+                        ech: false,
+                        reality: None,
+                    })
+                } else {
+                    None
+                },
+            }
+        }
         other => return Err(uri_err(format!("unsupported share URI scheme '{other}'"))),
     };
 
@@ -257,6 +303,119 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
         tag,
         detour: None,
         settings,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
+    let json_str = decode_b64_flex(b64_payload)
+        .ok_or_else(|| uri_err("vmess:// payload is not valid Base64 UTF-8"))?;
+    let v: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|e| uri_err(format!("vmess:// payload is not valid JSON: {e}")))?;
+    let server = v
+        .get("add")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| uri_err("vmess:// missing 'add' host"))?
+        .to_owned();
+    let server_port = match v.get("port") {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| uri_err("vmess:// invalid numeric 'port'"))?,
+        Some(serde_json::Value::String(s)) => s
+            .parse::<u16>()
+            .map_err(|_| uri_err(format!("vmess:// invalid string port '{s}'")))?,
+        _ => return Err(uri_err("vmess:// missing 'port'")),
+    };
+    let uuid = v
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| uri_err("vmess:// missing 'id' UUID"))?
+        .to_owned();
+    let security = v
+        .get("scy")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let tag = v
+        .get("ps")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("vmess-{server}-{server_port}"), str::to_owned);
+
+    let tls_enabled = v
+        .get("tls")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("tls"));
+    let sni = v
+        .get("sni")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("host")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned);
+    let tls = tls_enabled.then_some(TlsClientConfig {
+        enabled: true,
+        server_name: sni,
+        alpn: v
+            .get("alpn")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|a| a.split(',').map(|x| x.trim().to_owned()).collect())
+            .unwrap_or_default(),
+        fingerprint: v
+            .get("fp")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        insecure: false,
+        ech: false,
+        reality: None,
+    });
+
+    let net = v
+        .get("net")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("tcp");
+    let path = v
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let host = v
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let transport = match net {
+        "ws" => Some(TransportConfig::Ws {
+            path,
+            early_data_header: None,
+            max_early_data: None,
+        }),
+        "httpupgrade" => Some(TransportConfig::HttpUpgrade { path, host }),
+        "grpc" => Some(TransportConfig::Grpc { service_name: path }),
+        "xhttp" | "splithttp" => Some(TransportConfig::Xhttp {
+            path,
+            host,
+            mode: None,
+        }),
+        _ => None,
+    };
+
+    Ok(OutboundConfig {
+        tag,
+        detour: None,
+        settings: OutboundSettings::Vmess {
+            server,
+            server_port,
+            uuid: SecretString::new(uuid),
+            security,
+            tls,
+            transport,
+        },
     })
 }
 

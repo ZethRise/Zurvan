@@ -1,0 +1,372 @@
+//! SOCKS5 outbound (RFC 1928/1929), HTTP CONNECT outbound (RFC 9110), and static
+//! port-forwarding Tunnel inbound (`dokodemo-door` / `type = "tunnel"`).
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+use zurvan_common::{
+    Address, BoxFuture, BoxedPacketConn, BoxedStream, Host, Inbound, Network, Outbound, Result,
+    SessionMeta, ZurvanError,
+};
+
+use crate::inbound::SessionHandler;
+
+/// Configuration for [`Socks5Outbound`].
+#[derive(Debug, Clone)]
+pub struct Socks5OutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub connect_timeout: Duration,
+}
+
+/// Live SOCKS5 client outbound (RFC 1928 + RFC 1929 username/password auth).
+#[derive(Debug)]
+pub struct Socks5Outbound {
+    config: Socks5OutboundConfig,
+}
+
+impl Socks5Outbound {
+    /// Create a new [`Socks5Outbound`].
+    pub const fn new(config: Socks5OutboundConfig) -> Self {
+        Self { config }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+        let mut tcp = zurvan_net::connect_tcp_host(
+            self.config.server.as_str(),
+            self.config.server_port,
+            self.config.connect_timeout,
+        )
+        .await?;
+
+        let has_auth = self.config.username.is_some();
+        if has_auth {
+            tcp.write_all(&[0x05, 0x02, 0x00, 0x02])
+                .await
+                .map_err(ZurvanError::Io)?;
+        } else {
+            tcp.write_all(&[0x05, 0x01, 0x00])
+                .await
+                .map_err(ZurvanError::Io)?;
+        }
+
+        let mut method_resp = [0_u8; 2];
+        tcp.read_exact(&mut method_resp)
+            .await
+            .map_err(ZurvanError::Io)?;
+        if method_resp[0] != 0x05 {
+            return Err(ZurvanError::Protocol("invalid SOCKS5 version reply".into()));
+        }
+        match method_resp[1] {
+            0x00 => {}
+            0x02 => {
+                let user = self.config.username.as_deref().unwrap_or("");
+                let pass = self.config.password.as_deref().unwrap_or("");
+                let mut auth_buf = Vec::with_capacity(3 + user.len() + pass.len());
+                auth_buf.push(0x01);
+                auth_buf.push(u8::try_from(user.len()).unwrap_or(255));
+                auth_buf.extend_from_slice(&user.as_bytes()[..user.len().min(255)]);
+                auth_buf.push(u8::try_from(pass.len()).unwrap_or(255));
+                auth_buf.extend_from_slice(&pass.as_bytes()[..pass.len().min(255)]);
+                tcp.write_all(&auth_buf).await.map_err(ZurvanError::Io)?;
+                let mut auth_resp = [0_u8; 2];
+                tcp.read_exact(&mut auth_resp)
+                    .await
+                    .map_err(ZurvanError::Io)?;
+                if auth_resp[1] != 0x00 {
+                    return Err(ZurvanError::Protocol(
+                        "SOCKS5 upstream rejected credentials".into(),
+                    ));
+                }
+            }
+            m => {
+                return Err(ZurvanError::Protocol(format!(
+                    "SOCKS5 upstream selected unsupported auth method 0x{m:02x}"
+                )));
+            }
+        }
+
+        // Send CONNECT request
+        let mut req = Vec::with_capacity(32);
+        req.extend_from_slice(&[0x05, 0x01, 0x00]);
+        match &meta.destination.host {
+            Host::Ip(IpAddr::V4(v4)) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+            }
+            Host::Domain(d) => {
+                let db = d.as_bytes();
+                if db.len() > 255 {
+                    return Err(ZurvanError::Protocol("SOCKS5 domain > 255 bytes".into()));
+                }
+                req.push(0x03);
+                req.push(db.len() as u8);
+                req.extend_from_slice(db);
+            }
+            Host::Ip(IpAddr::V6(v6)) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.octets());
+            }
+        }
+        req.extend_from_slice(&meta.destination.port.to_be_bytes());
+        tcp.write_all(&req).await.map_err(ZurvanError::Io)?;
+
+        // Read CONNECT reply header
+        let mut hdr = [0_u8; 4];
+        tcp.read_exact(&mut hdr).await.map_err(ZurvanError::Io)?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            return Err(ZurvanError::Protocol(format!(
+                "SOCKS5 CONNECT failed with reply code 0x{:02x}",
+                hdr[1]
+            )));
+        }
+        match hdr[3] {
+            0x01 => {
+                let mut skip = [0_u8; 6];
+                tcp.read_exact(&mut skip).await.map_err(ZurvanError::Io)?;
+            }
+            0x03 => {
+                let mut len = [0_u8; 1];
+                tcp.read_exact(&mut len).await.map_err(ZurvanError::Io)?;
+                let mut skip = vec![0_u8; usize::from(len[0]) + 2];
+                tcp.read_exact(&mut skip).await.map_err(ZurvanError::Io)?;
+            }
+            0x04 => {
+                let mut skip = [0_u8; 18];
+                tcp.read_exact(&mut skip).await.map_err(ZurvanError::Io)?;
+            }
+            atyp => {
+                return Err(ZurvanError::Protocol(format!(
+                    "SOCKS5 reply invalid ATYP 0x{atyp:02x}"
+                )));
+            }
+        }
+
+        Ok(Box::new(tcp))
+    }
+}
+
+impl Outbound for Socks5Outbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(self.dial_tcp_inner(meta))
+    }
+
+    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async {
+            Err(ZurvanError::Protocol(
+                "SOCKS5 outbound UDP associate not implemented".into(),
+            ))
+        })
+    }
+}
+
+/// Configuration for [`HttpOutbound`].
+#[derive(Debug, Clone)]
+pub struct HttpOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub tls: bool,
+    pub connect_timeout: Duration,
+}
+
+/// Live HTTP/HTTPS `CONNECT` proxy outbound.
+#[derive(Debug)]
+pub struct HttpOutbound {
+    config: HttpOutboundConfig,
+}
+
+impl HttpOutbound {
+    /// Create a new [`HttpOutbound`].
+    pub const fn new(config: HttpOutboundConfig) -> Self {
+        Self { config }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+        let tcp = zurvan_net::connect_tcp_host(
+            self.config.server.as_str(),
+            self.config.server_port,
+            self.config.connect_timeout,
+        )
+        .await?;
+
+        let mut stream: BoxedStream = if self.config.tls {
+            let tls_client = zurvan_tls::TlsClient::new(zurvan_tls::TlsClientOptions {
+                alpn: vec![b"http/1.1".to_vec()],
+                ..zurvan_tls::TlsClientOptions::default()
+            })?;
+            Box::new(tls_client.connect(tcp, &self.config.server).await?)
+        } else {
+            Box::new(tcp)
+        };
+
+        let target = meta.destination.to_string();
+        let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+        if let Some(user) = &self.config.username {
+            let pass = self.config.password.as_deref().unwrap_or("");
+            let creds = STANDARD.encode(format!("{user}:{pass}"));
+            req.push_str("Proxy-Authorization: Basic ");
+            req.push_str(&creds);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(ZurvanError::Io)?;
+        stream.flush().await.map_err(ZurvanError::Io)?;
+
+        // Read until `\r\n\r\n`
+        let mut resp = Vec::with_capacity(256);
+        let mut byte = [0_u8; 1];
+        while resp.len() < 4096 {
+            let n = stream.read(&mut byte).await.map_err(ZurvanError::Io)?;
+            if n == 0 {
+                return Err(ZurvanError::Closed("HTTP CONNECT proxy closed connection"));
+            }
+            resp.push(byte[0]);
+            if resp.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&resp);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        if !(200..300).contains(&status) {
+            return Err(ZurvanError::Protocol(format!(
+                "HTTP CONNECT proxy returned status {status}"
+            )));
+        }
+
+        Ok(stream)
+    }
+}
+
+impl Outbound for HttpOutbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(self.dial_tcp_inner(meta))
+    }
+
+    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async {
+            Err(ZurvanError::Protocol(
+                "HTTP CONNECT outbound does not support UDP".into(),
+            ))
+        })
+    }
+}
+
+/// Static TCP port-forwarding tunnel inbound (`dokodemo-door` / `type = "tunnel"`).
+///
+/// Accepts raw TCP connections on `bind_addr` and dispatches them through Zurvan's router
+/// toward a fixed `target` destination (`host:port`).
+pub struct TunnelInbound {
+    tag: String,
+    bind_addr: SocketAddr,
+    target: Address,
+    handler: Arc<dyn SessionHandler>,
+}
+
+impl std::fmt::Debug for TunnelInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelInbound")
+            .field("tag", &self.tag)
+            .field("bind_addr", &self.bind_addr)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TunnelInbound {
+    /// Create a new static port-forwarding [`TunnelInbound`].
+    pub fn new(
+        tag: String,
+        bind_addr: SocketAddr,
+        target: Address,
+        handler: Arc<dyn SessionHandler>,
+    ) -> Self {
+        Self {
+            tag,
+            bind_addr,
+            target,
+            handler,
+        }
+    }
+}
+
+impl Inbound for TunnelInbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let listener = TcpListener::bind(self.bind_addr)
+                .await
+                .map_err(ZurvanError::Io)?;
+            info!(
+                tag = %self.tag,
+                addr = %self.bind_addr,
+                target = %self.target,
+                "tunnel (dokodemo-door) inbound listening"
+            );
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let (stream, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                warn!(tag = %self.tag, error = %err, "tunnel accept failed");
+                                continue;
+                            }
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let meta = SessionMeta::new(
+                            Network::Tcp,
+                            peer,
+                            self.target.clone(),
+                            self.tag.as_str(),
+                        );
+                        let h = Arc::clone(&self.handler);
+                        let conn_cancel = cancel.child_token();
+                        tokio::spawn(async move {
+                            if let Err(err) = h.handle_tcp(meta, Box::new(stream), conn_cancel).await {
+                                debug!(error = %err, "tunnel session ended");
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}

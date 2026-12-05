@@ -6,11 +6,13 @@ pub mod anytls;
 pub mod hysteria2;
 pub mod inbound;
 pub mod outbound;
+pub mod proxy_outbound;
 pub mod ss2022;
 pub mod ss_outbound;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
+pub mod vmess;
 pub mod wireguard;
 
 pub use anytls::{
@@ -31,6 +33,9 @@ pub use inbound::{
 pub use outbound::{
     BlockMode, BlockOutbound, DirectOutbound, DirectOutboundConfig, FullConeUdpTable,
     build_nxdomain_response, reject_tcp_with_rst,
+};
+pub use proxy_outbound::{
+    HttpOutbound, HttpOutboundConfig, Socks5Outbound, Socks5OutboundConfig, TunnelInbound,
 };
 pub use ss_outbound::{
     ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig, ShadowsocksTcpStream,
@@ -56,10 +61,14 @@ pub use vless::{
     VlessServerSecurity, VlessTransport, VlessUserTable, WireAppearance, read_vless_request,
     read_vless_response, validate_vision_transport, write_vless_request, write_vless_response,
 };
+pub use vmess::{
+    VmessClientStream, VmessOutbound, VmessOutboundConfig, VmessSecurity, seal_vmess_aead_request,
+    vmess_cmd_key, vmess_kdf,
+};
 pub use wireguard::{
     AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_COOKIE_REPLY, WG_TYPE_HANDSHAKE_INIT,
-    WG_TYPE_HANDSHAKE_RESP, WG_TYPE_TRANSPORT_DATA, WireGuardPeerConfig, apply_warp_reserved,
-    strip_warp_reserved,
+    WG_TYPE_HANDSHAKE_RESP, WG_TYPE_TRANSPORT_DATA, WireGuardOutbound, WireGuardOutboundConfig,
+    WireGuardPeerConfig, apply_warp_reserved, strip_warp_reserved,
 };
 
 #[cfg(test)]
