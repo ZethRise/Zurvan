@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-//! Unified multi-format configuration schema, loader, cross-validator, and secret redaction.
 
 pub mod compat;
 pub mod error;
@@ -17,7 +16,6 @@ pub use secret::SecretString;
 pub use share_uri::{parse_share_uri, parse_subscription, to_share_uri};
 pub use validate::validate_config;
 
-/// Serialize a canonical [`Config`] into TOML, JSON, or YAML.
 pub fn serialize_config(config: &Config, format: ConfigFormat) -> Result<String, ConfigError> {
     match format {
         ConfigFormat::Toml => toml::to_string_pretty(config).map_err(|e| ConfigError::Parse {
@@ -162,7 +160,6 @@ route:
         let yaml_cfg = load_from_str(VALID_YAML, Some(ConfigFormat::Yaml)).unwrap();
         assert_eq!(yaml_cfg.inbounds[0].listen_port, 8080);
 
-        // Auto-detect via content sniffing
         let sniffed_json = load_from_str(VALID_JSON, None).unwrap();
         assert_eq!(sniffed_json.inbounds[0].tag, "socks-in");
     }

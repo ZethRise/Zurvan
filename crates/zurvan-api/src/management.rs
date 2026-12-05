@@ -1,6 +1,3 @@
-//! Zero-restart control plane state: dynamic user management, resettable billing counters,
-//! constant-time bearer auth, and health/sysinfo reporting.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -14,7 +11,6 @@ use zurvan_core::{SelectorOutbound, ZurvanEngine};
 
 use crate::metrics::MetricsRegistry;
 
-/// Dynamic user record managed via the Control Plane API without restarting listeners.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DynamicUser {
     pub id: String,
@@ -22,7 +18,6 @@ pub struct DynamicUser {
     pub credential: String,
 }
 
-/// Snapshot of per-user or per-inbound traffic counters for panel billing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrafficStat {
     pub name: String,
@@ -30,7 +25,6 @@ pub struct TrafficStat {
     pub bytes_down: u64,
 }
 
-/// System health and runtime summary returned by `/health` and management RPCs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthInfo {
     pub status: &'static str,
@@ -68,7 +62,6 @@ impl AtomicPair {
     }
 }
 
-/// Shared control-plane state backing both Management API and Clash REST/WebSocket endpoints.
 pub struct ControlPlane {
     started_at: Instant,
     auth_token: Option<String>,
@@ -91,7 +84,6 @@ impl std::fmt::Debug for ControlPlane {
 }
 
 impl ControlPlane {
-    /// Create a new control-plane coordinator.
     pub fn new(
         tracker: Arc<ConnectionTracker>,
         metrics: Arc<MetricsRegistry>,
@@ -111,7 +103,6 @@ impl ControlPlane {
         })
     }
 
-    /// Constant-time verification of an API bearer token.
     pub fn authorize(&self, presented: Option<&str>) -> bool {
         let Some(expected) = &self.auth_token else {
             return true;
@@ -125,12 +116,10 @@ impl ControlPlane {
         bool::from(expected.as_bytes().ct_eq(got.as_bytes()))
     }
 
-    /// Register a selector outbound so Clash `/proxies/{name}` can switch it live.
     pub fn register_selector(&self, selector: Arc<SelectorOutbound>) {
         self.selectors.insert(selector.tag().to_owned(), selector);
     }
 
-    /// Switch an active selector group member live.
     pub fn switch_selector(&self, group: &str, target: &str) -> Result<()> {
         let sel = self
             .selectors
@@ -139,7 +128,6 @@ impl ControlPlane {
         sel.select(target)
     }
 
-    /// Return current `(group_name, selected_member)` pairs.
     pub fn list_selectors(&self) -> Vec<(String, String)> {
         self.selectors
             .iter()
@@ -147,24 +135,20 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Add or update a user at runtime without interrupting existing sessions.
     pub fn add_user(&self, user: DynamicUser) {
         let id = user.id.clone();
         self.users.insert(id.clone(), user);
         self.user_stats.entry(id).or_default();
     }
 
-    /// Remove a user at runtime (existing sessions of other users remain untouched).
     pub fn remove_user(&self, id: &str) -> bool {
         self.users.remove(id).is_some()
     }
 
-    /// List all dynamically registered users.
     pub fn list_users(&self) -> Vec<DynamicUser> {
         self.users.iter().map(|e| e.value().clone()).collect()
     }
 
-    /// Record uplink/downlink bytes for a user (used by protocol handlers).
     pub fn record_user_traffic(&self, user_id: &str, bytes_up: u64, bytes_down: u64) {
         self.user_stats
             .entry(user_id.to_owned())
@@ -172,7 +156,6 @@ impl ControlPlane {
             .add(bytes_up, bytes_down);
     }
 
-    /// Record uplink/downlink bytes for an inbound tag.
     pub fn record_inbound_traffic(&self, inbound_tag: &str, bytes_up: u64, bytes_down: u64) {
         self.inbound_stats
             .entry(inbound_tag.to_owned())
@@ -180,7 +163,6 @@ impl ControlPlane {
             .add(bytes_up, bytes_down);
     }
 
-    /// Query per-user traffic stats, optionally atomically resetting counters for panel billing.
     pub fn query_user_stats(&self, reset: bool) -> Vec<TrafficStat> {
         self.user_stats
             .iter()
@@ -195,7 +177,6 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Query per-inbound traffic stats, optionally resetting counters.
     pub fn query_inbound_stats(&self, reset: bool) -> Vec<TrafficStat> {
         self.inbound_stats
             .iter()
@@ -210,7 +191,6 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Trigger a transactional zero-downtime hot reload on the attached [`ZurvanEngine`].
     pub async fn trigger_reload(&self, config: Config) -> Result<()> {
         let engine = self
             .engine
@@ -220,27 +200,22 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Kill an active session by numeric session ID.
     pub fn kill_session(&self, session_id: u64) -> bool {
         self.tracker.kill_session(SessionId::from_raw(session_id))
     }
 
-    /// Access the underlying [`ZurvanEngine`] if attached.
     pub fn engine(&self) -> Option<&Arc<ZurvanEngine>> {
         self.engine.as_ref()
     }
 
-    /// Access the shared [`ConnectionTracker`].
     pub fn tracker(&self) -> &Arc<ConnectionTracker> {
         &self.tracker
     }
 
-    /// Access the shared [`MetricsRegistry`].
     pub fn metrics(&self) -> &Arc<MetricsRegistry> {
         &self.metrics
     }
 
-    /// Compute a health & sysinfo snapshot.
     pub fn health(&self) -> HealthInfo {
         let generation = self.engine.as_ref().map_or(0, |e| e.snapshot().generation);
         HealthInfo {

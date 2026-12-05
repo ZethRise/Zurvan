@@ -1,9 +1,3 @@
-//! Cross-platform mobile & desktop FFI SDK (`C ABI` + Rust handle) for iOS, Android, macOS,
-//! Windows, and Linux GUI clients.
-//!
-//! Narrowly scoped `#[allow(unsafe_code)]` is isolated strictly to `extern "C"` FFI entry points
-//! with explicit `// SAFETY:` contracts.
-
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -13,12 +7,10 @@ use zurvan_common::{ConnectionTracker, TrackerConfig};
 use zurvan_config::{ConfigFormat, load_from_str};
 use zurvan_core::ZurvanEngine;
 
-/// Android `VpnService.protect(fd)` callback signature.
 pub type ProtectSocketCallback = extern "C" fn(fd: c_int) -> c_int;
-/// Native log sink callback signature.
+
 pub type LogCallback = extern "C" fn(level: c_int, message: *const c_char);
 
-/// Resource limits tuned for mobile Network Extension memory ceilings (iOS 50 MB cap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RuntimeTuningProfile {
     pub worker_threads: usize,
@@ -29,7 +21,6 @@ pub struct RuntimeTuningProfile {
 }
 
 impl RuntimeTuningProfile {
-    /// Returns the active compile-time tuning profile (`--features mobile` vs desktop/server).
     pub const fn active() -> Self {
         if cfg!(feature = "mobile") {
             Self::mobile()
@@ -38,7 +29,6 @@ impl RuntimeTuningProfile {
         }
     }
 
-    /// Strict low-RSS profile designed to stay under `< 25 MB` on iOS/Android.
     pub const fn mobile() -> Self {
         Self {
             worker_threads: 2,
@@ -49,7 +39,6 @@ impl RuntimeTuningProfile {
         }
     }
 
-    /// Standard desktop/server profile.
     pub const fn desktop() -> Self {
         Self {
             worker_threads: 4,
@@ -61,7 +50,6 @@ impl RuntimeTuningProfile {
     }
 }
 
-/// JSON-serializable runtime statistics returned by `zurvan_query_stats`.
 #[derive(Debug, Clone, Serialize)]
 pub struct FfiStatsSnapshot {
     pub running: bool,
@@ -110,25 +98,19 @@ fn state() -> &'static Mutex<GlobalFfiState> {
     })
 }
 
-/// Start the embedded Zurvan core from a TOML/JSON/YAML configuration string (control-plane mode).
-/// For live listeners and Android `VpnService` TUN mode, call [`zurvan_start_live`] with `bind_sockets = 1`.
-/// Returns `0` on success, non-zero error code on failure.
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_start(config_utf8: *const c_char) -> c_int {
     zurvan_start_live(config_utf8, 0)
 }
 
-/// Start the embedded Zurvan core from a TOML/JSON/YAML configuration string, optionally binding
-/// live inbound listeners and attached Android/iOS TUN descriptors (`bind_sockets != 0`).
-/// Returns `0` on success, non-zero error code on failure.
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_int) -> c_int {
     if config_utf8.is_null() {
         return -1;
     }
-    // SAFETY: Caller guarantees `config_utf8` is a valid NUL-terminated UTF-8 C string.
+
     let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
         return -2;
     };
@@ -138,7 +120,7 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
     let Some(rt) = runtime() else {
         return -4;
     };
-    // Shut down any previously running engine outside the lock to prevent listener leaks.
+
     let prev_engine = {
         let Ok(mut guard) = state().lock() else {
             return -5;
@@ -172,15 +154,13 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
     }
 }
 
-/// Transactionally reload the running Zurvan core with a new configuration string.
-/// Returns `0` on success, non-zero error code on failure.
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
     if config_utf8.is_null() {
         return -1;
     }
-    // SAFETY: Caller guarantees `config_utf8` is a valid NUL-terminated UTF-8 C string.
+
     let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
         return -2;
     };
@@ -207,7 +187,6 @@ pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
     }
 }
 
-/// Attach a platform-owned TUN file descriptor (Android `VpnService` / iOS `NEPacketTunnelProvider`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_attach_tun_fd(fd: c_int) -> c_int {
@@ -222,10 +201,6 @@ pub extern "C" fn zurvan_attach_tun_fd(fd: c_int) -> c_int {
     0
 }
 
-/// Register the Android `VpnService.protect(fd)` socket protection callback.
-///
-/// The callback is invoked automatically on every non-loopback outbound TCP/UDP socket
-/// before `connect()` / `bind()`. Return `0` on success, non-zero on failure.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_set_protect_callback(cb: Option<ProtectSocketCallback>) -> c_int {
@@ -252,8 +227,6 @@ pub extern "C" fn zurvan_set_protect_callback(cb: Option<ProtectSocketCallback>)
     0
 }
 
-/// Configure an Android `VpnService` Unix-domain `protect_path` socket (`SCM_RIGHTS` FD passing).
-/// Pass `NULL` or an empty string to clear the protector.
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_set_protect_path(path_utf8: *const c_char) -> c_int {
@@ -261,7 +234,7 @@ pub extern "C" fn zurvan_set_protect_path(path_utf8: *const c_char) -> c_int {
         zurvan_net::set_protect_socket_path(None);
         return 0;
     }
-    // SAFETY: Caller guarantees `path_utf8` is a valid NUL-terminated UTF-8 C string.
+
     let Ok(path_str) = unsafe { CStr::from_ptr(path_utf8) }.to_str() else {
         return -1;
     };
@@ -273,16 +246,13 @@ pub extern "C" fn zurvan_set_protect_path(path_utf8: *const c_char) -> c_int {
     0
 }
 
-/// Probe a share URI (`vless://`, `trojan://`, `ss://`, `hy2://`, `tuic://`, `anytls://`)
-/// for TCP handshake latency and return a newly allocated JSON C string.
-/// The caller MUST release the returned pointer using [`zurvan_free_string`].
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_ping_uri(uri_utf8: *const c_char, timeout_ms: u64) -> *mut c_char {
     if uri_utf8.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: Caller guarantees `uri_utf8` is a valid NUL-terminated UTF-8 C string.
+
     let Ok(uri_str) = unsafe { CStr::from_ptr(uri_utf8) }.to_str() else {
         return std::ptr::null_mut();
     };
@@ -309,7 +279,6 @@ pub extern "C" fn zurvan_ping_uri(uri_utf8: *const c_char, timeout_ms: u64) -> *
     CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
-/// Return a static NUL-terminated version string (do NOT free).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_version() -> *const c_char {
@@ -317,7 +286,6 @@ pub extern "C" fn zurvan_version() -> *const c_char {
     VERSION_CSTR.as_ptr()
 }
 
-/// Register a native log callback.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_set_log_callback(cb: Option<LogCallback>) -> c_int {
@@ -328,8 +296,6 @@ pub extern "C" fn zurvan_set_log_callback(cb: Option<LogCallback>) -> c_int {
     0
 }
 
-/// Query runtime statistics as a newly allocated JSON C string.
-/// The caller MUST release the returned pointer using [`zurvan_free_string`].
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_query_stats() -> *mut c_char {
@@ -365,7 +331,6 @@ pub extern "C" fn zurvan_query_stats() -> *mut c_char {
     CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
-/// Gracefully stop the embedded Zurvan core and drain active sessions.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_stop() -> c_int {
@@ -388,12 +353,10 @@ pub extern "C" fn zurvan_stop() -> c_int {
     0
 }
 
-/// Free a string previously returned by [`zurvan_query_stats`].
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        // SAFETY: `ptr` was created by `CString::into_raw` in `zurvan_query_stats`.
         let _ = unsafe { CString::from_raw(ptr) };
     }
 }
@@ -435,12 +398,10 @@ final = "direct"
         assert_eq!(zurvan_tun::attached_tun_fd(), Some(42));
         assert_eq!(zurvan_reload(cfg.as_ptr()), 0);
 
-        // Verify Android VpnService.protect(fd) callback wires into zurvan_net::protect_raw_fd.
         assert_eq!(zurvan_set_protect_callback(Some(mock_protect)), 0);
         assert!(zurvan_net::protect_raw_fd(77).is_ok());
         assert!(zurvan_net::protect_raw_fd(99).is_err());
 
-        // SAFETY: `zurvan_version` returns a static NUL-terminated C string.
         let ver = unsafe { CStr::from_ptr(zurvan_version()) }
             .to_str()
             .unwrap();
@@ -448,7 +409,7 @@ final = "direct"
 
         let raw_stats = zurvan_query_stats();
         assert!(!raw_stats.is_null());
-        // SAFETY: `raw_stats` was just allocated by `zurvan_query_stats`.
+
         let stats_str = unsafe { CStr::from_ptr(raw_stats) }.to_str().unwrap();
         assert!(stats_str.contains("\"running\":true"));
         assert!(stats_str.contains("\"generation\":2"));
@@ -459,14 +420,13 @@ final = "direct"
         assert_eq!(zurvan_tun::attached_tun_fd(), None);
         assert!(zurvan_net::protect_raw_fd(99).is_ok());
 
-        // Calling start twice cleanly replaces the prior engine; null/invalid ping fails safely.
         assert_eq!(zurvan_start_live(cfg.as_ptr(), 0), 0);
         assert_eq!(zurvan_start_live(cfg.as_ptr(), 0), 0);
         assert!(zurvan_ping_uri(std::ptr::null(), 500).is_null());
         let bad_uri = CString::new("not-a-valid-uri").unwrap();
         let bad_res = zurvan_ping_uri(bad_uri.as_ptr(), 500);
         assert!(!bad_res.is_null());
-        // SAFETY: `bad_res` was allocated by `zurvan_ping_uri`.
+
         let bad_str = unsafe { CStr::from_ptr(bad_res) }.to_str().unwrap();
         assert!(bad_str.contains("invalid share URI"));
         zurvan_free_string(bad_res);

@@ -1,11 +1,8 @@
-//! Xray-core XUDP (`Mux.Cool` v2 + BLAKE3 `GlobalID`) full-cone UDP multiplexing codec.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::{BufMut, BytesMut};
 use zurvan_common::{Address, Host, Result, ZurvanError};
 
-/// XUDP frame status byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum XudpStatus {
@@ -29,14 +26,11 @@ impl XudpStatus {
     }
 }
 
-/// XUDP option flags.
 pub mod xudp_opt {
     pub const DATA: u8 = 0x01;
     pub const ERROR: u8 = 0x02;
 }
 
-/// Compute a deterministic 8-byte Xray XUDP `GlobalID` from a per-instance 32-byte base key
-/// and the client's source `SocketAddr` (Full-Cone NAT session identity across connections).
 pub fn compute_xudp_global_id(base_key: &[u8; 32], source: SocketAddr) -> [u8; 8] {
     let mut hasher = blake3::Hasher::new_keyed(base_key);
     match source.ip() {
@@ -50,7 +44,6 @@ pub fn compute_xudp_global_id(base_key: &[u8; 32], source: SocketAddr) -> [u8; 8
     gid
 }
 
-/// Single Xray XUDP wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XudpFrame {
     pub session_id: u16,
@@ -61,7 +54,6 @@ pub struct XudpFrame {
     pub payload: Vec<u8>,
 }
 
-/// Encode an [`XudpFrame`] into Xray-core's length-prefixed XUDP wire format.
 pub fn encode_xudp_frame(frame: &XudpFrame) -> Result<Vec<u8>> {
     let mut meta = BytesMut::with_capacity(48);
     meta.put_u16(frame.session_id);
@@ -69,7 +61,7 @@ pub fn encode_xudp_frame(frame: &XudpFrame) -> Result<Vec<u8>> {
     meta.put_u8(frame.option);
 
     if let Some(dest) = &frame.destination {
-        meta.put_u8(0x02); // Network::UDP
+        meta.put_u8(0x02);
         meta.put_u16(dest.port);
         match &dest.host {
             Host::Ip(IpAddr::V4(v4)) => {
@@ -110,7 +102,6 @@ pub fn encode_xudp_frame(frame: &XudpFrame) -> Result<Vec<u8>> {
     Ok(out.to_vec())
 }
 
-/// Decode an [`XudpFrame`] from `raw`, returning `(frame, bytes_consumed)`.
 #[allow(clippy::too_many_lines)]
 pub fn decode_xudp_frame(raw: &[u8]) -> Result<(XudpFrame, usize)> {
     if raw.len() < 2 {

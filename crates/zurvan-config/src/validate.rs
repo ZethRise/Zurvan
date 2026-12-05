@@ -1,5 +1,3 @@
-//! Semantic and cross-reference validation for Zurvan configurations.
-
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -8,7 +6,6 @@ use uuid::Uuid;
 use crate::error::{ConfigError, ValidationIssue};
 use crate::schema::{Config, InboundSettings, OutboundSettings};
 
-/// Validates a parsed [`Config`], collecting all semantic and cross-reference errors.
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
 
@@ -36,7 +33,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
 
 fn validate_inbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> HashSet<String> {
     let mut tags = HashSet::with_capacity(config.inbounds.len());
-    // Track (port -> Vec<(ip, tag)>) to detect conflicting bindings including wildcard 0.0.0.0 / ::.
+
     let mut bindings: HashMap<u16, Vec<(IpAddr, String)>> = HashMap::new();
 
     for (idx, inbound) in config.inbounds.iter().enumerate() {
@@ -326,7 +323,6 @@ fn validate_outbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> Has
         validate_outbound_settings(&prefix, &outbound.settings, issues);
     }
 
-    // Second pass: cross-reference detours, group members, and detect cycles.
     for (idx, outbound) in config.outbounds.iter().enumerate() {
         let prefix = format!("outbounds[{idx}]");
 
@@ -393,7 +389,6 @@ fn validate_outbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> Has
         }
     }
 
-    // Detect detour cycles.
     for start in detour_map.keys().copied() {
         let mut visited = HashSet::new();
         let mut cursor = start;

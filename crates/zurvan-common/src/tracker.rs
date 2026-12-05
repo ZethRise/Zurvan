@@ -1,5 +1,3 @@
-//! Sharded zero-leak connection tracker, concurrency semaphores, and deterministic RAII guards.
-
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +12,6 @@ use crate::cancel::ConnectionCancellation;
 use crate::error::{Result, ZurvanError};
 use crate::session::{SessionId, SessionMeta, TrafficCounters, TrafficSnapshot};
 
-/// Strict timeout guardrails preventing half-open and idle socket leaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutPolicy {
     pub handshake: Duration,
@@ -33,7 +30,6 @@ impl Default for TimeoutPolicy {
 }
 
 impl TimeoutPolicy {
-    /// Runs a handshake future bounded by [`Self::handshake`] and cancellation.
     pub async fn run_handshake<F, T>(&self, cancel: &CancellationToken, fut: F) -> Result<T>
     where
         F: Future<Output = Result<T>>,
@@ -54,7 +50,6 @@ impl TimeoutPolicy {
     }
 }
 
-/// Configuration for [`ConnectionTracker`].
 #[derive(Debug, Clone, Copy)]
 pub struct TrackerConfig {
     pub max_connections: usize,
@@ -72,7 +67,6 @@ impl Default for TrackerConfig {
     }
 }
 
-/// Snapshot of active connection and task gauges for observability and leak testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackerSnapshot {
     pub active_connections: usize,
@@ -86,7 +80,6 @@ pub struct TrackerSnapshot {
     pub total_bytes_down: u64,
 }
 
-/// Read-only view of a currently active session stored in [`ConnectionTracker`].
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub meta: SessionMeta,
@@ -100,7 +93,6 @@ struct TrackedEntry {
     cancel: ConnectionCancellation,
 }
 
-/// Lock-free / sharded connection registry enforcing concurrency caps and zero-leak lifecycle cleanup.
 #[derive(Debug)]
 pub struct ConnectionTracker {
     config: TrackerConfig,
@@ -116,7 +108,6 @@ pub struct ConnectionTracker {
 }
 
 impl ConnectionTracker {
-    /// Creates a new [`ConnectionTracker`] wrapped in an [`Arc`].
     pub fn new(config: TrackerConfig) -> Arc<Self> {
         Arc::new(Self {
             global_semaphore: Arc::new(Semaphore::new(config.max_connections)),
@@ -132,15 +123,10 @@ impl ConnectionTracker {
         })
     }
 
-    /// Returns the tracker's configured timeout policy.
     pub const fn timeouts(&self) -> TimeoutPolicy {
         self.config.timeouts
     }
 
-    /// Attempts to register a new session, enforcing global and per-user concurrency caps.
-    ///
-    /// Returns a deterministic RAII [`SessionGuard`] that automatically cleans up all registry
-    /// entries, cancels child read/write halves, flushes counters, and releases permits on drop.
     pub fn try_register(
         self: &Arc<Self>,
         meta: SessionMeta,
@@ -199,8 +185,6 @@ impl ConnectionTracker {
         })
     }
 
-    /// Acquires a deterministic RAII [`TaskGuard`] that increments `active_tasks` immediately
-    /// and decrements it on drop (even across aborts or panics).
     pub fn track_task(self: &Arc<Self>) -> TaskGuard {
         self.active_tasks.fetch_add(1, Ordering::Relaxed);
         TaskGuard {
@@ -208,10 +192,6 @@ impl ConnectionTracker {
         }
     }
 
-    /// Spawns a Tokio task guarded by [`TaskGuard`] and wired to `cancel`.
-    ///
-    /// Even if the returned [`JoinHandle`] is aborted immediately or the future panics,
-    /// `active_tasks` is guaranteed to return to exact `0`.
     pub fn spawn_tracked<F>(
         self: &Arc<Self>,
         cancel: CancellationToken,
@@ -232,7 +212,6 @@ impl ConnectionTracker {
         })
     }
 
-    /// Requests cancellation for a specific active session by [`SessionId`].
     pub fn kill_session(&self, id: SessionId) -> bool {
         if let Some(entry) = self.sessions.get(&id) {
             entry.cancel.cancel();
@@ -242,14 +221,12 @@ impl ConnectionTracker {
         }
     }
 
-    /// Cancels every currently tracked session.
     pub fn kill_all(&self) {
         for entry in &self.sessions {
             entry.value().cancel.cancel();
         }
     }
 
-    /// Lists snapshots of all currently active sessions.
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         self.sessions
             .iter()
@@ -260,7 +237,6 @@ impl ConnectionTracker {
             .collect()
     }
 
-    /// Captures a point-in-time metrics snapshot of the tracker.
     pub fn snapshot(&self) -> TrackerSnapshot {
         let mut live_up = 0_u64;
         let mut live_down = 0_u64;
@@ -298,13 +274,6 @@ impl ConnectionTracker {
     }
 }
 
-/// Deterministic RAII guard representing an active registered session.
-///
-/// Dropping this guard (normally, via cancellation, task abort, or unwind) guarantees:
-/// 1. The connection's [`ConnectionCancellation`] (and both read/write halves) are cancelled.
-/// 2. The session entry is removed from [`ConnectionTracker`].
-/// 3. Byte totals are flushed and `active_connections` is decremented.
-/// 4. Global and per-user semaphore permits are released (and idle user buckets pruned).
 #[derive(Debug)]
 pub struct SessionGuard {
     session_id: SessionId,
@@ -317,17 +286,14 @@ pub struct SessionGuard {
 }
 
 impl SessionGuard {
-    /// Returns the guarded session's unique [`SessionId`].
     pub const fn session_id(&self) -> SessionId {
         self.session_id
     }
 
-    /// Returns a shared handle to this session's atomic traffic counters.
     pub fn counters(&self) -> Arc<TrafficCounters> {
         Arc::clone(&self.counters)
     }
 
-    /// Returns the connection cancellation handle for this session.
     pub const fn cancellation(&self) -> &ConnectionCancellation {
         &self.cancel
     }
@@ -349,7 +315,6 @@ impl Drop for SessionGuard {
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
 
-        // Explicitly drop the per-user permit before checking if the user bucket is idle.
         drop(self.user_permit.take());
         if let Some(user_key) = &self.user_key {
             self.tracker.cleanup_user_bucket(user_key);
@@ -357,7 +322,6 @@ impl Drop for SessionGuard {
     }
 }
 
-/// Deterministic RAII guard tracking a spawned async task.
 #[derive(Debug)]
 pub struct TaskGuard {
     tracker: Arc<ConnectionTracker>,

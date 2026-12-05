@@ -1,6 +1,3 @@
-//! Protocol sniffing (TLS, HTTP, QUIC Initial, DNS, BitTorrent), high-speed routing
-//! (`prefix-trie`, reversed-label domain trie, `aho-corasick`), and zero-copy `.zrs` rule-sets.
-
 pub mod domain_trie;
 pub mod process;
 pub mod router;
@@ -36,22 +33,19 @@ mod tests {
 
     use super::*;
 
-    /// Constructs a realistic TLS 1.3 ClientHello handshake message with SNI + ALPN.
     fn build_tls_client_hello_handshake(sni: &str, alpn: &str) -> Vec<u8> {
         let mut exts = Vec::new();
 
-        // SNI extension (0x0000)
         let sni_bytes = sni.as_bytes();
         let sni_list_len = (3 + sni_bytes.len()) as u16;
         let sni_ext_len = 2 + sni_list_len;
         exts.extend_from_slice(&0x0000_u16.to_be_bytes());
         exts.extend_from_slice(&sni_ext_len.to_be_bytes());
         exts.extend_from_slice(&sni_list_len.to_be_bytes());
-        exts.push(0x00); // host_name
+        exts.push(0x00);
         exts.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
         exts.extend_from_slice(sni_bytes);
 
-        // ALPN extension (0x0010)
         let alpn_bytes = alpn.as_bytes();
         let alpn_list_len = (1 + alpn_bytes.len()) as u16;
         let alpn_ext_len = 2 + alpn_list_len;
@@ -62,17 +56,17 @@ mod tests {
         exts.extend_from_slice(alpn_bytes);
 
         let mut body = Vec::new();
-        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
-        body.extend_from_slice(&[0x11; 32]); // Random
-        body.push(0x00); // Session ID len = 0
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0x00);
         body.extend_from_slice(&2_u16.to_be_bytes());
-        body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
-        body.extend_from_slice(&[0x01, 0x00]); // Compression methods
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
         body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         body.extend_from_slice(&exts);
 
         let mut hs = Vec::with_capacity(4 + body.len());
-        hs.push(0x01); // ClientHello
+        hs.push(0x01);
         let len = body.len();
         hs.push(((len >> 16) & 0xFF) as u8);
         hs.push(((len >> 8) & 0xFF) as u8);
@@ -98,20 +92,17 @@ mod tests {
         assert_eq!(tls.domain.as_deref(), Some("www.cloudflare.com"));
         assert_eq!(tls.alpn.as_deref(), Some("h2"));
 
-        // Fragmented TLS ClientHello across 2 records
         let split = hs.len() / 2;
         let mut frag = wrap_tls_record(&hs[..split]);
         frag.extend_from_slice(&wrap_tls_record(&hs[split..]));
         let tls_frag = sniff_tcp(&frag).unwrap();
         assert_eq!(tls_frag.domain.as_deref(), Some("www.cloudflare.com"));
 
-        // HTTP/1.1 Host
         let http =
             sniff_tcp(b"GET /index.html HTTP/1.1\r\nHost: api.zurvan.io:8080\r\n\r\n").unwrap();
         assert_eq!(http.protocol, SniffProtocol::Http);
         assert_eq!(http.domain.as_deref(), Some("api.zurvan.io"));
 
-        // RFC 9001 QUIC v1 Initial packet decryption + SNI/ALPN
         let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
         let quic_pkt = build_test_quic_v1_initial_packet(&dcid, &hs).unwrap();
         let quic = sniff_udp(&quic_pkt).unwrap();
@@ -119,7 +110,6 @@ mod tests {
         assert_eq!(quic.domain.as_deref(), Some("www.cloudflare.com"));
         assert_eq!(quic.alpn.as_deref(), Some("h2"));
 
-        // BitTorrent
         let bt = sniff_tcp(b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
         assert_eq!(bt.protocol, SniffProtocol::BitTorrent);
     }
@@ -250,7 +240,7 @@ mod tests {
         assert_eq!(sniff_tcp(&rdp_pkt).unwrap().protocol, SniffProtocol::Rdp);
 
         let mut stun_pkt = [0_u8; 20];
-        stun_pkt[1] = 0x01; // Binding Request
+        stun_pkt[1] = 0x01;
         stun_pkt[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
         assert_eq!(sniff_udp(&stun_pkt).unwrap().protocol, SniffProtocol::Stun);
 
@@ -258,7 +248,7 @@ mod tests {
         dtls_pkt[0] = 22;
         dtls_pkt[1] = 0xFE;
         dtls_pkt[2] = 0xFD;
-        dtls_pkt[13] = 1; // ClientHello
+        dtls_pkt[13] = 1;
         assert_eq!(sniff_udp(&dtls_pkt).unwrap().protocol, SniffProtocol::Dtls);
 
         let router = Router::new(

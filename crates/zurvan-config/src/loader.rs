@@ -1,5 +1,3 @@
-//! Multi-format configuration loader (TOML, JSON, YAML) with auto-detection and line/column errors.
-
 use std::fmt;
 use std::path::Path;
 
@@ -7,7 +5,6 @@ use crate::error::ConfigError;
 use crate::schema::Config;
 use crate::validate::validate_config;
 
-/// Supported configuration file serialization formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFormat {
     Toml,
@@ -16,7 +13,6 @@ pub enum ConfigFormat {
 }
 
 impl ConfigFormat {
-    /// Detects format from a file path extension (`.toml`, `.json`, `.yaml`, `.yml`).
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
@@ -27,13 +23,12 @@ impl ConfigFormat {
         }
     }
 
-    /// Sniffs the likely format from document contents when no extension is available.
     pub fn sniff(content: &str) -> Self {
         let trimmed = content.trim_start();
         if trimmed.starts_with('{') {
             return Self::Json;
         }
-        // Scan first non-empty, non-comment line for TOML vs YAML cues.
+
         for line in trimmed.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -68,9 +63,6 @@ impl fmt::Display for ConfigFormat {
     }
 }
 
-/// Loads, parses, and validates a configuration file from disk.
-///
-/// Format is auto-detected from the file extension unless overridden by `explicit_format`.
 pub fn load_from_file(
     path: impl AsRef<Path>,
     explicit_format: Option<ConfigFormat>,
@@ -103,7 +95,6 @@ pub fn load_from_file(
     load_from_str(&content, Some(format))
 }
 
-/// Parses and validates a configuration from an in-memory string.
 pub fn load_from_str(
     content: &str,
     explicit_format: Option<ConfigFormat>,
@@ -114,7 +105,6 @@ pub fn load_from_str(
     Ok(config)
 }
 
-/// Parses a configuration string without running semantic cross-validation.
 pub fn parse_from_str(content: &str, format: ConfigFormat) -> Result<Config, ConfigError> {
     match format {
         ConfigFormat::Toml => toml::from_str::<Config>(content).map_err(|err| {
@@ -150,7 +140,6 @@ pub fn parse_from_str(content: &str, format: ConfigFormat) -> Result<Config, Con
     }
 }
 
-/// Converts a 0-based byte offset into 1-based `(line, column)` coordinates.
 fn byte_offset_to_line_col(input: &str, byte_offset: usize) -> (Option<usize>, Option<usize>) {
     let clamped = byte_offset.min(input.len());
     let prefix = &input[..clamped];

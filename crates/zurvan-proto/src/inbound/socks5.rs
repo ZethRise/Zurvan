@@ -1,5 +1,3 @@
-//! RFC 1928 SOCKS5 inbound (No-Auth, RFC 1929 Username/Password, `CONNECT`, and `UDP ASSOCIATE`).
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -31,7 +29,6 @@ const REP_SUCCEEDED: u8 = 0x00;
 const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
 const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 
-/// SOCKS5 inbound listener implementing [`zurvan_common::Inbound`].
 pub struct Socks5Inbound {
     tag: String,
     listen: SocketAddr,
@@ -51,7 +48,6 @@ impl std::fmt::Debug for Socks5Inbound {
 }
 
 impl Socks5Inbound {
-    /// Creates a new SOCKS5 inbound listener.
     pub fn new(
         tag: impl Into<String>,
         listen: SocketAddr,
@@ -67,7 +63,6 @@ impl Socks5Inbound {
         }
     }
 
-    /// Overrides the TCP listener tuning options.
     #[must_use]
     pub fn with_listener_options(mut self, options: TcpListenerOptions) -> Self {
         self.listener_options = options;
@@ -117,7 +112,6 @@ impl Inbound for Socks5Inbound {
     }
 }
 
-/// Runs the SOCKS5 server handshake and dispatches `CONNECT` or `UDP ASSOCIATE`.
 pub async fn serve_socks5_stream(
     mut stream: BoxedStream,
     peer_addr: SocketAddr,
@@ -127,7 +121,6 @@ pub async fn serve_socks5_stream(
     handler: &Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    // 1. Greeting: VER (1) + NMETHODS (1) + METHODS (NMETHODS)
     let mut header = [0_u8; 2];
     stream.read_exact(&mut header).await?;
     if header[0] != SOCKS5_VER {
@@ -165,7 +158,6 @@ pub async fn serve_socks5_stream(
         ));
     };
 
-    // 2. Request: VER (1) + CMD (1) + RSV (1) + ATYP (1) + DST.ADDR + DST.PORT
     let mut req_head = [0_u8; 4];
     stream.read_exact(&mut req_head).await?;
     if req_head[0] != SOCKS5_VER {
@@ -260,7 +252,6 @@ async fn handle_udp_associate(
         meta = meta.with_user(user);
     }
 
-    // Per RFC 1928 Section 7: UDP association terminates when TCP control closes.
     let mut tcp_watch = [0_u8; 16];
     let udp_fut = handler.handle_udp(meta, client_pkt, udp_cancel.clone());
     tokio::pin!(udp_fut);
@@ -360,7 +351,6 @@ async fn write_socks5_reply(stream: &mut BoxedStream, rep: u8, bind: SocketAddr)
     Ok(())
 }
 
-/// Decodes an RFC 1928 SOCKS5 UDP datagram header, returning `(target_address, payload_slice)`.
 pub fn decode_socks5_udp_packet(packet: &[u8]) -> Result<(Address, &[u8])> {
     if packet.len() < 4 {
         return Err(ZurvanError::Protocol(
@@ -421,10 +411,9 @@ pub fn decode_socks5_udp_packet(packet: &[u8]) -> Result<(Address, &[u8])> {
     Ok((Address { host, port }, &packet[offset + 2..]))
 }
 
-/// Encodes an RFC 1928 SOCKS5 UDP datagram header prepended to `payload`.
 pub fn encode_socks5_udp_packet(addr: &Address, payload: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(24 + payload.len());
-    out.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV + FRAG=0
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
     match &addr.host {
         Host::Ip(IpAddr::V4(v4)) => {
             out.push(ATYP_IPV4);
@@ -460,7 +449,7 @@ impl PacketConn for Socks5UdpConn {
             let mut raw = vec![0_u8; 65_535];
             loop {
                 let (n, src) = self.socket.recv_from(&mut raw).await?;
-                // Client-IP binding validation per RFC 1928.
+
                 if src.ip() != self.expected_client_ip {
                     continue;
                 }

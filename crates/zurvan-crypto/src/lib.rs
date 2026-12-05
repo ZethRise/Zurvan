@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-//! Audited cryptographic primitives, NIST FIPS 203 ML-KEM-768, X25519, AEAD, BLAKE3,
-//! constant-time MACs, sharded replay filters, and hardware crypto detection.
 
 pub mod aead;
 pub mod hw;
@@ -34,7 +32,6 @@ mod tests {
 
     #[test]
     fn rfc7748_x25519_known_answer_vector() {
-        // RFC 7748 Section 6.1 test vector
         let alice_priv: [u8; 32] =
             decode_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
                 .try_into()
@@ -74,7 +71,6 @@ mod tests {
         let server_ss = server_pq.decapsulate(&ct).unwrap();
         assert!(client_ss.ct_eq(&server_ss));
 
-        // Hybrid X25519 + ML-KEM-768
         let alice_x = X25519Keypair::generate();
         let bob_x = X25519Keypair::generate();
         let x_ss_a = alice_x.diffie_hellman(bob_x.public_bytes());
@@ -88,7 +84,6 @@ mod tests {
 
     #[test]
     fn blake3_and_aead_roundtrip_and_tamper_rejection() {
-        // Official BLAKE3 empty-input test vector
         let empty_expected =
             decode_hex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
         assert_eq!(blake3_hash(b"").as_slice(), empty_expected.as_slice());
@@ -106,7 +101,6 @@ mod tests {
             cipher.encrypt_in_place(&nonce, b"aad", &mut buf).unwrap();
             assert_eq!(buf.len(), 25 + 16);
 
-            // Tampering with ciphertext must fail authentication
             let mut tampered = buf.clone();
             tampered[0] ^= 0x01;
             assert!(

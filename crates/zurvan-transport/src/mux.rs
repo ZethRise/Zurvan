@@ -1,6 +1,3 @@
-//! Lightweight stream multiplexer (`smux`/`sing-mux` style) with optional padding,
-//! bounded per-stream backpressure, and unified zero-leak cancellation.
-
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,12 +20,10 @@ const CMD_PSH: u8 = 0x03;
 const CMD_NOP: u8 = 0x04;
 const MAX_MUX_PAYLOAD: usize = 32 * 1024;
 
-/// Configuration for [`MuxSession`].
 #[derive(Debug, Clone, Copy)]
 pub struct MuxConfig {
-    /// Bounded incoming queue depth per multiplexed sub-stream.
     pub stream_channel_depth: usize,
-    /// Enable optional random frame padding (0 = disabled).
+
     pub max_padding: u16,
 }
 
@@ -41,7 +36,6 @@ impl Default for MuxConfig {
     }
 }
 
-/// Multiplexed session driving many concurrent [`MuxStream`]s over one underlying [`ProxyStream`].
 #[derive(Debug)]
 pub struct MuxSession {
     next_id: AtomicU32,
@@ -53,7 +47,6 @@ pub struct MuxSession {
 }
 
 impl MuxSession {
-    /// Starts a client or server [`MuxSession`] over `transport`.
     pub fn new<S: ProxyStream>(
         transport: S,
         is_client: bool,
@@ -67,7 +60,6 @@ impl MuxSession {
 
         let (mut reader, mut writer) = tokio::io::split(transport);
 
-        // Writer loop
         let w_cancel = cancel.clone();
         tokio::spawn(async move {
             loop {
@@ -86,12 +78,11 @@ impl MuxSession {
             w_cancel.cancel();
         });
 
-        // Reader demux loop
         let r_streams = Arc::clone(&streams);
         let r_out_tx = out_tx.clone();
         let r_cancel = cancel.clone();
         tokio::spawn(async move {
-            let mut hdr = [0_u8; 10]; // ver(1) + cmd(1) + id(4) + len(2) + pad(2)
+            let mut hdr = [0_u8; 10];
             loop {
                 let read_res = tokio::select! {
                     biased;
@@ -154,7 +145,6 @@ impl MuxSession {
         });
 
         Arc::new(Self {
-            // Odd IDs for client, even IDs for server (eliminates stream ID collisions).
             next_id: AtomicU32::new(if is_client { 1 } else { 2 }),
             out_tx,
             streams,
@@ -164,7 +154,6 @@ impl MuxSession {
         })
     }
 
-    /// Opens a new logical outbound [`MuxStream`] over this session.
     pub async fn open_stream(&self) -> Result<MuxStream> {
         if self.cancel.is_cancelled() {
             return Err(ZurvanError::Cancelled);
@@ -190,7 +179,6 @@ impl MuxSession {
         })
     }
 
-    /// Accepts the next inbound logical [`MuxStream`] opened by the peer.
     pub async fn accept_stream(&self) -> Result<MuxStream> {
         let mut guard = self.accept_rx.lock().await;
         tokio::select! {
@@ -200,7 +188,6 @@ impl MuxSession {
         }
     }
 
-    /// Sends a keepalive `NOP` frame.
     pub async fn ping(&self) -> Result<()> {
         let nop = encode_mux_frame(CMD_NOP, 0, &[], 0);
         self.out_tx
@@ -209,13 +196,11 @@ impl MuxSession {
             .map_err(|_| ZurvanError::Closed("mux session closed"))
     }
 
-    /// Closes the entire multiplexed session and all child streams.
     pub fn close(&self) {
         self.cancel.cancel();
     }
 }
 
-/// Logical bidirectional stream multiplexed inside a [`MuxSession`].
 #[derive(Debug)]
 pub struct MuxStream {
     id: u32,
@@ -228,7 +213,6 @@ pub struct MuxStream {
 }
 
 impl MuxStream {
-    /// Returns this logical sub-stream's ID.
     pub const fn id(&self) -> u32 {
         self.id
     }
@@ -325,12 +309,10 @@ fn encode_mux_frame(cmd: u8, id: u32, payload: &[u8], max_padding: u16) -> Bytes
     out.freeze()
 }
 
-/// Canonical `sing-mux` magic destination domain (`sp.mux.sing-box.arpa:444`).
 pub const SING_MUX_DESTINATION_HOST: &str = "sp.mux.sing-box.arpa";
 pub const SING_MUX_DESTINATION_PORT: u16 = 444;
 pub const SING_MUX_VERSION: u8 = 1;
 
-/// Multiplexing protocol negotiated in a `sing-mux` v1 handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SingMuxProtocol {
@@ -352,7 +334,6 @@ impl SingMuxProtocol {
     }
 }
 
-/// `sing-mux` v1 connection handshake header (`version(1) || protocol(1) || padding(1)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SingMuxRequest {
     pub version: u8,
@@ -360,12 +341,10 @@ pub struct SingMuxRequest {
     pub padding: bool,
 }
 
-/// Encode a `sing-mux` v1 session header into 3 bytes.
 pub fn encode_sing_mux_request(req: SingMuxRequest) -> [u8; 3] {
     [req.version, req.protocol as u8, u8::from(req.padding)]
 }
 
-/// Decode a `sing-mux` v1 session header from 3 bytes.
 pub fn decode_sing_mux_request(raw: &[u8]) -> Result<SingMuxRequest> {
     if raw.len() < 3 {
         return Err(ZurvanError::Protocol("truncated sing-mux request".into()));
@@ -383,17 +362,14 @@ pub fn decode_sing_mux_request(raw: &[u8]) -> Result<SingMuxRequest> {
     })
 }
 
-/// Per-stream metadata header sent at the start of each `sing-mux` sub-stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingMuxStreamRequest {
-    /// `1` = TCP, `2` = UDP.
     pub network: u8,
-    /// Bit 0 = PacketAddr (UDP full-cone), Bit 1 = MultiStream.
+
     pub flags: u16,
     pub destination: zurvan_common::Address,
 }
 
-/// Encode a `sing-mux` sub-stream header (`network(1) || flags(2) || socks_addr`).
 pub fn encode_sing_mux_stream_request(req: &SingMuxStreamRequest) -> Result<Vec<u8>> {
     use zurvan_common::Host;
 
@@ -421,7 +397,6 @@ pub fn encode_sing_mux_stream_request(req: &SingMuxStreamRequest) -> Result<Vec<
     Ok(out.to_vec())
 }
 
-/// Decode a `sing-mux` sub-stream header into `(request, bytes_consumed)`.
 pub fn decode_sing_mux_stream_request(raw: &[u8]) -> Result<(SingMuxStreamRequest, usize)> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

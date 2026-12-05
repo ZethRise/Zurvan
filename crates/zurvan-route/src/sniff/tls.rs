@@ -1,20 +1,15 @@
-//! Zero-allocation TLS ClientHello SNI & ALPN sniffer (including fragmented records).
-
-/// Borrowed TLS sniffing result referencing slices of the input buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsSniff<'a> {
     pub sni: Option<&'a str>,
     pub alpn: Option<&'a str>,
 }
 
-/// Owned TLS sniffing result (used when ClientHello spans multiple TLS records).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedTlsSniff {
     pub sni: Option<String>,
     pub alpn: Option<String>,
 }
 
-/// Zero-allocation parser for a single-record TLS ClientHello.
 pub fn sniff_tls_single_record(buf: &[u8]) -> Option<TlsSniff<'_>> {
     if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
         return None;
@@ -24,7 +19,6 @@ pub fn sniff_tls_single_record(buf: &[u8]) -> Option<TlsSniff<'_>> {
     parse_client_hello_handshake(&buf[5..end])
 }
 
-/// Parses TLS ClientHello across single or multiple fragmented TLS handshake records.
 pub fn sniff_tls_any(buf: &[u8]) -> Option<OwnedTlsSniff> {
     if let Some(single) = sniff_tls_single_record(buf)
         && (single.sni.is_some() || single.alpn.is_some())
@@ -35,7 +29,6 @@ pub fn sniff_tls_any(buf: &[u8]) -> Option<OwnedTlsSniff> {
         });
     }
 
-    // Reassemble fragmented TLS handshake records (capped at 16 KiB).
     if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
         return None;
     }
@@ -64,10 +57,7 @@ pub fn sniff_tls_any(buf: &[u8]) -> Option<OwnedTlsSniff> {
     })
 }
 
-/// Parses a raw TLS Handshake message (`0x01` ClientHello) with zero heap allocations.
-/// Also reused directly by the RFC 9001 QUIC Initial CRYPTO frame sniffer.
 pub fn parse_client_hello_handshake(data: &[u8]) -> Option<TlsSniff<'_>> {
-    // Handshake header: msg_type (1) + length (3)
     if data.len() < 4 || data[0] != 0x01 {
         return None;
     }
@@ -76,7 +66,6 @@ pub fn parse_client_hello_handshake(data: &[u8]) -> Option<TlsSniff<'_>> {
     let body_end = 4usize.checked_add(hs_len)?.min(data.len());
     let body = &data[4..body_end];
 
-    // legacy_version (2) + random (32) + session_id_len (1)
     let mut pos = 34_usize;
     if body.len() <= pos {
         return None;
@@ -84,21 +73,18 @@ pub fn parse_client_hello_handshake(data: &[u8]) -> Option<TlsSniff<'_>> {
     let session_id_len = usize::from(body[pos]);
     pos = pos.checked_add(1 + session_id_len)?;
 
-    // cipher_suites_len (2) + cipher_suites
     if pos + 2 > body.len() {
         return None;
     }
     let cs_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
     pos = pos.checked_add(2 + cs_len)?;
 
-    // compression_methods_len (1) + compression_methods
     if pos + 1 > body.len() {
         return None;
     }
     let comp_len = usize::from(body[pos]);
     pos = pos.checked_add(1 + comp_len)?;
 
-    // extensions_len (2)
     if pos + 2 > body.len() {
         return Some(TlsSniff {
             sni: None,
@@ -123,7 +109,6 @@ pub fn parse_client_hello_handshake(data: &[u8]) -> Option<TlsSniff<'_>> {
         pos += ext_len;
 
         match ext_type {
-            // server_name (SNI)
             0x0000 if ext_data.len() >= 5 => {
                 let list_len = usize::from(u16::from_be_bytes([ext_data[0], ext_data[1]]));
                 let mut sp = 2_usize;
@@ -145,7 +130,7 @@ pub fn parse_client_hello_handshake(data: &[u8]) -> Option<TlsSniff<'_>> {
                     sp += name_len;
                 }
             }
-            // application_layer_protocol_negotiation (ALPN)
+
             0x0010 if ext_data.len() >= 3 => {
                 let list_len = usize::from(u16::from_be_bytes([ext_data[0], ext_data[1]]));
                 let a_end = (2 + list_len).min(ext_data.len());

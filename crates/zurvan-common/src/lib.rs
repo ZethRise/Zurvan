@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-//! Core runtime traits, address types, hierarchical cancellation, zero-leak connection tracking,
-//! pooled `BytesMut` slabs, and zero-copy bidirectional relay primitives.
 
 pub mod address;
 pub mod cancel;
@@ -112,20 +110,16 @@ mod tests {
                 let handle = tracker.spawn_tracked(token, async move {
                     let _guard = guard;
                     if idx.is_multiple_of(3) {
-                        // Return normally.
                         tokio::task::yield_now().await;
                     } else if idx % 3 == 1 {
-                        // Wait forever until abruptly aborted or cancelled.
                         std::future::pending::<()>().await;
                     } else {
-                        // Simulate unexpected panic inside a session task.
                         panic!("synthetic session panic");
                     }
                 });
                 handles.push((handle, conn_cancel));
             }
 
-            // Abruptly abort or cancel sessions mid-flight.
             for (i, (handle, conn_cancel)) in handles.iter().enumerate() {
                 if i % 2 == 0 {
                     handle.abort();
@@ -139,7 +133,6 @@ mod tests {
             }
         }
 
-        // Wait up to 1 second for all drop guards to complete (typically < 5 ms).
         let cleanup_start = Instant::now();
         loop {
             let snap = tracker.snapshot();
@@ -184,7 +177,6 @@ mod tests {
         assert!(after.hits > before.hits);
         drop(b2);
 
-        // Allocate 8 concurrently and drop them; bucket cap must stay at 4.
         let slabs: Vec<_> = (0..8)
             .map(|_| PooledBuf::acquire(SizeClass::Medium))
             .collect();
@@ -223,7 +215,7 @@ mod tests {
         let expected_resp = response.clone();
         let client_task = tokio::spawn(async move {
             client.write_all(&client_payload).await.unwrap();
-            client.shutdown().await.unwrap(); // Half-close client -> upstream
+            client.shutdown().await.unwrap();
             let mut got = Vec::new();
             client.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, expected_resp);

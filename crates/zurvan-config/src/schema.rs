@@ -1,5 +1,3 @@
-//! Canonical Zurvan configuration schema supporting TOML, JSON, and YAML.
-
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -8,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::secret::SecretString;
 
-/// Top-level Zurvan configuration document.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -34,7 +31,6 @@ pub struct Config {
     pub experimental: ExperimentalConfig,
 }
 
-/// Logging configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogConfig {
@@ -62,7 +58,6 @@ impl Default for LogConfig {
     }
 }
 
-/// Supported log verbosity levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
@@ -74,7 +69,6 @@ pub enum LogLevel {
     Error,
 }
 
-/// Log serialization format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogFormat {
@@ -84,7 +78,6 @@ pub enum LogFormat {
     Json,
 }
 
-/// Dual-stack IP resolution preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainStrategy {
@@ -96,7 +89,6 @@ pub enum DomainStrategy {
     AsIs,
 }
 
-/// Unified DNS engine configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
@@ -119,7 +111,6 @@ pub struct DnsConfig {
     pub fakeip: Option<FakeIpConfig>,
 }
 
-/// Individual upstream DNS server definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsServerConfig {
@@ -133,7 +124,6 @@ pub struct DnsServerConfig {
     pub client_subnet: Option<IpNet>,
 }
 
-/// DNS routing rule mapping domains to a specific DNS server tag.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsRuleConfig {
@@ -148,7 +138,6 @@ pub struct DnsRuleConfig {
     pub disable_cache: bool,
 }
 
-/// FakeIP subsystem configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FakeIpConfig {
@@ -159,7 +148,6 @@ pub struct FakeIpConfig {
     pub inet6_range: Option<IpNet>,
 }
 
-/// Inbound listener configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundConfig {
     pub tag: String,
@@ -181,13 +169,11 @@ pub struct InboundConfig {
 }
 
 impl InboundConfig {
-    /// Parses `listen` as an `IpAddr` when applicable.
     pub fn parsed_listen_ip(&self) -> Result<IpAddr, std::net::AddrParseError> {
         self.listen.parse()
     }
 }
 
-/// Protocol-specific inbound settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum InboundSettings {
@@ -293,7 +279,6 @@ pub enum InboundSettings {
     },
 }
 
-/// Basic username/password credential for SOCKS5/HTTP inbounds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthUser {
@@ -301,7 +286,6 @@ pub struct AuthUser {
     pub password: SecretString,
 }
 
-/// VLESS user entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VlessUser {
@@ -312,7 +296,6 @@ pub struct VlessUser {
     pub flow: Option<String>,
 }
 
-/// Trojan user entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrojanUser {
@@ -321,7 +304,6 @@ pub struct TrojanUser {
     pub password: SecretString,
 }
 
-/// Shadowsocks 2022 multi-user entry (SIP023).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowsocksUser {
@@ -329,7 +311,6 @@ pub struct ShadowsocksUser {
     pub password: SecretString,
 }
 
-/// Hysteria 2 user entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hysteria2User {
@@ -338,7 +319,6 @@ pub struct Hysteria2User {
     pub password: SecretString,
 }
 
-/// Hysteria 2 Salamander obfuscation config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hysteria2ObfsConfig {
@@ -347,7 +327,6 @@ pub struct Hysteria2ObfsConfig {
     pub password: SecretString,
 }
 
-/// TUIC v5 user entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TuicUser {
@@ -357,7 +336,6 @@ pub struct TuicUser {
     pub password: SecretString,
 }
 
-/// AnyTLS user entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnyTlsUser {
@@ -366,7 +344,6 @@ pub struct AnyTlsUser {
     pub password: SecretString,
 }
 
-/// Outbound handler configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundConfig {
     pub tag: String,
@@ -378,7 +355,6 @@ pub struct OutboundConfig {
     pub settings: OutboundSettings,
 }
 
-/// Behavior for the `block` outbound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BlockMode {
@@ -388,7 +364,6 @@ pub enum BlockMode {
     Nxdomain,
 }
 
-/// Protocol-specific outbound settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum OutboundSettings {
@@ -547,7 +522,6 @@ pub enum OutboundSettings {
     },
 }
 
-/// Server-side TLS / REALITY settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsServerConfig {
@@ -565,7 +539,6 @@ pub struct TlsServerConfig {
     pub reality: Option<RealityServerConfig>,
 }
 
-/// Server-side REALITY configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RealityServerConfig {
@@ -581,7 +554,6 @@ pub struct RealityServerConfig {
     pub server_names: Vec<String>,
 }
 
-/// Client-side TLS / ECH / REALITY settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsClientConfig {
@@ -601,7 +573,6 @@ pub struct TlsClientConfig {
     pub reality: Option<RealityClientConfig>,
 }
 
-/// Client-side REALITY configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RealityClientConfig {
@@ -612,7 +583,6 @@ pub struct RealityClientConfig {
     pub short_id: Option<SecretString>,
 }
 
-/// Pluggable transport configuration (XHTTP, WS, HTTPUpgrade, gRPC).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum TransportConfig {
@@ -644,24 +614,21 @@ pub enum TransportConfig {
     },
 }
 
-/// Pre-match or terminal routing action (`sing-box` 1.11+ / Mihomo style).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuleAction {
-    /// Route traffic to `outbound` (default).
     #[default]
     Route,
-    /// Reject connection immediately (TCP RST / error).
+
     Reject,
-    /// Silently drop connection.
+
     RejectDrop,
-    /// Force protocol sniffing before continuing.
+
     Sniff,
-    /// Force DNS resolution before continuing.
+
     Resolve,
 }
 
-/// Routing table configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
@@ -681,7 +648,6 @@ pub struct RouteConfig {
     pub auto_detect_interface: bool,
 }
 
-/// Individual routing rule.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRuleConfig {
@@ -727,7 +693,6 @@ pub struct RouteRuleConfig {
     pub outbound: String,
 }
 
-/// External or memory-mapped `.zrs` rule-set definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSetConfig {
@@ -740,7 +705,6 @@ pub struct RuleSetConfig {
     pub update_interval_secs: Option<u64>,
 }
 
-/// Control plane & observability API configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiConfig {
@@ -754,7 +718,6 @@ pub struct ApiConfig {
     pub metrics_listen: Option<String>,
 }
 
-/// Experimental high-performance runtime options and connection guardrails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperimentalConfig {

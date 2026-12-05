@@ -1,37 +1,31 @@
-//! WireGuard tunnel config, Cloudflare WARP reserved-byte support, and AmneziaWG packet
-//! obfuscation (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1–H4`) defeating ISP WireGuard DPI blocks.
-
 use rand::Rng as _;
 use rand::RngCore as _;
 use zurvan_common::{Result, ZurvanError};
 use zurvan_crypto::SecretKey;
 
-/// Standard WireGuard 32-bit LE packet type headers.
 pub const WG_TYPE_HANDSHAKE_INIT: u32 = 1;
 pub const WG_TYPE_HANDSHAKE_RESP: u32 = 2;
 pub const WG_TYPE_COOKIE_REPLY: u32 = 3;
 pub const WG_TYPE_TRANSPORT_DATA: u32 = 4;
 
-/// AmneziaWG obfuscation parameters (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1–H4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AmneziaWgConfig {
-    /// Number of random junk UDP packets sent before each handshake initiation (`Jc`).
     pub jc: usize,
-    /// Minimum byte length of junk packets (`Jmin`).
+
     pub jmin: usize,
-    /// Maximum byte length of junk packets (`Jmax`).
+
     pub jmax: usize,
-    /// Random prefix padding length prepended to Handshake Initiation (`S1`).
+
     pub s1: usize,
-    /// Random prefix padding length prepended to Handshake Response (`S2`).
+
     pub s2: usize,
-    /// Custom 32-bit LE header replacing WireGuard type 1 (`H1`).
+
     pub h1: u32,
-    /// Custom 32-bit LE header replacing WireGuard type 2 (`H2`).
+
     pub h2: u32,
-    /// Custom 32-bit LE header replacing WireGuard type 3 (`H3`).
+
     pub h3: u32,
-    /// Custom 32-bit LE header replacing WireGuard type 4 (`H4`).
+
     pub h4: u32,
 }
 
@@ -51,41 +45,36 @@ impl Default for AmneziaWgConfig {
     }
 }
 
-/// WireGuard peer configuration supporting standard WireGuard, Cloudflare WARP, and AmneziaWG.
 #[derive(Debug, Clone)]
 pub struct WireGuardPeerConfig {
     pub private_key: SecretKey<32>,
     pub peer_public_key: [u8; 32],
     pub preshared_key: Option<SecretKey<32>>,
-    /// 3-byte client identifier injected into packet bytes `[1..4]` (Cloudflare WARP compatibility).
+
     pub reserved: [u8; 3],
     pub mtu: u16,
     pub keepalive_secs: u16,
     pub amnezia: Option<AmneziaWgConfig>,
 }
 
-/// Injects Cloudflare WARP's 3-byte `reserved` client ID into WireGuard packet header bytes `[1..4]`.
 pub fn apply_warp_reserved(packet: &mut [u8], reserved: [u8; 3]) {
     if packet.len() >= 4 && reserved != [0, 0, 0] {
         packet[1..4].copy_from_slice(&reserved);
     }
 }
 
-/// Zeroes WireGuard reserved bytes `[1..4]` before feeding an inbound packet to `boringtun`.
 pub fn strip_warp_reserved(packet: &mut [u8]) {
     if packet.len() >= 4 {
         packet[1..4].fill(0);
     }
 }
 
-/// AmneziaWG wire-packet obfuscator/deobfuscator sitting between the WireGuard tunnel and UDP socket.
 #[derive(Debug, Clone, Copy)]
 pub struct AmneziaWgObfuscator {
     config: AmneziaWgConfig,
 }
 
 impl AmneziaWgObfuscator {
-    /// Creates and validates a new [`AmneziaWgObfuscator`].
     pub fn new(config: AmneziaWgConfig) -> Result<Self> {
         let headers = [config.h1, config.h2, config.h3, config.h4];
         for i in 0..headers.len() {
@@ -105,7 +94,6 @@ impl AmneziaWgObfuscator {
         Ok(Self { config })
     }
 
-    /// Generates `Jc` random junk UDP packets sized within `[Jmin, Jmax]` to send before handshake.
     pub fn generate_junk_packets(&self) -> Vec<Vec<u8>> {
         let mut rng = rand::thread_rng();
         let mut out = Vec::with_capacity(self.config.jc);
@@ -120,8 +108,6 @@ impl AmneziaWgObfuscator {
         out
     }
 
-    /// Transforms an outbound standard WireGuard packet into an AmneziaWG obfuscated packet
-    /// (`H1–H4` header rewrite + `S1`/`S2` random prefix padding).
     pub fn obfuscate_outbound(&self, wg_packet: &[u8]) -> Result<Vec<u8>> {
         if wg_packet.len() < 4 {
             return Err(ZurvanError::Protocol(
@@ -151,10 +137,7 @@ impl AmneziaWgObfuscator {
         Ok(out)
     }
 
-    /// Restores an inbound AmneziaWG packet back to a standard WireGuard packet (stripping `S1`/`S2`
-    /// prefix padding and restoring `WG_TYPE_*` headers), returning `None` for junk packets.
     pub fn deobfuscate_inbound(&self, wire: &[u8]) -> Option<Vec<u8>> {
-        // Check Transport Data (H4) and Cookie Reply (H3) first (no prefix padding).
         if wire.len() >= 4 {
             let hdr0 = u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]);
             if hdr0 == self.config.h4 {
@@ -165,7 +148,6 @@ impl AmneziaWgObfuscator {
             }
         }
 
-        // Check Handshake Initiation (S1 prefix + H1)
         if wire.len() >= self.config.s1 + 4 {
             let off = self.config.s1;
             let hdr = u32::from_le_bytes([wire[off], wire[off + 1], wire[off + 2], wire[off + 3]]);
@@ -174,7 +156,6 @@ impl AmneziaWgObfuscator {
             }
         }
 
-        // Check Handshake Response (S2 prefix + H2)
         if wire.len() >= self.config.s2 + 4 {
             let off = self.config.s2;
             let hdr = u32::from_le_bytes([wire[off], wire[off + 1], wire[off + 2], wire[off + 3]]);
@@ -183,7 +164,6 @@ impl AmneziaWgObfuscator {
             }
         }
 
-        // Unrecognized packet -> junk decoy packet, drop cleanly.
         None
     }
 }
@@ -195,7 +175,6 @@ fn replace_header(slice: &[u8], standard_type: u32) -> Vec<u8> {
     out
 }
 
-/// Configuration for [`WireGuardOutbound`].
 #[derive(Debug, Clone)]
 pub struct WireGuardOutboundConfig {
     pub tag: String,
@@ -206,7 +185,6 @@ pub struct WireGuardOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-/// Live WireGuard / Cloudflare WARP / AmneziaWG outbound.
 #[derive(Debug)]
 pub struct WireGuardOutbound {
     config: WireGuardOutboundConfig,
@@ -214,7 +192,6 @@ pub struct WireGuardOutbound {
 }
 
 impl WireGuardOutbound {
-    /// Construct and validate a [`WireGuardOutbound`].
     pub fn new(config: WireGuardOutboundConfig) -> Result<Self> {
         let obfs = match config.peer.amnezia {
             Some(awg) => Some(AmneziaWgObfuscator::new(awg)?),
@@ -223,12 +200,10 @@ impl WireGuardOutbound {
         Ok(Self { config, obfs })
     }
 
-    /// Endpoint `server:port` configured for this WireGuard peer.
     pub fn endpoint(&self) -> (&str, u16) {
         (&self.config.server, self.config.server_port)
     }
 
-    /// Perform a WireGuard / AmneziaWG UDP handshake initiation burst to the configured peer.
     pub async fn send_handshake_init(
         &self,
         socket: &tokio::net::UdpSocket,

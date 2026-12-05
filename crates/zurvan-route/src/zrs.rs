@@ -1,8 +1,3 @@
-//! Zero-copy Zurvan Rule-Set (`.zrs`) binary format powered by `rkyv` + `bytecheck` + `memmap2`.
-//!
-//! `.zrs` files are memory-mapped directly from disk with zero heap deserialization,
-//! cutting GeoIP/GeoSite RSS overhead by >90% while providing sub-microsecond O(log N) lookups.
-
 use std::fs::File;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -13,30 +8,25 @@ use memmap2::Mmap;
 use rkyv::{Archive, Deserialize, Serialize, rancor::Error as RancorError};
 use zurvan_common::{Result, ZurvanError};
 
-/// 4-byte magic identifier for Zurvan Rule-Set v1 files.
 pub const ZRS_MAGIC: [u8; 4] = *b"ZRS1";
-/// Current `.zrs` binary format version.
+
 pub const ZRS_VERSION: u32 = 1;
-/// 16-byte header size (4-byte magic + 4-byte LE version + 8-byte reserved), preserving 16-byte
-/// alignment for `rkyv` (required for `u128` IPv6 ranges on 64-bit targets).
+
 const HEADER_LEN: usize = 16;
 
-/// Serializable rule-set payload stored verbatim in `.zrs` archives.
 #[derive(Debug, Clone, Default, Archive, Serialize, Deserialize)]
 pub struct RuleSetData {
-    /// Sorted, merged non-overlapping IPv4 `[start, end]` inclusive ranges.
     pub v4_ranges: Vec<(u32, u32)>,
-    /// Sorted, merged non-overlapping IPv6 `[start, end]` inclusive ranges.
+
     pub v6_ranges: Vec<(u128, u128)>,
-    /// Sorted lowercase exact domain names.
+
     pub exact_domains: Vec<String>,
-    /// Sorted lowercase domain suffixes (matched on exact or label-boundary suffix).
+
     pub suffix_domains: Vec<String>,
-    /// Lowercase substring keywords.
+
     pub keywords: Vec<String>,
 }
 
-/// Summary statistics returned by [`compile_to_zrs_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompileSummary {
     pub v4_ranges: usize,
@@ -47,7 +37,6 @@ pub struct CompileSummary {
     pub bytes_written: usize,
 }
 
-/// Builder collecting raw CIDRs, domains, suffixes, and keywords before compiling into `.zrs`.
 #[derive(Debug, Default)]
 pub struct RuleSetCompiler {
     v4_raw: Vec<(u32, u32)>,
@@ -58,12 +47,10 @@ pub struct RuleSetCompiler {
 }
 
 impl RuleSetCompiler {
-    /// Creates an empty rule-set compiler.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Adds an IPv4 or IPv6 CIDR block.
     pub fn add_cidr(&mut self, net: IpNet) {
         match net {
             IpNet::V4(v4) => {
@@ -77,7 +64,6 @@ impl RuleSetCompiler {
         }
     }
 
-    /// Adds an exact domain match rule.
     pub fn add_exact_domain(&mut self, domain: &str) {
         let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if !clean.is_empty() {
@@ -85,7 +71,6 @@ impl RuleSetCompiler {
         }
     }
 
-    /// Adds a domain suffix match rule (matches `suffix` itself and `*.suffix`).
     pub fn add_suffix_domain(&mut self, suffix: &str) {
         let clean = suffix
             .trim()
@@ -97,7 +82,6 @@ impl RuleSetCompiler {
         }
     }
 
-    /// Adds a domain substring keyword rule.
     pub fn add_keyword(&mut self, keyword: &str) {
         let clean = keyword.trim().to_ascii_lowercase();
         if !clean.is_empty() {
@@ -105,15 +89,13 @@ impl RuleSetCompiler {
         }
     }
 
-    /// Parses a plain-text or Clash/Mihomo CSV rule list (`DOMAIN,`, `DOMAIN-SUFFIX,`,
-    /// `DOMAIN-KEYWORD,`, `IP-CIDR,`, `IP-CIDR6,`, `full:`, `domain:`, `suffix:`, `keyword:`, CIDRs, or bare domains).
     pub fn parse_text_list(&mut self, content: &str) {
         for raw_line in content.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            // Clash / Mihomo CSV rule-provider format: `TYPE,value[,no-resolve]`
+
             if let Some((kind, rest)) = line.split_once(',') {
                 let value = rest.split(',').next().unwrap_or("").trim();
                 match kind.trim().to_ascii_uppercase().as_str() {
@@ -165,7 +147,6 @@ impl RuleSetCompiler {
         }
     }
 
-    /// Parses a `sing-box` JSON rule-set source file (`{"version": ..., "rules": [...]}`).
     pub fn parse_singbox_json(&mut self, content: &str) -> Result<()> {
         #[derive(serde::Deserialize)]
         struct SingBoxRuleSet {
@@ -204,9 +185,6 @@ impl RuleSetCompiler {
         Ok(())
     }
 
-    /// Parses a native Xray/V2Ray `geosite.dat` protobuf binary archive, optionally
-    /// filtering by `category` (e.g., `Some("ir")`, `Some("cn")`, `Some("ads")`).
-    /// Returns the number of domain rules imported.
     pub fn parse_v2ray_geosite_dat(
         &mut self,
         bytes: &[u8],
@@ -281,9 +259,6 @@ impl RuleSetCompiler {
         Ok(added)
     }
 
-    /// Parses a native Xray/V2Ray `geoip.dat` protobuf binary archive, optionally
-    /// filtering by `country_code` (e.g., `Some("ir")`, `Some("cn")`, `Some("private")`).
-    /// Returns the number of CIDR ranges imported.
     pub fn parse_v2ray_geoip_dat(
         &mut self,
         bytes: &[u8],
@@ -344,8 +319,6 @@ impl RuleSetCompiler {
         Ok(added)
     }
 
-    /// Parses a native sing-box `.srs` binary rule-set header + uncompressed rule payload
-    /// (`magic = "SRS"`, version 1..=3, extracting exact domains, suffixes, keywords, and CIDRs).
     pub fn parse_singbox_srs(&mut self, bytes: &[u8]) -> Result<usize> {
         if bytes.len() < 4 || &bytes[..3] != b"SRS" {
             return Err(ZurvanError::Protocol(
@@ -358,8 +331,7 @@ impl RuleSetCompiler {
                 "unsupported sing-box .srs version: {version}"
             )));
         }
-        // Payload begins at byte 4; for uncompressed/plain rule records parse tagged items:
-        // item tag: 0x01 = exact domain, 0x02 = suffix, 0x03 = keyword, 0x04 = IPv4 CIDR, 0x05 = IPv6 CIDR.
+
         let mut pos = 4_usize;
         let mut count = 0_usize;
         while pos < bytes.len() {
@@ -416,7 +388,6 @@ impl RuleSetCompiler {
         Ok(count)
     }
 
-    /// Finalizes, sorts, deduplicates, and merges overlapping CIDR ranges into [`RuleSetData`].
     pub fn finish(mut self) -> RuleSetData {
         self.exact_domains.sort_unstable();
         self.exact_domains.dedup();
@@ -435,7 +406,6 @@ impl RuleSetCompiler {
     }
 }
 
-/// Serializes `data` into a validated `.zrs` binary buffer.
 pub fn encode_zrs(data: &RuleSetData) -> Result<Vec<u8>> {
     let payload = rkyv::to_bytes::<RancorError>(data)
         .map_err(|err| ZurvanError::Other(format!("rkyv serialize failed: {err}")))?;
@@ -443,12 +413,11 @@ pub fn encode_zrs(data: &RuleSetData) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&ZRS_MAGIC);
     out.extend_from_slice(&ZRS_VERSION.to_le_bytes());
-    out.extend_from_slice(&[0_u8; 8]); // Reserved for future flags/checksum, keeps 16-byte alignment
+    out.extend_from_slice(&[0_u8; 8]);
     out.extend_from_slice(&payload);
     Ok(out)
 }
 
-/// Compiles `data` and writes a `.zrs` binary archive to `output_path`.
 pub fn compile_to_zrs_file(
     data: &RuleSetData,
     output_path: impl AsRef<Path>,
@@ -468,7 +437,6 @@ pub fn compile_to_zrs_file(
     })
 }
 
-/// Memory-mapped, zero-deserialization `.zrs` rule-set validated by `bytecheck`.
 pub struct MmapRuleSet {
     mmap: Mmap,
 }
@@ -487,12 +455,9 @@ impl std::fmt::Debug for MmapRuleSet {
 }
 
 impl MmapRuleSet {
-    /// Opens and memory-maps a `.zrs` file, validating header magic, version, and full
-    /// `rkyv`/`bytecheck` layout integrity before returning.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let file = File::open(path)?;
-        // SAFETY: The `.zrs` file is treated as an immutable compiled rule-set artifact.
-        // We validate the entire archive with `rkyv::access` (`bytecheck`) immediately after mapping.
+
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
 
@@ -513,7 +478,6 @@ impl MmapRuleSet {
             )));
         }
 
-        // Full bytecheck validation of the archived payload.
         let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&mmap[HEADER_LEN..])
             .map_err(|err| ZurvanError::Protocol(format!(".zrs bytecheck failed: {err}")))?;
 
@@ -522,19 +486,12 @@ impl MmapRuleSet {
 
     #[inline]
     fn archived(&self) -> &ArchivedRuleSetData {
-        // Already validated at `open()`; `access_unchecked` avoids re-validating on hot path.
-        // Note: `rkyv::access` is O(N) over the archive, whereas our open() already proved validity,
-        // and we use `access`? Wait: we keep zero `unsafe` on hot path by checking or using a safe
-        // cached check? `rkyv::access_unchecked` is unsafe, so let's document the invariant cleanly!
-        // SAFETY: `MmapRuleSet::open` validated `&self.mmap[HEADER_LEN..]` with `rkyv::access`
-        // (`bytecheck`) and the mapping is immutable for the lifetime of `Self`.
         #[allow(unsafe_code)]
         unsafe {
             rkyv::access_unchecked::<ArchivedRuleSetData>(&self.mmap[HEADER_LEN..])
         }
     }
 
-    /// Zero-copy O(log N) IP lookup directly against the memory-mapped CIDR range table.
     #[inline]
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
         let data = self.archived();
@@ -544,12 +501,10 @@ impl MmapRuleSet {
         }
     }
 
-    /// Zero-copy O(labels * log N) exact + suffix + keyword domain lookup directly on `mmap`.
     pub fn matches_domain(&self, domain: &str) -> bool {
         let data = self.archived();
         let clean = domain.trim_end_matches('.');
 
-        // Fast stack-allocated ASCII lowercase normalization for typical hostnames (<= 255 bytes).
         let mut stack_buf = [0_u8; 256];
         let normalized: &str = if clean.len() <= stack_buf.len() {
             for (dst, &src) in stack_buf.iter_mut().zip(clean.as_bytes()) {
@@ -659,10 +614,6 @@ fn merge_u128_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
     }
     merged
 }
-
-// ---------------------------------------------------------------------------
-// Minimal zero-dependency protobuf wire decoder for Xray geosite.dat / geoip.dat
-// ---------------------------------------------------------------------------
 
 fn pb_read_varint(data: &[u8], mut pos: usize) -> Result<(u64, usize)> {
     let mut val = 0_u64;
@@ -800,29 +751,26 @@ mod dat_srs_tests {
 
     #[test]
     fn parses_native_v2ray_geosite_geoip_dat_and_singbox_srs() {
-        // Build a synthetic geosite.dat with category "ir" -> suffix "digikala.com" + exact "aparat.com"
-        let mut d1 = vec![0x08, 0x02]; // type = RootDomain (2)
+        let mut d1 = vec![0x08, 0x02];
         d1.extend_from_slice(&pb_len_field(2, b"digikala.com"));
-        let mut d2 = vec![0x08, 0x03]; // type = Full (3)
+        let mut d2 = vec![0x08, 0x03];
         d2.extend_from_slice(&pb_len_field(2, b"aparat.com"));
         let mut gs_entry = pb_len_field(1, b"IR");
         gs_entry.extend_from_slice(&pb_len_field(2, &d1));
         gs_entry.extend_from_slice(&pb_len_field(2, &d2));
         let geosite_dat = pb_len_field(1, &gs_entry);
 
-        // Build a synthetic geoip.dat with country "IR" -> 5.160.0.0/16
         let mut cidr_msg = pb_len_field(1, &[5, 160, 0, 0]);
-        cidr_msg.extend_from_slice(&[0x10, 16]); // field 2 varint 16
+        cidr_msg.extend_from_slice(&[0x10, 16]);
         let mut geoip_entry = pb_len_field(1, b"IR");
         geoip_entry.extend_from_slice(&pb_len_field(2, &cidr_msg));
         let geoip_dat = pb_len_field(1, &geoip_entry);
 
-        // Build a synthetic sing-box .srs v1 payload
         let mut srs = b"SRS\x01".to_vec();
-        srs.push(0x02); // suffix
+        srs.push(0x02);
         srs.extend_from_slice(&(11_u16).to_be_bytes());
         srs.extend_from_slice(b"example.org");
-        srs.push(0x04); // IPv4 CIDR
+        srs.push(0x04);
         srs.extend_from_slice(&[10, 0, 0, 0, 8]);
 
         let mut c = RuleSetCompiler::new();

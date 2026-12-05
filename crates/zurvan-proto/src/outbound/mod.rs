@@ -1,5 +1,3 @@
-//! Outbound protocol implementations (`direct`, `block`, and future proxy outbounds).
-
 pub mod block;
 pub mod direct;
 

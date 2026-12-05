@@ -1,6 +1,3 @@
-//! Zero-allocation pooled bidirectional relay with adaptive slab sizing,
-//! strict half-close (`SHUT_WR`) propagation, atomic telemetry, and kernel `splice(2)` hooks.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,22 +12,20 @@ use crate::pool::{PooledBuf, SizeClass};
 use crate::session::TrafficCounters;
 use crate::traits::{BoxFuture, ProxyStream};
 
-/// Tuning parameters for [`copy_bidirectional_pooled`].
 #[derive(Debug, Clone, Copy)]
 pub struct RelayConfig {
-    /// Starting slab size for newly accepted connections (low idle RAM).
     pub initial_class: SizeClass,
-    /// Maximum slab size for high-throughput bulk flows.
+
     pub max_class: SizeClass,
-    /// Number of consecutive near-full reads before stepping up to the next slab class.
+
     pub scale_up_streak: u8,
-    /// Duration of inactivity before shrinking an elevated slab back down to `initial_class`.
+
     pub idle_shrink_after: Duration,
-    /// Hard inactivity timeout closing stalled connections.
+
     pub idle_timeout: Duration,
-    /// Maximum time to wait for the peer direction after one side sends EOF (`SHUT_WR`).
+
     pub half_close_timeout: Duration,
-    /// Enables attempting a fast-path upgrade (such as Linux `splice(2)`) when both streams qualify.
+
     pub allow_fast_path: bool,
 }
 
@@ -48,7 +43,6 @@ impl Default for RelayConfig {
     }
 }
 
-/// Summary statistics returned when a bidirectional relay completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayStats {
     pub a_to_b: u64,
@@ -56,13 +50,7 @@ pub struct RelayStats {
     pub used_fast_path: bool,
 }
 
-/// Fast-path relay hook allowing eligible raw TCP / kTLS streams to bypass userspace copying
-/// (for example via Linux `splice(2)`).
 pub trait FastPathHook: Send + Sync {
-    /// Attempts to relay between `a` and `b` using a kernel fast path.
-    ///
-    /// Returning `Ok(Some((a_to_b, b_to_a)))` indicates the fast path ran to completion.
-    /// Returning `Ok(None)` falls back transparently to [`copy_bidirectional_pooled`].
     fn try_relay<'a, A, B>(
         &'a self,
         a: &'a mut A,
@@ -75,7 +63,6 @@ pub trait FastPathHook: Send + Sync {
         B: ProxyStream;
 }
 
-/// Default no-op fast-path hook that always delegates to pooled userspace copying.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopFastPath;
 
@@ -95,8 +82,6 @@ impl FastPathHook for NoopFastPath {
     }
 }
 
-/// Relays data bidirectionally between `a` and `b` using adaptive pooled `BytesMut` slabs,
-/// zero per-iteration heap allocations, strict `SHUT_WR` half-close propagation, and atomic counters.
 pub async fn copy_bidirectional_pooled<A, B>(
     a: &mut A,
     b: &mut B,
@@ -111,8 +96,6 @@ where
     copy_bidirectional_with_hook(a, b, counters, cancel, config, &NoopFastPath).await
 }
 
-/// Relays data bidirectionally between `a` and `b`, first attempting `fast_path` if both streams
-/// advertise splice eligibility and `config.allow_fast_path` is enabled.
 pub async fn copy_bidirectional_with_hook<A, B, H>(
     a: &mut A,
     b: &mut B,
@@ -146,7 +129,6 @@ where
     let mut a_to_b = HalfRelay::new(config, now);
     let mut b_to_a = HalfRelay::new(config, now);
 
-    // Stack-pin both timers so the entire bidirectional relay performs zero heap allocations.
     let idle_sleep = tokio::time::sleep_until(now + config.idle_timeout);
     tokio::pin!(idle_sleep);
     let half_close_sleep = tokio::time::sleep_until(now + config.idle_timeout);
@@ -187,7 +169,6 @@ where
             }));
         }
 
-        // Arm half-close deadline once exactly one direction has sent SHUT_WR.
         if (a_to_b.is_done() ^ b_to_a.is_done()) && !half_close_armed {
             half_close_armed = true;
             half_close_sleep
@@ -205,7 +186,7 @@ where
         if made_progress {
             let new_deadline = Instant::now() + config.idle_timeout;
             idle_sleep.as_mut().reset(new_deadline);
-            // Re-register waker on reset timer.
+
             let _ = idle_sleep.as_mut().poll(cx);
         } else if idle_sleep.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(ZurvanError::Timeout {
@@ -270,7 +251,7 @@ impl HalfRelay {
         if self.buf.is_none() {
             self.buf = Some(PooledBuf::acquire(self.class));
         }
-        // Safe because we just ensured `self.buf` is `Some`.
+
         self.buf
             .get_or_insert_with(|| PooledBuf::acquire(self.class))
     }
@@ -304,7 +285,6 @@ impl HalfRelay {
             && let Some(existing) = &self.buf
             && existing.size_class() != self.class
         {
-            // Return old slab to its bucket; new class is acquired lazily on next read.
             self.buf = None;
         }
     }
@@ -326,21 +306,17 @@ impl HalfRelay {
         loop {
             match self.state {
                 HalfState::Done => return Poll::Ready(Ok(self.progressed_since_poll)),
-                HalfState::ShuttingDown => {
-                    match Pin::new(&mut *writer).poll_shutdown(cx) {
-                        Poll::Ready(Ok(())) => {
-                            // Immediately return slab to pool upon half-close.
-                            self.buf = None;
-                            self.state = HalfState::Done;
-                            self.progressed_since_poll = true;
-                            return Poll::Ready(Ok(true));
-                        }
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(ZurvanError::Io(err))),
-                        Poll::Pending => return Poll::Pending,
+                HalfState::ShuttingDown => match Pin::new(&mut *writer).poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.buf = None;
+                        self.state = HalfState::Done;
+                        self.progressed_since_poll = true;
+                        return Poll::Ready(Ok(true));
                     }
-                }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(ZurvanError::Io(err))),
+                    Poll::Pending => return Poll::Pending,
+                },
                 HalfState::Active => {
-                    // First drain any buffered bytes to the writer.
                     while self.pos < self.cap {
                         let Some(slab) = self.buf.as_ref() else {
                             self.pos = 0;
@@ -371,19 +347,16 @@ impl HalfRelay {
                         }
                     }
 
-                    // Buffer completely drained — swap slab class if adaptive heuristics changed it.
                     self.pos = 0;
                     self.cap = 0;
                     self.maybe_resize_slab();
 
-                    // Read next chunk directly into the pooled slab with zero allocation.
                     let slab = self.ensure_buf();
                     let mut read_buf = ReadBuf::new(slab.as_mut_slice());
                     match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
                         Poll::Ready(Ok(())) => {
                             let n = read_buf.filled().len();
                             if n == 0 {
-                                // EOF reached: flush writer if needed and propagate SHUT_WR.
                                 self.state = HalfState::ShuttingDown;
                                 self.progressed_since_poll = true;
                             } else {
@@ -395,8 +368,6 @@ impl HalfRelay {
                         }
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(ZurvanError::Io(err))),
                         Poll::Pending => {
-                            // Flush writer once we hit WouldBlock on reader so small interactive
-                            // frames are pushed immediately.
                             if self.progressed_since_poll {
                                 match Pin::new(&mut *writer).poll_flush(cx) {
                                     Poll::Ready(Ok(())) | Poll::Pending => {}

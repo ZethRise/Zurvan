@@ -1,6 +1,3 @@
-//! ShadowTLS v3 client outbound (TLS 1.3 camouflage handshake + HMAC-verified
-//! TLS Application Data record framing compatible with sing-box / shadow-tls v3).
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -22,7 +19,6 @@ const TLS_RECORD_VERSION: [u8; 2] = [0x03, 0x03];
 const SHADOWTLS_HMAC_LEN: usize = 4;
 const SHADOWTLS_MAX_PAYLOAD: usize = 16_384 - SHADOWTLS_HMAC_LEN;
 
-/// Configuration for a [`ShadowTlsOutbound`] (v3).
 #[derive(Debug, Clone)]
 pub struct ShadowTlsOutboundConfig {
     pub tag: String,
@@ -34,14 +30,12 @@ pub struct ShadowTlsOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-/// ShadowTLS v3 HMAC-SHA1 record tag generator/verifier (`4`-byte truncated tag).
 #[derive(Debug, Clone)]
 pub struct ShadowTlsHmac {
     key: Vec<u8>,
 }
 
 impl ShadowTlsHmac {
-    /// Derive a ShadowTLS v3 HMAC key from `password` and `salt` (e.g. TLS server random).
     pub fn new(password: &str, salt: &[u8]) -> Self {
         let mut key = Vec::with_capacity(password.len() + salt.len());
         key.extend_from_slice(password.as_bytes());
@@ -49,7 +43,6 @@ impl ShadowTlsHmac {
         Self { key }
     }
 
-    /// Compute the 4-byte ShadowTLS v3 authentication digest for `payload`.
     pub fn digest(&self, payload: &[u8]) -> Result<[u8; SHADOWTLS_HMAC_LEN]> {
         type HmacSha1 = Hmac<Sha1>;
         let mut mac = HmacSha1::new_from_slice(&self.key)
@@ -61,7 +54,6 @@ impl ShadowTlsHmac {
         Ok(tag)
     }
 
-    /// Encode `payload` as a ShadowTLS v3 TLS Application Data record (`0x17 0x03 0x03 <len> <4B tag><payload>`).
     pub fn encode_record(&self, payload: &[u8]) -> Result<Vec<u8>> {
         let tag = self.digest(payload)?;
         let body_len = u16::try_from(SHADOWTLS_HMAC_LEN + payload.len())
@@ -75,7 +67,6 @@ impl ShadowTlsHmac {
         Ok(out)
     }
 
-    /// Verify and strip the 4-byte ShadowTLS v3 tag from a TLS Application Data record body.
     pub fn verify_record_body<'a>(&self, body: &'a [u8]) -> Result<&'a [u8]> {
         if body.len() < SHADOWTLS_HMAC_LEN {
             return Err(ZurvanError::Protocol(
@@ -93,7 +84,6 @@ impl ShadowTlsHmac {
     }
 }
 
-/// Framed ShadowTLS v3 application-data stream wrapping an underlying TCP/TLS connection.
 #[derive(Debug)]
 pub struct ShadowTlsStream<S> {
     inner: S,
@@ -112,7 +102,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ShadowTlsStream<S> {
         }
     }
 
-    /// Read and authenticate one ShadowTLS v3 TLS Application Data record.
     pub async fn read_record(&mut self) -> Result<Vec<u8>> {
         let mut hdr = [0_u8; 5];
         self.inner
@@ -135,7 +124,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ShadowTlsStream<S> {
         Ok(payload.to_vec())
     }
 
-    /// Write `data` as a ShadowTLS v3 TLS Application Data record.
     pub async fn write_record(&mut self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(SHADOWTLS_MAX_PAYLOAD) {
             let rec = self.hmac.encode_record(chunk)?;
@@ -216,7 +204,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream for ShadowTlsStream<S> {}
 
-/// Live ShadowTLS v3 client outbound.
 #[derive(Debug)]
 pub struct ShadowTlsOutbound {
     config: ShadowTlsOutboundConfig,

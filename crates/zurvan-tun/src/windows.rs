@@ -1,10 +1,3 @@
-//! Native Windows TUN device backed by Wintun (`wintun.dll`, 4 MiB ring session)
-//! with deterministic adapter GUID, upfront Administrator privilege check, and
-//! event-driven async bridging into [`TunDevice`].
-//!
-//! All `unsafe` FFI calls are isolated to this module and documented with explicit
-//! `// SAFETY:` invariants.
-
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,9 +27,8 @@ use zurvan_common::{Result, ZurvanError};
 
 use crate::device::{TunConfig, TunDevice, validate_tun_config};
 
-/// 4 MiB Wintun ring buffer capacity for high-throughput, low-drop packet I/O.
 const WINTUN_RING_CAPACITY: u32 = 0x0040_0000;
-/// Bounded channel capacity between the Wintun OS reader thread and the async TUN stack.
+
 const RX_CHANNEL_CAPACITY: usize = 4096;
 
 type WintunAdapterHandle = *mut c_void;
@@ -68,8 +60,6 @@ struct WintunApi {
     send_packet: FnSendPacket,
 }
 
-// SAFETY: `WintunApi` holds immutable DLL module + function pointers valid until `FreeLibrary`
-// runs in `Drop` after the reader thread has joined and all sessions/adapters are closed.
 #[allow(unsafe_code)]
 unsafe impl Send for WintunApi {}
 #[allow(unsafe_code)]
@@ -78,8 +68,6 @@ unsafe impl Sync for WintunApi {}
 impl Drop for WintunApi {
     fn drop(&mut self) {
         if !self.module.is_null() {
-            // SAFETY: `self.module` was returned by `LoadLibraryW` and is freed once after
-            // all Wintun session/adapter handles have been closed.
             #[allow(unsafe_code)]
             unsafe {
                 let _ = FreeLibrary(self.module);
@@ -90,7 +78,6 @@ impl Drop for WintunApi {
 
 impl WintunApi {
     fn load() -> Result<(Self, PathBuf)> {
-        // 1. Search explicit absolute paths first (never CWD — prevents DLL hijacking under Admin/UAC).
         for path in wintun_search_paths() {
             if !path.is_file() {
                 continue;
@@ -101,14 +88,13 @@ impl WintunApi {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            // SAFETY: `wide` is a NUL-terminated UTF-16 absolute file path verified to exist.
+
             #[allow(unsafe_code)]
             let module = unsafe { LoadLibraryW(wide.as_ptr()) };
             if !module.is_null() {
                 match Self::bind_symbols(module) {
                     Ok(api) => return Ok((api, path)),
                     Err(err) => {
-                        // SAFETY: Free module if symbol resolution failed.
                         #[allow(unsafe_code)]
                         unsafe {
                             let _ = FreeLibrary(module);
@@ -117,19 +103,17 @@ impl WintunApi {
                     }
                 }
             }
-            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+
             #[allow(unsafe_code)]
             let err = unsafe { GetLastError() };
             debug!(path = %path.display(), win32_err = err, "failed to load candidate wintun.dll");
         }
 
-        // 2. Final fallback: load strictly from Windows System32 (LOAD_LIBRARY_SEARCH_SYSTEM32)
-        //    so an untrusted `wintun.dll` in the current working directory can NEVER be hijacked.
         let sys_wide: Vec<u16> = "wintun.dll"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `sys_wide` is NUL-terminated UTF-16; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts search to System32.
+
         #[allow(unsafe_code)]
         let module = unsafe {
             LoadLibraryExW(
@@ -142,7 +126,6 @@ impl WintunApi {
             match Self::bind_symbols(module) {
                 Ok(api) => return Ok((api, PathBuf::from("System32\\wintun.dll"))),
                 Err(err) => {
-                    // SAFETY: Free module if symbol resolution failed.
                     #[allow(unsafe_code)]
                     unsafe {
                         let _ = FreeLibrary(module);
@@ -151,7 +134,7 @@ impl WintunApi {
                 }
             }
         }
-        // SAFETY: `GetLastError` reads thread-local Win32 error state.
+
         #[allow(unsafe_code)]
         let last_err = unsafe { GetLastError() };
 
@@ -164,12 +147,12 @@ impl WintunApi {
         macro_rules! load_sym {
             ($name:literal, $ty:ty) => {{
                 let c_name = concat!($name, "\0");
-                // SAFETY: `module` is a valid loaded DLL handle and `c_name` is NUL-terminated ASCII.
+
                 #[allow(unsafe_code)]
                 let sym = unsafe { GetProcAddress(module, c_name.as_ptr()) }.ok_or_else(|| {
                     ZurvanError::Other(format!("wintun.dll is missing required symbol '{}'", $name))
                 })?;
-                // SAFETY: `sym` has the exact C ABI signature documented by Wintun.
+
                 #[allow(unsafe_code)]
                 unsafe {
                     std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(sym)
@@ -193,9 +176,6 @@ impl WintunApi {
     }
 }
 
-/// Returns candidate paths where `wintun.dll` is searched in priority order:
-/// 1. Alongside the running `zurvan.exe`
-/// 2. `%LOCALAPPDATA%\Zurvan\wintun.dll`
 fn wintun_search_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -215,19 +195,18 @@ fn wintun_search_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Locate an installed `wintun.dll` on the host (for diagnostics / `zurvan doctor`).
 pub fn find_wintun_dll() -> Option<PathBuf> {
     for path in wintun_search_paths() {
         if path.is_file() {
             return Some(path);
         }
     }
-    // Check if `wintun.dll` is installed in Windows System32 (never CWD to prevent DLL hijacking).
+
     let wide: Vec<u16> = "wintun.dll"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `wide` is NUL-terminated UTF-16; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts search to System32.
+
     #[allow(unsafe_code)]
     let module = unsafe {
         LoadLibraryExW(
@@ -237,7 +216,6 @@ pub fn find_wintun_dll() -> Option<PathBuf> {
         )
     };
     if !module.is_null() {
-        // SAFETY: Balance `LoadLibraryExW` with `FreeLibrary`.
         #[allow(unsafe_code)]
         unsafe {
             let _ = FreeLibrary(module);
@@ -247,10 +225,9 @@ pub fn find_wintun_dll() -> Option<PathBuf> {
     None
 }
 
-/// Returns `true` if the current Windows process is running with Administrator elevation.
 pub fn is_elevated() -> bool {
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is a valid out-pointer.
+
     #[allow(unsafe_code)]
     let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
     if opened == 0 || token.is_null() {
@@ -260,7 +237,7 @@ pub fn is_elevated() -> bool {
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut ret_len: u32 = 0;
     let size = u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(4);
-    // SAFETY: `token` is valid and `elevation` matches `size`.
+
     #[allow(unsafe_code)]
     let ok = unsafe {
         let res = GetTokenInformation(
@@ -276,8 +253,6 @@ pub fn is_elevated() -> bool {
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
-/// Derive a deterministic Win32 `GUID` from the adapter name so Windows reuses the
-/// same Wintun adapter across restarts instead of creating "Zurvan 2 / Zurvan 3".
 fn deterministic_adapter_guid(name: &str) -> GUID {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
@@ -313,8 +288,6 @@ struct SharedWintun {
     shutdown_flag: AtomicBool,
 }
 
-// SAFETY: Wintun session receive (single reader thread) and send (`send_packet` guarded by
-// Wintun's internal ring lock / single-writer semantics) are safe to access across threads.
 #[allow(unsafe_code)]
 unsafe impl Send for SharedWintun {}
 #[allow(unsafe_code)]
@@ -323,7 +296,6 @@ unsafe impl Sync for SharedWintun {}
 impl Drop for SharedWintun {
     fn drop(&mut self) {
         if !self.session.is_null() {
-            // SAFETY: Reader thread has already joined before `SharedWintun` drops.
             #[allow(unsafe_code)]
             unsafe {
                 (self.api.end_session)(self.session);
@@ -331,7 +303,6 @@ impl Drop for SharedWintun {
             self.session = std::ptr::null_mut();
         }
         if !self.adapter.is_null() {
-            // SAFETY: Session is ended; close the adapter so it disappears immediately.
             #[allow(unsafe_code)]
             unsafe {
                 (self.api.close_adapter)(self.adapter);
@@ -339,7 +310,6 @@ impl Drop for SharedWintun {
             self.adapter = std::ptr::null_mut();
         }
         if !self.shutdown_event.is_null() && self.shutdown_event != INVALID_HANDLE_VALUE {
-            // SAFETY: `shutdown_event` was created by `CreateEventW`.
             #[allow(unsafe_code)]
             unsafe {
                 let _ = CloseHandle(self.shutdown_event);
@@ -349,7 +319,6 @@ impl Drop for SharedWintun {
     }
 }
 
-/// Live Windows Wintun TUN device implementing [`TunDevice`].
 pub struct WindowsTunDevice {
     name: String,
     mtu: u16,
@@ -373,7 +342,6 @@ impl std::fmt::Debug for WindowsTunDevice {
 }
 
 impl WindowsTunDevice {
-    /// Open and start a live Wintun adapter & 4 MiB ring session.
     #[allow(clippy::too_many_lines)]
     pub fn open(cfg: &TunConfig) -> Result<Self> {
         validate_tun_config(cfg)?;
@@ -396,13 +364,11 @@ impl WindowsTunDevice {
         let tunnel_type_w: Vec<u16> = "Zurvan".encode_utf16().chain(std::iter::once(0)).collect();
         let guid = deterministic_adapter_guid(&adapter_name);
 
-        // SAFETY: `name_w` and `tunnel_type_w` are NUL-terminated UTF-16; `guid` is a valid GUID.
         #[allow(unsafe_code)]
         let adapter = unsafe {
             (api.create_adapter)(name_w.as_ptr(), tunnel_type_w.as_ptr(), &raw const guid)
         };
         if adapter.is_null() {
-            // SAFETY: Thread-local Win32 error.
             #[allow(unsafe_code)]
             let err = unsafe { GetLastError() };
             return Err(ZurvanError::Other(format!(
@@ -411,7 +377,7 @@ impl WindowsTunDevice {
         }
 
         let mut luid: u64 = 0;
-        // SAFETY: `adapter` is valid and `luid` is a valid out-pointer.
+
         #[allow(unsafe_code)]
         unsafe {
             (api.get_adapter_luid)(adapter, &raw mut luid);
@@ -419,7 +385,7 @@ impl WindowsTunDevice {
 
         let mut if_index: u32 = 0;
         let net_luid = NET_LUID_LH { Value: luid };
-        // SAFETY: `net_luid` and `if_index` are valid stack values.
+
         #[allow(unsafe_code)]
         let resolved_idx = unsafe {
             if ConvertInterfaceLuidToIndex(&raw const net_luid, &raw mut if_index) == 0
@@ -431,11 +397,9 @@ impl WindowsTunDevice {
             }
         };
 
-        // SAFETY: `adapter` is valid; 4 MiB ring capacity is a power of two within Wintun's limits.
         #[allow(unsafe_code)]
         let session = unsafe { (api.start_session)(adapter, WINTUN_RING_CAPACITY) };
         if session.is_null() {
-            // SAFETY: Clean up adapter on session start failure.
             #[allow(unsafe_code)]
             let err = unsafe {
                 let e = GetLastError();
@@ -447,12 +411,9 @@ impl WindowsTunDevice {
             )));
         }
 
-        // Manual-reset event to wake the reader thread immediately on shutdown.
-        // SAFETY: All null pointers + manual_reset=1 + initial_state=0 are valid Win32 args.
         #[allow(unsafe_code)]
         let shutdown_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if shutdown_event.is_null() {
-            // SAFETY: Clean up session and adapter.
             #[allow(unsafe_code)]
             unsafe {
                 (api.end_session)(session);
@@ -500,35 +461,30 @@ impl WindowsTunDevice {
         })
     }
 
-    /// Raw 64-bit `NET_LUID` of the Wintun adapter (used for IP Helper address/route/DNS setup).
     pub const fn adapter_luid(&self) -> u64 {
         self.luid
     }
 
-    /// Resolved Windows interface index (`if_index`), if available.
     pub const fn interface_index(&self) -> Option<u32> {
         self.if_index
     }
 }
 
 fn wintun_reader_loop(shared: &SharedWintun, tx: &mpsc::Sender<Bytes>, adapter_name: &str) {
-    // SAFETY: `shared.session` is live for the entire lifetime of the reader thread.
     #[allow(unsafe_code)]
     let read_event = unsafe { (shared.api.get_read_wait_event)(shared.session) };
     let wait_handles = [read_event, shared.shutdown_event];
 
     while !shared.shutdown_flag.load(Ordering::Acquire) {
-        // Drain all currently queued packets in a tight loop before waiting.
         loop {
             if shared.shutdown_flag.load(Ordering::Acquire) {
                 return;
             }
             let mut pkt_size: u32 = 0;
-            // SAFETY: `shared.session` is live and `pkt_size` is a valid out-pointer.
+
             #[allow(unsafe_code)]
             let pkt_ptr = unsafe { (shared.api.receive_packet)(shared.session, &raw mut pkt_size) };
             if pkt_ptr.is_null() {
-                // SAFETY: Check if ring is simply empty (`ERROR_NO_MORE_ITEMS`).
                 #[allow(unsafe_code)]
                 let err = unsafe { GetLastError() };
                 if err != ERROR_NO_MORE_ITEMS && !shared.shutdown_flag.load(Ordering::Acquire) {
@@ -537,7 +493,6 @@ fn wintun_reader_loop(shared: &SharedWintun, tx: &mpsc::Sender<Bytes>, adapter_n
                 break;
             }
 
-            // SAFETY: `pkt_ptr` is valid for `pkt_size` bytes until `WintunReleaseReceivePacket`.
             #[allow(unsafe_code)]
             let packet = unsafe {
                 let slice = std::slice::from_raw_parts(pkt_ptr, pkt_size as usize);
@@ -549,7 +504,6 @@ fn wintun_reader_loop(shared: &SharedWintun, tx: &mpsc::Sender<Bytes>, adapter_n
             match tx.try_send(packet) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Tail-drop under overload instead of blocking the reader thread (prevents shutdown deadlock).
                     debug!(adapter = %adapter_name, "Wintun RX queue full; dropping packet");
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -559,12 +513,9 @@ fn wintun_reader_loop(shared: &SharedWintun, tx: &mpsc::Sender<Bytes>, adapter_n
             }
         }
 
-        // Sleep with zero CPU until either a new packet arrives or shutdown is signalled.
-        // SAFETY: `wait_handles` contains 2 valid Win32 event handles.
         #[allow(unsafe_code)]
         let wait_res = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
         if wait_res == WAIT_OBJECT_0 + 1 {
-            // Shutdown event signalled.
             return;
         }
     }
@@ -573,7 +524,7 @@ fn wintun_reader_loop(shared: &SharedWintun, tx: &mpsc::Sender<Bytes>, adapter_n
 impl Drop for WindowsTunDevice {
     fn drop(&mut self) {
         self.shared.shutdown_flag.store(true, Ordering::Release);
-        // SAFETY: `shutdown_event` is a valid Win32 event handle owned by `SharedWintun`.
+
         #[allow(unsafe_code)]
         unsafe {
             let _ = SetEvent(self.shared.shutdown_event);
@@ -625,13 +576,11 @@ impl TunDevice for WindowsTunDevice {
                 .send_lock
                 .lock()
                 .map_err(|_| ZurvanError::Other("Wintun send lock poisoned".to_owned()))?;
-            // SAFETY: `session` is live; `WintunAllocateSendPacket` returns a writable buffer of
-            // `len` bytes owned by Wintun until `WintunSendPacket` is called.
+
             #[allow(unsafe_code)]
             unsafe {
                 let dst = (self.shared.api.allocate_send_packet)(self.shared.session, len);
                 if dst.is_null() {
-                    // Ring full: drop packet cleanly rather than stalling the TUN loop.
                     debug!(len, "Wintun send ring full; dropping egress packet");
                     return Ok(());
                 }

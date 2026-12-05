@@ -1,6 +1,3 @@
-//! Integration tests for System Proxy RAII lifecycle, TPROXY nftables/ip-rule guard,
-//! and end-to-end TUN L3->L4 TCP tunneling through `run_tun_device_loop`.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +40,6 @@ fn system_proxy_guard_applies_and_restores_gnome_and_kde() {
             assert!(!log.lock().unwrap().is_empty());
         }
 
-        // Guard dropped -> restore command(s) appended at the end.
         let cmds = log.lock().unwrap();
         let last = cmds.last().unwrap();
         match backend {
@@ -174,11 +170,9 @@ async fn tun_device_loop_relays_tcp_packets_to_live_upstream_echo() {
 
     let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 54321);
 
-    // 1. Client sends TCP SYN through TUN
     let syn = build_tcp_packet(client_addr, echo_addr, 100, 0, tcp_flags::SYN, 65535, &[]).unwrap();
     kernel_peer.tx.send(syn.freeze()).await.unwrap();
 
-    // Expect SYN-ACK back from TUN stack
     let syn_ack = kernel_peer.rx.recv().await.unwrap();
     let server_seq = match parse_ip_packet(&syn_ack).unwrap() {
         ParsedPacket::Tcp(v) => {
@@ -188,7 +182,6 @@ async fn tun_device_loop_relays_tcp_packets_to_live_upstream_echo() {
         ParsedPacket::Udp(_) | ParsedPacket::Icmp(_) => panic!("expected TCP SYN-ACK"),
     };
 
-    // 2. Client sends PSH+ACK payload through TUN -> reaches live TCP echo server
     let payload = b"hello-over-zurvan-tun";
     let psh = build_tcp_packet(
         client_addr,
@@ -202,7 +195,6 @@ async fn tun_device_loop_relays_tcp_packets_to_live_upstream_echo() {
     .unwrap();
     kernel_peer.tx.send(psh.freeze()).await.unwrap();
 
-    // Expect ACK and echoed payload packet back from TUN stack
     let mut echoed = Vec::new();
     for _ in 0..4 {
         let pkt = kernel_peer.rx.recv().await.unwrap();

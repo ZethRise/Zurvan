@@ -1,5 +1,3 @@
-//! gRPC (`gun` / HTTP/2) transport framing compatible with Xray-core & sing-box behind CDNs/Nginx.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -9,8 +7,6 @@ use http::{Request, Response};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 
-/// Encodes `payload` into a gRPC `gun` frame:
-/// `[0x00 (uncompressed)][msg_len_u32_be][0x0A (proto field 1)][varint(len)][payload]`.
 pub fn encode_grpc_gun_frame(payload: &[u8]) -> Bytes {
     let mut varint = [0_u8; 10];
     let vlen = encode_varint(payload.len() as u64, &mut varint);
@@ -25,7 +21,6 @@ pub fn encode_grpc_gun_frame(payload: &[u8]) -> Bytes {
     out.freeze()
 }
 
-/// Decodes one gRPC `gun` frame from `buf` if complete, advancing `buf` and returning payload bytes.
 pub fn decode_grpc_gun_frame(buf: &mut BytesMut) -> Result<Option<Bytes>> {
     if buf.len() < 5 {
         return Ok(None);
@@ -63,7 +58,6 @@ pub fn decode_grpc_gun_frame(buf: &mut BytesMut) -> Result<Option<Bytes>> {
     Ok(Some(Bytes::copy_from_slice(&proto[start..end])))
 }
 
-/// Bidirectional [`ProxyStream`] running gRPC `gun` framing over an HTTP/2 (`h2`) stream.
 #[derive(Debug)]
 pub struct GrpcH2Stream {
     send: h2::SendStream<Bytes>,
@@ -73,7 +67,6 @@ pub struct GrpcH2Stream {
 }
 
 impl GrpcH2Stream {
-    /// Opens a client-side gRPC `POST /<service_name>/Tun` stream over an existing `h2` connection.
     pub async fn connect<S: ProxyStream>(io: S, host: &str, service_name: &str) -> Result<Self> {
         let (mut client, conn) = h2::client::handshake(io)
             .await
@@ -111,7 +104,6 @@ impl GrpcH2Stream {
         })
     }
 
-    /// Accepts a single server-side gRPC `POST /<service_name>/Tun` stream on an `h2` connection.
     pub async fn accept_one<S: ProxyStream>(io: S) -> Result<(String, Self)> {
         let mut server = h2::server::handshake(io)
             .await
@@ -134,7 +126,6 @@ impl GrpcH2Stream {
             .send_response(resp, false)
             .map_err(|err| ZurvanError::Protocol(format!("h2 send_response: {err}")))?;
 
-        // Drive connection in background until streams finish.
         tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
 
         Ok((

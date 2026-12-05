@@ -1,5 +1,3 @@
-//! Direct outbound with Happy Eyeballs v2 TCP dialing and Full-Cone UDP NAT table.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +13,6 @@ use zurvan_net::{
     DnsResolver, HappyEyeballsConfig, HappyEyeballsDialer, UdpSocketFactory, UdpSocketOptions,
 };
 
-/// Configuration for [`DirectOutbound`].
 #[derive(Debug, Clone)]
 pub struct DirectOutboundConfig {
     pub tag: String,
@@ -39,8 +36,6 @@ struct UdpNatEntry {
     last_used_epoch_ms: AtomicU64,
 }
 
-/// Full-Cone UDP NAT table mapping each client source [`SocketAddr`] to a persistent
-/// outbound UDP socket, enabling unrestricted inbound replies from any remote peer.
 #[derive(Debug)]
 pub struct FullConeUdpTable {
     entries: DashMap<SocketAddr, Arc<UdpNatEntry>>,
@@ -50,7 +45,6 @@ pub struct FullConeUdpTable {
 }
 
 impl FullConeUdpTable {
-    /// Creates a new Full-Cone UDP NAT table.
     pub fn new(udp_options: UdpSocketOptions, idle_timeout: Duration) -> Self {
         Self {
             entries: DashMap::new(),
@@ -60,7 +54,6 @@ impl FullConeUdpTable {
         }
     }
 
-    /// Returns an existing persistent UDP socket for `client_src`, or binds a new one.
     pub fn get_or_bind(&self, client_src: SocketAddr, ipv6: bool) -> Result<Arc<UdpSocket>> {
         let now_ms = self.now_ms();
         if let Some(entry) = self.entries.get(&client_src) {
@@ -82,7 +75,6 @@ impl FullConeUdpTable {
         Ok(sock)
     }
 
-    /// Removes idle NAT entries that have exceeded `idle_timeout`, returning the count reaped.
     pub fn reap_idle(&self) -> usize {
         let now_ms = self.now_ms();
         let timeout_ms = u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -98,12 +90,10 @@ impl FullConeUdpTable {
         removed
     }
 
-    /// Number of active Full-Cone NAT entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if no NAT mappings are active.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -113,7 +103,6 @@ impl FullConeUdpTable {
     }
 }
 
-/// Direct outbound forwarding TCP via Happy Eyeballs v2 and UDP via Full-Cone NAT.
 #[derive(Debug)]
 pub struct DirectOutbound {
     tag: String,
@@ -122,7 +111,6 @@ pub struct DirectOutbound {
 }
 
 impl DirectOutbound {
-    /// Creates a new [`DirectOutbound`] using the system resolver.
     pub fn new(config: DirectOutboundConfig) -> Self {
         let udp_nat = Arc::new(FullConeUdpTable::new(
             config.happy_eyeballs.udp_options.clone(),
@@ -136,7 +124,6 @@ impl DirectOutbound {
         }
     }
 
-    /// Creates a new [`DirectOutbound`] backed by a custom [`DnsResolver`].
     pub fn with_resolver(config: DirectOutboundConfig, resolver: Arc<dyn DnsResolver>) -> Self {
         let udp_nat = Arc::new(FullConeUdpTable::new(
             config.happy_eyeballs.udp_options.clone(),
@@ -153,7 +140,6 @@ impl DirectOutbound {
         }
     }
 
-    /// Accesses the Full-Cone UDP NAT table for periodic reaping or diagnostics.
     pub fn udp_nat(&self) -> &Arc<FullConeUdpTable> {
         &self.udp_nat
     }
@@ -211,7 +197,6 @@ impl PacketConn for DirectPacketConn {
     }
 
     fn close(&self) -> BoxFuture<'_, Result<()>> {
-        // Full-Cone socket stays managed by FullConeUdpTable until idle timeout.
         Box::pin(async { Ok(()) })
     }
 }

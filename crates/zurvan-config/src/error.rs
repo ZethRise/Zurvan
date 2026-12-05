@@ -1,5 +1,3 @@
-//! Error types with line/column diagnostics and structured validation issues.
-
 use std::fmt;
 use std::path::PathBuf;
 
@@ -7,17 +5,14 @@ use thiserror::Error;
 
 use crate::loader::ConfigFormat;
 
-/// A single semantic or cross-reference validation failure in a configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
-    /// Logical path to the offending field (e.g., `route.rules[0].outbound`).
     pub field: String,
-    /// Human-readable description of what is invalid.
+
     pub message: String,
 }
 
 impl ValidationIssue {
-    /// Creates a new validation issue.
     pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             field: field.into(),
@@ -32,10 +27,8 @@ impl fmt::Display for ValidationIssue {
     }
 }
 
-/// Errors produced when loading, parsing, or validating a Zurvan configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    /// Failed to read configuration file from disk.
     #[error("failed to read config file '{}': {source}", path.display())]
     Io {
         path: PathBuf,
@@ -43,11 +36,9 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    /// Failed to determine config format from file extension or content.
     #[error("unsupported config format for '{}': {detail}", path.display())]
     UnsupportedFormat { path: PathBuf, detail: String },
 
-    /// Syntax or schema deserialization error with optional line and column coordinates.
     #[error("{}", format_parse_error(*format, *line, *column, message))]
     Parse {
         format: ConfigFormat,
@@ -56,7 +47,6 @@ pub enum ConfigError {
         message: String,
     },
 
-    /// One or more semantic cross-validation errors.
     #[error("configuration validation failed with {} error(s):\n{}", .0.len(), format_issues(.0))]
     Validation(Vec<ValidationIssue>),
 }

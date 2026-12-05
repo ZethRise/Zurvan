@@ -6,14 +6,12 @@ use std::process::Command;
 fn zurvan_version_and_check_cli_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_zurvan");
 
-    // 1. Check `zurvan version`
     let ver_out = Command::new(bin).arg("version").output().unwrap();
     assert!(ver_out.status.success());
     let ver_stdout = String::from_utf8(ver_out.stdout).unwrap();
     assert!(ver_stdout.contains("zurvan 0.1.0"));
     assert!(ver_stdout.contains("allocator: mimalloc"));
 
-    // 2. Check `zurvan check -c <valid.toml> --dump-redacted`
     let valid_file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
     std::fs::write(
         valid_file.path(),
@@ -53,7 +51,6 @@ final = "vless-out"
     assert!(!ok_stdout.contains("550e8400-e29b-41d4-a716-446655440000"));
     assert!(ok_stdout.contains("[REDACTED]"));
 
-    // 3. Check `zurvan check -c <invalid.toml>` fails cleanly with non-zero exit
     let invalid_file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
     std::fs::write(
         invalid_file.path(),
@@ -77,7 +74,6 @@ final = "missing-outbound"
     let err_stderr = String::from_utf8(err_out.stderr).unwrap();
     assert!(err_stderr.contains("missing-outbound"));
 
-    // 4. Check `zurvan compile-rules` compiles sing-box JSON into a valid mmap `.zrs` archive
     let rules_in = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
     let rules_out = tempfile::Builder::new().suffix(".zrs").tempfile().unwrap();
     std::fs::write(

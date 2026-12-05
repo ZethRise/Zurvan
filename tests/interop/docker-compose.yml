@@ -1,6 +1,3 @@
-# Reproducible Phase 36 Interoperability Lab
-# Usage: docker compose -f tests/interop/docker-compose.yml up --abort-on-container-exit
-
 services:
   zurvan-server:
     build:

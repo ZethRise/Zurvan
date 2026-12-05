@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Build Zurvan Android SDK (`libzurvan.so` across arm64-v8a, armeabi-v7a, x86_64)
-# using `cargo-ndk` and stage a ready-to-drop-in `dist/android/` bundle.
-#
-# Prerequisites:
-#   - Android NDK installed (ANDROID_NDK_HOME set)
-#   - cargo install cargo-ndk
-#   - rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 
 set -euo pipefail
 

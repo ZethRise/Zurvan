@@ -1,7 +1,3 @@
-//! High-throughput QUIC transport layer (`quinn` + `rustls`/`aws-lc-rs`), UDP GSO/GRO,
-//! pluggable congestion control (CUBIC, BBR, and loss-tolerant Hysteria 2 **Brutal** CC),
-//! and live connection migration.
-
 use std::any::Any;
 use std::io;
 use std::net::SocketAddr;
@@ -21,28 +17,26 @@ use zurvan_common::{ProxyStream, Result, ZurvanError};
 use zurvan_net::{UdpSocketFactory, UdpSocketOptions};
 use zurvan_tls::{SniCertResolver, pq_crypto_provider};
 
-/// Congestion control algorithm selection for QUIC endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuicCongestionControl {
     #[default]
     Bbr,
     Cubic,
-    /// Loss-tolerant Brutal pacing controller targeting `target_bps` bytes/sec.
+
     Brutal {
         target_bps: u64,
     },
 }
 
-/// Configuration for [`QuicTransportConfig`] (UDP buffers, GSO/GRO, MTU discovery, CC, idle timeout).
 #[derive(Debug, Clone)]
 pub struct QuicOptions {
     pub congestion: QuicCongestionControl,
     pub max_idle_timeout: Duration,
     pub keep_alive_interval: Option<Duration>,
-    /// UDP socket receive/send buffer sizes (up to 8–16 MiB for high-BDP links).
+
     pub udp_recv_buffer: usize,
     pub udp_send_buffer: usize,
-    /// Enable QUIC unreliable datagrams (required for Hysteria 2 & TUIC v5 native UDP).
+
     pub enable_datagrams: bool,
     pub alpn: Vec<Vec<u8>>,
 }
@@ -61,17 +55,14 @@ impl Default for QuicOptions {
     }
 }
 
-/// Loss-tolerant **Brutal** congestion controller factory for `quinn` (used by Hysteria 2).
 #[derive(Debug, Clone, Copy)]
 pub struct BrutalConfig {
-    /// Target sending rate in bytes per second.
     pub target_bps: u64,
-    /// Minimum ACK ratio floor (prevents runaway amplification above 5x under extreme loss).
+
     pub min_ack_rate: f64,
 }
 
 impl BrutalConfig {
-    /// Creates a new [`BrutalConfig`] targeting `mbps` megabits per second.
     pub const fn from_mbps(mbps: u64) -> Self {
         Self {
             target_bps: (mbps.saturating_mul(1_000_000)) / 8,
@@ -90,10 +81,6 @@ impl ControllerFactory for BrutalConfig {
     }
 }
 
-/// Active per-connection Hysteria 2 **Brutal** congestion controller.
-///
-/// Maintains a sliding ACK/loss ratio over recent packets and computes `cwnd = (target_bps / ack_rate) * rtt * 1.5`,
-/// keeping throughput near target bitrate even under 5–10% packet loss.
 #[derive(Debug, Clone)]
 pub struct BrutalController {
     target_bps: u64,
@@ -106,7 +93,6 @@ pub struct BrutalController {
 }
 
 impl BrutalController {
-    /// Creates a new [`BrutalController`].
     pub fn new(target_bps: u64, min_ack_rate: f64, current_mtu: u16) -> Self {
         let mtu = u64::from(current_mtu.max(1200));
         let initial_window = (mtu * 32).max(target_bps / 10);
@@ -126,11 +112,10 @@ impl BrutalController {
         let ack_rate = (self.acked_pkts as f64 / total as f64).clamp(self.min_ack_rate, 1.0);
         let effective_bps = (self.target_bps as f64) / ack_rate;
         let rtt_secs = self.rtt.as_secs_f64().max(0.005);
-        // 1.5x BDP window ensures pacing never starves while bounding queue bloat.
+
         let computed = (effective_bps * rtt_secs * 1.5) as u64;
         self.window = computed.max(self.mtu * 10);
 
-        // Decay counters periodically to adapt smoothly to changing link loss.
         if total > 2000 {
             self.acked_pkts /= 2;
             self.lost_pkts /= 2;
@@ -185,7 +170,6 @@ impl Controller for BrutalController {
     }
 }
 
-/// Builds a tuned `quinn::TransportConfig` with congestion control, PMTU discovery, and datagrams.
 pub fn build_transport_config(options: &QuicOptions) -> Result<Arc<TransportConfig>> {
     let mut cfg = TransportConfig::default();
     let idle = quinn::IdleTimeout::try_from(options.max_idle_timeout)
@@ -220,7 +204,6 @@ pub fn build_transport_config(options: &QuicOptions) -> Result<Arc<TransportConf
     Ok(Arc::new(cfg))
 }
 
-/// Creates a tuned QUIC server [`Endpoint`] backed by `socket2` large UDP buffers and `aws-lc-rs`.
 pub fn bind_quic_server(
     bind_addr: SocketAddr,
     cert_resolver: Arc<SniCertResolver>,
@@ -258,7 +241,6 @@ pub fn bind_quic_server(
     .map_err(ZurvanError::Io)
 }
 
-/// Creates a tuned QUIC client [`Endpoint`] supporting custom roots, 0-RTT, and live `rebind()` migration.
 pub fn bind_quic_client(
     bind_addr: SocketAddr,
     custom_ca_pem: Option<&[u8]>,
@@ -305,14 +287,11 @@ pub fn bind_quic_client(
     Ok(endpoint)
 }
 
-/// Migrates a live QUIC [`Endpoint`] to a fresh local UDP socket (Wi-Fi ↔ 5G handoff without
-/// dropping active streams).
 pub fn migrate_quic_endpoint(endpoint: &Endpoint, new_bind: SocketAddr) -> Result<()> {
     let std_udp = UdpSocketFactory::default().bind_std(new_bind)?;
     endpoint.rebind(std_udp).map_err(ZurvanError::Io)
 }
 
-/// Bidirectional [`ProxyStream`] adapter wrapping a `quinn` `(SendStream, RecvStream)` pair.
 #[derive(Debug)]
 pub struct QuicBiStream {
     send: SendStream,
@@ -320,7 +299,6 @@ pub struct QuicBiStream {
 }
 
 impl QuicBiStream {
-    /// Wraps a `quinn` bidirectional stream pair.
     pub const fn new(send: SendStream, recv: RecvStream) -> Self {
         Self { send, recv }
     }

@@ -1,6 +1,3 @@
-//! XTLS-Vision (`xtls-rprx-vision`) flow engine eliminating TLS-in-TLS detection and unlocking
-//! Linux `splice(2)` direct-copy mode once inner TLS 1.3 ApplicationData (`0x17 0x03 0x03`) begins.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -10,18 +7,15 @@ use rand::RngCore as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 
-/// Canonical XTLS-Vision flow identifier.
 pub const FLOW_XTLS_RPRX_VISION: &str = "xtls-rprx-vision";
 
-/// Vision padding command bytes (matching Xray-core specification).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VisionCommand {
-    /// Continue reading Vision-padded blocks.
     PaddingContinue = 0x00,
-    /// Final padded block; subsequent traffic is normal unpadded stream.
+
     PaddingEnd = 0x01,
-    /// Final padded block; switch immediately to direct raw-copy / kernel `splice(2)` mode!
+
     PaddingDirect = 0x02,
 }
 
@@ -39,7 +33,6 @@ impl VisionCommand {
     }
 }
 
-/// Validates that `xtls-rprx-vision` is only paired with raw TCP + TLS/REALITY (rejecting XHTTP/WS/gRPC).
 pub fn validate_vision_transport(
     flow: &str,
     transport_name: &str,
@@ -61,7 +54,6 @@ pub fn validate_vision_transport(
     Ok(())
 }
 
-/// Inspects an inner stream chunk to detect TLS 1.3 handshake vs encrypted `ApplicationData` (`0x17 0x03 0x03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InnerTlsState {
     Unknown,
@@ -69,7 +61,6 @@ pub enum InnerTlsState {
     ApplicationData,
 }
 
-/// Classifies the opening bytes of an inner payload for XTLS-Vision state transitions.
 pub fn inspect_inner_tls(buf: &[u8]) -> InnerTlsState {
     if buf.len() >= 3 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03 {
         InnerTlsState::ApplicationData
@@ -80,19 +71,17 @@ pub fn inspect_inner_tls(buf: &[u8]) -> InnerTlsState {
     }
 }
 
-/// Bidirectional XTLS-Vision stream wrapper performing early-handshake padding/unpadding and
-/// automatically transitioning to direct zero-overhead mode on inner TLS 1.3 ApplicationData.
 #[derive(Debug)]
 pub struct VisionStream<S> {
     inner: S,
     uuid: [u8; 16],
-    // Write-side state
+
     tx_direct: bool,
     tx_uuid_sent: bool,
     tx_blocks_padded: u8,
     tx_buf: Vec<u8>,
     tx_pos: usize,
-    // Read-side state
+
     rx_direct: bool,
     rx_uuid_checked: bool,
     rx_header: [u8; 5],
@@ -105,7 +94,6 @@ pub struct VisionStream<S> {
 }
 
 impl<S> VisionStream<S> {
-    /// Wraps `inner` with the `xtls-rprx-vision` state machine bound to `uuid`.
     pub const fn new(inner: S, uuid: [u8; 16]) -> Self {
         Self {
             inner,
@@ -127,7 +115,6 @@ impl<S> VisionStream<S> {
         }
     }
 
-    /// Returns `true` once both read and write directions have transitioned to direct raw-copy mode.
     pub const fn is_direct_mode(&self) -> bool {
         self.tx_direct && self.rx_direct
     }
@@ -145,7 +132,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
 
-            // 1. Drain any remaining content bytes of the current padded block directly into `buf`.
             if this.rx_content_rem > 0 {
                 let max_read = this.rx_content_rem.min(buf.remaining());
                 let mut sub = buf.take(max_read);
@@ -161,7 +147,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 }
             }
 
-            // 2. Discard trailing random padding bytes of the completed block.
             while this.rx_padding_rem > 0 {
                 let mut discard = [0_u8; 512];
                 let take = this.rx_padding_rem.min(discard.len());
@@ -182,7 +167,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 }
             }
 
-            // 3. Apply transition command from the just-completed block.
             if let Some(cmd) = this.rx_pending_cmd.take()
                 && matches!(
                     cmd,
@@ -193,7 +177,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 continue;
             }
 
-            // 4. Read leading 16-byte UUID on the very first Vision block.
             if !this.rx_uuid_checked {
                 while this.rx_uuid_pos < 16 {
                     let mut rbuf = ReadBuf::new(&mut this.rx_uuid_buf[this.rx_uuid_pos..]);
@@ -203,7 +186,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                         Poll::Ready(Ok(())) => {
                             let n = rbuf.filled().len();
                             if n == 0 {
-                                return Poll::Ready(Ok(())); // Clean EOF before any Vision block
+                                return Poll::Ready(Ok(()));
                             }
                             this.rx_uuid_pos += n;
                         }
@@ -218,7 +201,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 this.rx_uuid_checked = true;
             }
 
-            // 5. Read 5-byte block header: [cmd(1)][content_len(2)][padding_len(2)]
             while this.rx_header_pos < 5 {
                 let mut rbuf = ReadBuf::new(&mut this.rx_header[this.rx_header_pos..]);
                 match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
@@ -255,7 +237,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
 
-        // Drain any buffered Vision-padded block first.
         while this.tx_pos < this.tx_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => return Poll::Pending,
@@ -371,7 +352,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
 impl<S: ProxyStream> ProxyStream for VisionStream<S> {
     #[cfg(unix)]
     fn splice_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        // Unlock kernel `splice(2)` once both directions are in direct raw-copy mode and drained!
         if self.is_direct_mode() && self.tx_pos == self.tx_buf.len() {
             self.inner.splice_raw_fd()
         } else {

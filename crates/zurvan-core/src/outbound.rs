@@ -1,6 +1,3 @@
-//! Outbound chaining (`detour`), groups (`selector`, `urltest`, `fallback`, `load-balance`),
-//! EWMA latency tracking, and circuit breakers.
-
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -12,23 +9,19 @@ use zurvan_common::{
     Address, Dialer, Outbound, PacketConn, ProxyStream, Result, SessionMeta, ZurvanError,
 };
 
-/// State of a per-node circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
-    /// Healthy: traffic flows normally.
     Closed,
-    /// Quarantined: node is skipped until `cooldown` expires.
+
     Open,
-    /// Probing: a single request is allowed through to test recovery.
+
     HalfOpen,
 }
 
-/// Configuration for [`CircuitBreaker`].
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitBreakerConfig {
-    /// Consecutive failures required to trip the breaker open.
     pub failure_threshold: u32,
-    /// Duration the node remains quarantined before transitioning to half-open.
+
     pub cooldown: Duration,
 }
 
@@ -49,7 +42,6 @@ struct CircuitInner {
     ewma_latency_us: Option<u64>,
 }
 
-/// Per-outbound circuit breaker and EWMA latency tracker.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
@@ -57,7 +49,6 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
-    /// Create a new closed circuit breaker.
     pub fn new(config: CircuitBreakerConfig) -> Self {
         Self {
             config,
@@ -70,7 +61,6 @@ impl CircuitBreaker {
         }
     }
 
-    /// Check whether a request should be permitted right now.
     pub fn allow_request(&self, now: Instant) -> bool {
         let Ok(mut g) = self.inner.lock() else {
             return true;
@@ -90,14 +80,13 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a successful dial/probe with observed latency.
     pub fn record_success(&self, latency: Duration) {
         if let Ok(mut g) = self.inner.lock() {
             g.state = CircuitState::Closed;
             g.consecutive_failures = 0;
             g.opened_at = None;
             let sample_us = u64::try_from(latency.as_micros()).unwrap_or(u64::MAX);
-            // EWMA with alpha = 0.25: new = (3 * old + sample) / 4
+
             g.ewma_latency_us = Some(match g.ewma_latency_us {
                 Some(prev) => (prev.saturating_mul(3).saturating_add(sample_us)) / 4,
                 None => sample_us,
@@ -105,7 +94,6 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a failed dial/probe, tripping the breaker if threshold is reached.
     pub fn record_failure(&self, now: Instant) {
         if let Ok(mut g) = self.inner.lock() {
             g.consecutive_failures = g.consecutive_failures.saturating_add(1);
@@ -118,18 +106,15 @@ impl CircuitBreaker {
         }
     }
 
-    /// Current circuit state snapshot.
     pub fn state(&self) -> CircuitState {
         self.inner.lock().map_or(CircuitState::Closed, |g| g.state)
     }
 
-    /// Current EWMA latency in microseconds, if measured.
     pub fn ewma_latency_us(&self) -> Option<u64> {
         self.inner.lock().ok().and_then(|g| g.ewma_latency_us)
     }
 }
 
-/// Central registry of named outbounds, per-tag circuit breakers, and `detour` chains.
 pub struct OutboundManager {
     outbounds: dashmap::DashMap<String, Arc<dyn Outbound>>,
     breakers: dashmap::DashMap<String, Arc<CircuitBreaker>>,
@@ -147,7 +132,6 @@ impl std::fmt::Debug for OutboundManager {
 }
 
 impl OutboundManager {
-    /// Create an empty outbound manager with the given default circuit-breaker policy.
     pub fn new(breaker_cfg: CircuitBreakerConfig) -> Self {
         Self {
             outbounds: dashmap::DashMap::new(),
@@ -157,12 +141,10 @@ impl OutboundManager {
         }
     }
 
-    /// Register an outbound under its tag, with an optional `detour` next-hop tag.
     pub fn register(&mut self, outbound: Arc<dyn Outbound>, detour: Option<String>) {
         self.register_shared(outbound, detour);
     }
 
-    /// Register an outbound through a shared reference (used for 2-pass group registration).
     pub fn register_shared(&self, outbound: Arc<dyn Outbound>, detour: Option<String>) {
         let tag = outbound.tag().to_owned();
         self.outbounds.insert(tag.clone(), outbound);
@@ -173,17 +155,14 @@ impl OutboundManager {
         }
     }
 
-    /// Look up an outbound by tag.
     pub fn get(&self, tag: &str) -> Option<Arc<dyn Outbound>> {
         self.outbounds.get(tag).map(|e| Arc::clone(e.value()))
     }
 
-    /// Look up the circuit breaker for a tag.
     pub fn breaker(&self, tag: &str) -> Option<Arc<CircuitBreaker>> {
         self.breakers.get(tag).map(|e| Arc::clone(e.value()))
     }
 
-    /// Resolve the ordered `detour` hop chain starting at `tag`, guarding against cycles.
     pub fn resolve_detour_chain(&self, tag: &str) -> Result<Vec<String>> {
         let mut chain = Vec::new();
         let mut visited = HashSet::new();
@@ -206,7 +185,6 @@ impl OutboundManager {
         )))
     }
 
-    /// Dial TCP through a named outbound while updating its circuit breaker and EWMA latency.
     pub async fn dial_tcp_checked(
         &self,
         tag: &str,
@@ -241,7 +219,6 @@ impl OutboundManager {
     }
 }
 
-/// A [`Dialer`] that tunnels outbound connections through another [`Outbound`] (`detour`).
 pub struct DetourDialer {
     detour: Arc<dyn Outbound>,
 }
@@ -255,7 +232,6 @@ impl std::fmt::Debug for DetourDialer {
 }
 
 impl DetourDialer {
-    /// Wrap an upstream [`Outbound`] as a [`Dialer`] for multi-hop chaining.
     pub fn new(detour: Arc<dyn Outbound>) -> Self {
         Self { detour }
     }
@@ -293,7 +269,6 @@ impl Dialer for DetourDialer {
     }
 }
 
-/// Manual/API-switchable outbound group (`selector`) using wait-free [`ArcSwap`].
 pub struct SelectorOutbound {
     tag: String,
     members: Vec<String>,
@@ -312,7 +287,6 @@ impl std::fmt::Debug for SelectorOutbound {
 }
 
 impl SelectorOutbound {
-    /// Create a selector group with an initial active member.
     pub fn new(
         tag: impl Into<String>,
         members: Vec<String>,
@@ -333,12 +307,10 @@ impl SelectorOutbound {
         })
     }
 
-    /// Return the currently selected member tag.
     pub fn current(&self) -> String {
         self.selected.load().as_ref().clone()
     }
 
-    /// Atomically switch the active member tag.
     pub fn select(&self, member: &str) -> Result<()> {
         if !self.members.iter().any(|m| m == member) {
             return Err(ZurvanError::Other(format!(
@@ -381,7 +353,6 @@ impl Outbound for SelectorOutbound {
     }
 }
 
-/// Priority failover outbound group (`fallback`) that skips open circuit breakers.
 pub struct FallbackOutbound {
     tag: String,
     members: Vec<String>,
@@ -410,7 +381,6 @@ impl FallbackOutbound {
         }
     }
 
-    /// Pick the first member whose circuit breaker allows requests.
     pub fn pick_member(&self, now: Instant) -> Option<&str> {
         for member in &self.members {
             let allowed = self
@@ -468,7 +438,6 @@ impl Outbound for FallbackOutbound {
     }
 }
 
-/// Latency-driven automatic outbound group (`urltest`) with hysteresis tolerance.
 pub struct UrlTestOutbound {
     tag: String,
     members: Vec<String>,
@@ -488,7 +457,6 @@ impl std::fmt::Debug for UrlTestOutbound {
 }
 
 impl UrlTestOutbound {
-    /// Create a `urltest` group with the specified hysteresis tolerance.
     pub fn new(
         tag: impl Into<String>,
         members: Vec<String>,
@@ -509,13 +477,10 @@ impl UrlTestOutbound {
         })
     }
 
-    /// Return the currently active fastest node tag.
     pub fn active(&self) -> String {
         self.active.load().as_ref().clone()
     }
 
-    /// Record a probe result (`Some(rtt)` if healthy, `None` if timed out / failed)
-    /// and recompute the active member respecting hysteresis tolerance.
     pub fn record_probe(&self, member: &str, rtt: Option<Duration>) {
         if let Some(breaker) = self.manager.breaker(member) {
             match rtt {
@@ -581,7 +546,6 @@ impl Outbound for UrlTestOutbound {
     }
 }
 
-/// Strategy for [`LoadBalanceOutbound`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadBalanceStrategy {
     RoundRobin,
@@ -589,7 +553,6 @@ pub enum LoadBalanceStrategy {
     ConsistentHash,
 }
 
-/// Multi-node load-balancing outbound group (`load-balance`).
 pub struct LoadBalanceOutbound {
     tag: String,
     members: Vec<String>,
@@ -624,7 +587,6 @@ impl LoadBalanceOutbound {
         }
     }
 
-    /// Select a healthy member according to the configured load-balancing strategy.
     pub fn pick_member(&self, dest: &Address, now: Instant) -> Option<&str> {
         let healthy: Vec<&String> = self
             .members
@@ -705,7 +667,6 @@ impl Outbound for LoadBalanceOutbound {
     }
 }
 
-/// Global monotonic reload generation counter helper.
 #[derive(Debug, Default)]
 pub struct GenerationCounter(AtomicU64);
 
@@ -719,8 +680,6 @@ impl GenerationCounter {
     }
 }
 
-/// Multiplexing outbound wrapper pooling multiple logical TCP streams over a single
-/// underlying [`zurvan_transport::MuxSession`] transport connection.
 pub struct MuxOutbound {
     tag: String,
     inner: Arc<dyn Outbound>,
@@ -740,7 +699,6 @@ impl std::fmt::Debug for MuxOutbound {
 }
 
 impl MuxOutbound {
-    /// Wrap `inner` with stream multiplexing using `config`.
     pub fn new(
         tag: impl Into<String>,
         inner: Arc<dyn Outbound>,
@@ -784,7 +742,6 @@ impl Outbound for MuxOutbound {
             if let Ok(stream) = sess.open_stream().await {
                 Ok(Box::new(stream) as Box<dyn ProxyStream>)
             } else {
-                // Session saturated or closed -> open a fresh mux carrier and retry once.
                 {
                     let mut guard = self.session.lock().await;
                     *guard = None;

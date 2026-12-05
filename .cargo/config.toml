@@ -1,5 +1,4 @@
 [build]
-# Respect host CPU parallelism automatically.
 
 [alias]
 xcheck = "check --workspace --all-targets"

@@ -1,8 +1,3 @@
-//! Phase 39: Accelerated high-churn stability & zero-leak soak regression harness.
-//!
-//! Simulates 10,000 rapid sessions interleaved with 25 live hot reloads and anti-DoS
-//! rate-limit bucket churn, proving exact zero leaked sessions, tasks, and IP buckets.
-
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,7 +66,6 @@ final = "direct"
     assert_eq!(snap.total_bytes_up, 10_000 * 512);
     assert_eq!(snap.total_bytes_down, 10_000 * 1024);
 
-    // Reap all idle anti-DoS IP buckets after window expiry -> exact 0.
     let _ = anti_dos.reap_idle(t0 + Duration::from_secs(2));
     assert_eq!(anti_dos.tracked_ips(), 0);
     assert_eq!(engine.shutdown(Duration::from_millis(100)).await, 0);

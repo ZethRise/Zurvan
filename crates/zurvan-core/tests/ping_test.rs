@@ -1,6 +1,3 @@
-//! Integration tests for TCP handshake ping (`tcping`) and live end-to-end
-//! Real Delay (`HTTP 204`) probing through a VLESS tunnel.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,7 +81,6 @@ async fn tcp_ping_measures_live_listener_and_reports_closed_port_failure() {
     assert!(ok.error.is_none());
     let _ = accept_task.await;
 
-    // Closed ephemeral port should fail cleanly.
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_port = closed_listener.local_addr().unwrap().port();
     drop(closed_listener);
@@ -103,7 +99,6 @@ async fn tcp_ping_measures_live_listener_and_reports_closed_port_failure() {
 
 #[tokio::test]
 async fn real_delay_ping_tunnels_http_204_through_live_vless_proxy() {
-    // 1. Local HTTP 204 server
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -118,7 +113,6 @@ async fn real_delay_ping_tunnels_http_204_through_live_vless_proxy() {
         }
     });
 
-    // 2. Local VLESS server
     let vless_port = {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
@@ -144,7 +138,6 @@ async fn real_delay_ping_tunnels_http_204_through_live_vless_proxy() {
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // 3. VLESS outbound -> real_delay_ping -> HTTP 204
     let vless_out = VlessOutbound::new(VlessOutboundConfig {
         tag: "vless-node".to_owned(),
         server: "127.0.0.1".to_owned(),

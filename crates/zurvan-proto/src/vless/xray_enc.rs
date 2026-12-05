@@ -1,10 +1,3 @@
-//! Wire-compatible Xray-core v26 VLESS Encryption (`mlkem768x25519plus`) client.
-//!
-//! Matches `XTLS/Xray-core/proxy/vless/encryption/{client.go, common.go}` byte-for-byte:
-//! - BLAKE3 `derive_key` with arbitrary raw context bytes (`DERIVE_KEY_CONTEXT` + `DERIVE_KEY_MATERIAL`)
-//! - AES-256-GCM record framing with TLS-like 5-byte headers (`[23, 3, 3, len_hi, len_lo]`) as AAD
-//! - Hybrid ML-KEM-768 + X25519 PFS handshake (`native` appearance)
-
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -24,7 +17,6 @@ use zurvan_crypto::{AeadAlgorithm, AeadCipher, MlKem768Keypair, X25519Keypair};
 const MAX_NONCE: [u8; 12] = [0xFF; 12];
 const MAX_WRITE_CHUNK: usize = 8192;
 
-/// Server relay key in a parsed Xray `mlkem768x25519plus` client config.
 #[derive(Debug, Clone)]
 pub enum XrayRelayKey {
     X25519([u8; 32]),
@@ -38,7 +30,6 @@ struct ZeroRttSession {
     ticket: [u8; 16],
 }
 
-/// Parsed Xray-core `mlkem768x25519plus` client encryption config.
 #[derive(Debug, Clone)]
 pub struct XrayVlessEncConfig {
     pub xor_mode: u8,
@@ -48,8 +39,6 @@ pub struct XrayVlessEncConfig {
 }
 
 impl XrayVlessEncConfig {
-    /// Parse an Xray-core VLESS `encryption` string, e.g.:
-    /// `mlkem768x25519plus.native.0rtt.<b64url_key>`
     pub fn parse(spec: &str) -> Result<Self> {
         let parts: Vec<&str> = spec.trim().split('.').collect();
         if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
@@ -70,7 +59,6 @@ impl XrayVlessEncConfig {
         let allow_0rtt = parts[2] == "0rtt";
         let mut keys = Vec::new();
         for &part in &parts[3..] {
-            // Skip optional padding specs like `100-111-1111` (all digits + hyphens)
             if part.contains('-') && part.chars().all(|c| c.is_ascii_digit() || c == '-') {
                 continue;
             }
@@ -164,7 +152,6 @@ impl XrayAead {
 
 #[derive(Debug)]
 enum ReadPhase {
-    /// Client 0-RTT: reading the server's 16-byte random prefix before deriving `read_aead`.
     ServerRandom {
         buf: [u8; 16],
         pos: usize,
@@ -184,7 +171,6 @@ enum ReadPhase {
     },
 }
 
-/// AES-256-CTR stream cipher matching Xray-core's `xor.go:NewCTR`.
 struct XrayCtr {
     cipher: Aes256,
     counter: [u8; 16],
@@ -231,7 +217,6 @@ impl XrayCtr {
     }
 }
 
-/// Xray-core wire-compatible `mlkem768x25519plus` encrypted stream (`native`, `xorpub`, `random`).
 #[derive(Debug)]
 pub struct XrayVlessEncStream<S> {
     inner: S,
@@ -250,8 +235,6 @@ pub struct XrayVlessEncStream<S> {
 }
 
 impl<S: ProxyStream> XrayVlessEncStream<S> {
-    /// Perform the Xray-core `mlkem768x25519plus` client handshake over `stream`,
-    /// using cached 0-RTT session tickets whenever `allow_0rtt` is enabled and valid.
     #[allow(clippy::too_many_lines)]
     pub async fn connect(mut stream: S, config: &XrayVlessEncConfig) -> Result<Self> {
         if config.keys.len() != 1 {
@@ -286,7 +269,6 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
 
         let mut nfs_aead = XrayAead::new(&iv, &nfs_key)?;
 
-        // Fast 0-RTT path when a valid cached session ticket is available.
         if config.allow_0rtt
             && let Ok(guard) = config.session.read()
             && let Some(sess) = guard.as_ref()
@@ -333,18 +315,16 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
             });
         }
 
-        // Ephemeral PFS keypair: ML-KEM-768 (1184B ek) || X25519 (32B pub)
         let mlkem_kp = MlKem768Keypair::generate();
         let x25519_kp = X25519Keypair::generate();
         let mut pfs_public_key = Vec::with_capacity(1184 + 32);
         pfs_public_key.extend_from_slice(&mlkem_kp.encapsulation_key_bytes());
         pfs_public_key.extend_from_slice(x25519_kp.public_bytes());
 
-        let pfs_body_len: u16 = 1184 + 32 + 16; // 1232
+        let pfs_body_len: u16 = 1184 + 32 + 16;
         let pfs_len_ct = nfs_aead.seal(&pfs_body_len.to_be_bytes(), &[])?;
         let pfs_pub_ct = nfs_aead.seal(&pfs_public_key, &[])?;
 
-        // Client padding (>= 35 bytes total: 18B encrypted len + >= 17B encrypted body)
         let pad_plain_len: usize = 128;
         let pad_body_len = (pad_plain_len + 16) as u16;
         let mut pad_plain = vec![0_u8; pad_plain_len];
@@ -370,7 +350,6 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         stream.write_all(&client_hello).await?;
         stream.flush().await?;
 
-        // Read server's encrypted PFS response: 1088 (ML-KEM ct) + 32 (X25519 pub) + 16 (GCM tag)
         let mut enc_pfs_resp = vec![0_u8; 1088 + 32 + 16];
         stream.read_exact(&mut enc_pfs_resp).await?;
         let pfs_resp = nfs_aead.open_with_nonce(&MAX_NONCE, &enc_pfs_resp, &[])?;
@@ -393,7 +372,6 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         let write_aead = XrayAead::new(&pfs_public_key, &united_key)?;
         let mut read_aead = XrayAead::new(&pfs_resp[..1120], &united_key)?;
 
-        // Read encrypted ticket (32B) and decrypt with read_aead (nonce = 1)
         let mut enc_ticket = [0_u8; 32];
         stream.read_exact(&mut enc_ticket).await?;
         let ticket_plain = read_aead.open(&enc_ticket, &[])?;
@@ -416,7 +394,6 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
             }
         }
 
-        // Read encrypted peer padding length (18B) and decrypt with read_aead (nonce = 2)
         let mut enc_pad_len = [0_u8; 18];
         stream.read_exact(&mut enc_pad_len).await?;
         let pad_len_plain = read_aead.open(&enc_pad_len, &[])?;
@@ -722,11 +699,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for XrayVlessEncStream<S> {
 
 impl<S: ProxyStream> ProxyStream for XrayVlessEncStream<S> {}
 
-// ---------------------------------------------------------------------------
-// Pure-safe BLAKE3 `derive_key` accepting arbitrary non-UTF-8 raw context bytes
-// (matches Go's `lukechampine.com/blake3.DeriveKey(out, string(rawBytes), key)`).
-// ---------------------------------------------------------------------------
-
 const B3_IV: [u32; 8] = [
     0x6A09_E667,
     0xBB67_AE85,
@@ -746,7 +718,6 @@ const FLAG_ROOT: u32 = 1 << 3;
 const FLAG_DERIVE_KEY_CONTEXT: u32 = 1 << 5;
 const FLAG_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
-/// BLAKE3 `derive_key` accepting arbitrary raw (potentially non-UTF-8) context bytes.
 pub fn blake3_derive_key_raw(context: &[u8], key_material: &[u8]) -> [u8; 32] {
     let ctx_key_bytes = b3_hash_with_flags(B3_IV, context, FLAG_DERIVE_KEY_CONTEXT);
     let mut ctx_key_words = [0_u32; 8];
@@ -944,7 +915,6 @@ mod tests {
             zurvan_crypto::blake3_derive_key(short_ctx, key)
         );
 
-        // Multi-chunk context (1216 bytes, exact size of Xray pfsPublicKey!)
         let long_ctx = "A".repeat(1216);
         assert_eq!(
             blake3_derive_key_raw(long_ctx.as_bytes(), key),
@@ -968,7 +938,6 @@ mod tests {
         let cfg = XrayVlessEncConfig::parse(&format!("mlkem768x25519plus.native.0rtt.{pub_b64}"))
             .unwrap();
 
-        // Seed a valid cached 0-RTT session ticket (as populated by the first 1-RTT handshake).
         let pfs_key = [0x42_u8; 64];
         let mut ticket = [0x11_u8; 16];
         ticket[0..2].copy_from_slice(&600_u16.to_be_bytes());
@@ -979,12 +948,11 @@ mod tests {
         });
 
         let (client_io, mut server_io) = tokio::io::duplex(4096);
-        // 0-RTT connect MUST complete immediately without reading from server_io.
+
         let mut client = XrayVlessEncStream::connect(client_io, &cfg).await.unwrap();
         assert!(client.pre_write.is_some());
 
         let server_task = tokio::spawn(async move {
-            // Read 98-byte 0-RTT ClientHello: 16B IV + 32B X25519 pub + 18B len_ct + 32B ticket_ct
             let mut hello = [0_u8; 98];
             server_io.read_exact(&mut hello).await.unwrap();
             let iv = &hello[0..16];
@@ -1002,7 +970,6 @@ mod tests {
             united.extend_from_slice(nfs_ss.as_bytes());
             let mut srv_read = XrayAead::new(&hello[66..98], &united).unwrap();
 
-            // Read first encrypted application record coalesced right after ClientHello.
             let mut hdr = [0_u8; 5];
             server_io.read_exact(&mut hdr).await.unwrap();
             let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
@@ -1011,7 +978,6 @@ mod tests {
             let msg = srv_read.open(&body, &hdr).unwrap();
             assert_eq!(msg, b"hello-0rtt");
 
-            // Send 16B server_random + encrypted reply record.
             let server_random = [0x99_u8; 16];
             server_io.write_all(&server_random).await.unwrap();
             let mut srv_write = XrayAead::new(&server_random, &united).unwrap();

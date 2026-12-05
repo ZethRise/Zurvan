@@ -1,6 +1,3 @@
-//! Shadowsocks 2022 (SIP022 / SIP023): `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`,
-//! `2022-blake3-chacha20-poly1305` (TCP + UDP), timestamp/salt replay protection, and multi-user EIH.
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,13 +11,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zurvan_common::{Address, Host, Result, ZurvanError};
 use zurvan_crypto::{AeadAlgorithm, AeadCipher, ReplayFilter, blake3_derive_key, blake3_hash};
 
-/// SIP022 session subkey KDF context string.
 const SESSION_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
-/// SIP022 maximum allowed client/server clock skew (30 seconds).
+
 pub const SS2022_MAX_TIMESTAMP_DIFF_SECS: u64 = 30;
 const TYPE_CLIENT: u8 = 0x00;
 
-/// Supported Shadowsocks 2022 AEAD ciphers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ss2022Cipher {
     Aes128Gcm,
@@ -29,7 +24,6 @@ pub enum Ss2022Cipher {
 }
 
 impl Ss2022Cipher {
-    /// Parses a canonical Shadowsocks 2022 method string.
     pub fn parse(method: &str) -> Result<Self> {
         match method.trim().to_ascii_lowercase().as_str() {
             "2022-blake3-aes-128-gcm" => Ok(Self::Aes128Gcm),
@@ -41,7 +35,6 @@ impl Ss2022Cipher {
         }
     }
 
-    /// Required PSK and salt length in bytes (16 for AES-128, 32 for AES-256 / ChaCha20).
     pub const fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm => 16,
@@ -49,7 +42,6 @@ impl Ss2022Cipher {
         }
     }
 
-    /// Underlying [`AeadAlgorithm`].
     pub const fn aead(self) -> AeadAlgorithm {
         match self {
             Self::Aes128Gcm => AeadAlgorithm::Aes128Gcm,
@@ -59,7 +51,6 @@ impl Ss2022Cipher {
     }
 }
 
-/// Decodes a Base64 PSK and validates its exact length for `cipher`.
 pub fn decode_psk(cipher: Ss2022Cipher, b64: &str) -> Result<Vec<u8>> {
     let raw = BASE64
         .decode(b64.trim())
@@ -74,7 +65,6 @@ pub fn decode_psk(cipher: Ss2022Cipher, b64: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Derives the SIP022 session subkey (`blake3::derive_key(context, psk || salt)`).
 pub fn derive_session_subkey(cipher: Ss2022Cipher, psk: &[u8], salt: &[u8]) -> Vec<u8> {
     let mut km = Vec::with_capacity(psk.len() + salt.len());
     km.extend_from_slice(psk);
@@ -83,25 +73,21 @@ pub fn derive_session_subkey(cipher: Ss2022Cipher, psk: &[u8], salt: &[u8]) -> V
     derived[..cipher.key_len()].to_vec()
 }
 
-/// SIP023 Extensible Identity Header (EIH) helper for multi-user Shadowsocks 2022 servers.
 #[derive(Debug, Default)]
 pub struct Ss2022IdentityTable {
     users: HashMap<[u8; 16], (String, Vec<u8>)>,
 }
 
 impl Ss2022IdentityTable {
-    /// Creates a new multi-user identity table.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a user with their raw PSK, indexing by `BLAKE3(user_psk)[..16]`.
     pub fn insert(&mut self, name: impl Into<String>, user_psk: Vec<u8>) {
         let hash = user_psk_hash(&user_psk);
         self.users.insert(hash, (name.into(), user_psk));
     }
 
-    /// Encodes a 16-byte SIP023 EIH block (`AES-ECB(iPSK, BLAKE3(uPSK)[..16] XOR salt[..16])`).
     pub fn encode_eih(
         cipher: Ss2022Cipher,
         identity_psk: &[u8],
@@ -116,7 +102,6 @@ impl Ss2022IdentityTable {
         Ok(block)
     }
 
-    /// Decodes a 16-byte SIP023 EIH block and looks up the matching `(username, user_psk)`.
     pub fn resolve_eih(
         &self,
         cipher: Ss2022Cipher,
@@ -136,7 +121,6 @@ impl Ss2022IdentityTable {
     }
 }
 
-/// Shadowsocks 2022 TCP/UDP codec with strict timestamp validation and salt replay filter.
 #[derive(Debug)]
 pub struct Ss2022Codec {
     cipher: Ss2022Cipher,
@@ -145,7 +129,6 @@ pub struct Ss2022Codec {
 }
 
 impl Ss2022Codec {
-    /// Creates a new [`Ss2022Codec`] with a 120-second bounded replay filter.
     pub fn new(cipher: Ss2022Cipher, psk: Vec<u8>) -> Result<Self> {
         if psk.len() != cipher.key_len() {
             return Err(ZurvanError::Protocol(format!(
@@ -161,7 +144,6 @@ impl Ss2022Codec {
         })
     }
 
-    /// Writes a SIP022 TCP client request (salt + fixed header + variable header + initial payload).
     pub async fn write_tcp_client_request<W: AsyncWrite + Unpin>(
         &self,
         writer: &mut W,
@@ -174,14 +156,12 @@ impl Ss2022Codec {
         let subkey = derive_session_subkey(self.cipher, &self.psk, &salt);
         let aead = AeadCipher::new(self.cipher.aead(), &subkey)?;
 
-        // Variable header: ATYP + ADDR + PORT + padding_len(2) + padding(0) + initial_payload
         let mut var_hdr = encode_socks_addr(dest)?;
         var_hdr.extend_from_slice(&0_u16.to_be_bytes());
         var_hdr.extend_from_slice(initial_payload);
         let var_len = u16::try_from(var_hdr.len())
             .map_err(|_| ZurvanError::Protocol("SS-2022 variable header too large".to_owned()))?;
 
-        // Fixed header (11 bytes): type(1) + timestamp(8) + var_len(2)
         let mut fixed = Vec::with_capacity(11 + 16);
         fixed.push(TYPE_CLIENT);
         fixed.extend_from_slice(&unix_now_secs().to_be_bytes());
@@ -196,7 +176,6 @@ impl Ss2022Codec {
         Ok(())
     }
 
-    /// Reads and validates a SIP022 TCP client request, rejecting replayed salts and stale timestamps.
     pub async fn read_tcp_client_request<R: AsyncRead + Unpin>(
         &self,
         reader: &mut R,
@@ -251,7 +230,6 @@ impl Ss2022Codec {
         Ok((dest, var_hdr[payload_start..].to_vec()))
     }
 
-    /// Encodes a SIP022 UDP packet (`session_id(8) + packet_id(8) + AEAD(body)`).
     pub fn encode_udp_packet(
         &self,
         session_id: u64,
@@ -272,7 +250,7 @@ impl Ss2022Codec {
         let mut body = Vec::with_capacity(32 + payload.len());
         body.push(TYPE_CLIENT);
         body.extend_from_slice(&unix_now_secs().to_be_bytes());
-        body.extend_from_slice(&0_u16.to_be_bytes()); // padding len = 0
+        body.extend_from_slice(&0_u16.to_be_bytes());
         body.extend_from_slice(&encode_socks_addr(dest)?);
         body.extend_from_slice(payload);
         aead.encrypt_in_place(&nonce, &[], &mut body)?;
@@ -288,7 +266,6 @@ impl Ss2022Codec {
         Ok(out)
     }
 
-    /// Decodes and authenticates a SIP022 UDP packet, rejecting replays and stale timestamps.
     pub fn decode_udp_packet(&self, packet: &[u8]) -> Result<(u64, u64, Address, Vec<u8>)> {
         if packet.len() < 16 + 16 + 11 {
             return Err(ZurvanError::Protocol(

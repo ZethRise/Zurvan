@@ -11,13 +11,6 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/**
- * Reference Android [VpnService] integrating Zurvan's `libzurvan.so` with:
- * - Zero-root `VpnService.Builder.establish()` TUN FD handoff (`ZurvanCore.attachTunFd`)
- * - Automatic `VpnService.protect(fd)` over a local `SCM_RIGHTS` Unix socket (`protect_path`)
- * - Split-DNS / FakeIP (`172.19.0.2`) and IPv4 + IPv6 dual-stack routing
- * - Guaranteed teardown on [onRevoke] and [onDestroy]
- */
 class ZurvanVpnService : VpnService() {
     companion object {
         private const val TAG = "ZurvanVpnService"

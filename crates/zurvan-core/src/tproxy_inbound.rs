@@ -1,6 +1,3 @@
-//! Live Linux transparent proxy inbounds (`TPROXY` TCP+UDP via `IP_TRANSPARENT` and
-//! `REDIRECT` TCP via `SO_ORIGINAL_DST`), with optional automatic `nftables` RAII setup/teardown.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -18,16 +15,13 @@ use zurvan_net::{
 };
 use zurvan_proto::SessionHandler;
 
-/// Transparent proxy interception mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransparentMode {
-    /// Linux `TPROXY` (`IP_TRANSPARENT` TCP + UDP `IP_RECVORIGDSTADDR`).
     Tproxy { enable_tcp: bool, enable_udp: bool },
-    /// Linux `REDIRECT` (`DNAT` TCP with `SO_ORIGINAL_DST`).
+
     Redirect,
 }
 
-/// Live Linux `TPROXY` / `REDIRECT` inbound implementing [`Inbound`].
 pub struct TproxyInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -49,7 +43,6 @@ impl std::fmt::Debug for TproxyInbound {
 }
 
 impl TproxyInbound {
-    /// Create a new `TPROXY` or `REDIRECT` inbound listener.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,
@@ -87,7 +80,6 @@ impl TproxyInbound {
     }
 }
 
-/// Adapter for a single `(client_src, orig_dst)` UDP session received on a `TPROXY` UDP socket.
 struct TproxyUdpPacketConn {
     src: SocketAddr,
     orig_dst: SocketAddr,
@@ -116,7 +108,6 @@ impl PacketConn for TproxyUdpPacketConn {
 
     fn send_to<'a>(&'a self, buf: &'a [u8], _target: &'a Address) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            // Bind a transparent UDP socket to `orig_dst` so replies spoof the original target IP:port.
             let opts = UdpSocketOptions {
                 reuse_addr: true,
                 transparent: true,
@@ -305,7 +296,7 @@ impl Inbound for TproxyInbound {
                     warn!(tag = %self.tag, error = %err, "transparent inbound task error");
                 }
             }
-            // `_nft_guard` drops here, tearing down nftables + ip rules cleanly.
+
             Ok(())
         })
     }

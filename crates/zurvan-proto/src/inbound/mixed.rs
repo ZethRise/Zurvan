@@ -1,5 +1,3 @@
-//! Zero-copy Mixed inbound multiplexing SOCKS5 and HTTP/1.1 on a single port.
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -12,8 +10,6 @@ use crate::inbound::http::serve_http_stream;
 use crate::inbound::socks5::serve_socks5_stream;
 use crate::inbound::{AuthStore, PrefixedStream, SessionHandler};
 
-/// Mixed inbound that peeks the first byte (`0x05` -> SOCKS5, ASCII verb -> HTTP/1.1)
-/// with zero copying of the remaining stream.
 pub struct MixedInbound {
     tag: String,
     listen: SocketAddr,
@@ -33,7 +29,6 @@ impl std::fmt::Debug for MixedInbound {
 }
 
 impl MixedInbound {
-    /// Creates a new Mixed (SOCKS5 + HTTP) inbound listener.
     pub fn new(
         tag: impl Into<String>,
         listen: SocketAddr,
@@ -49,7 +44,6 @@ impl MixedInbound {
         }
     }
 
-    /// Overrides the TCP listener tuning options.
     #[must_use]
     pub fn with_listener_options(mut self, options: TcpListenerOptions) -> Self {
         self.listener_options = options;
@@ -99,7 +93,6 @@ impl Inbound for MixedInbound {
     }
 }
 
-/// Peeks the first byte of `stream` and dispatches transparently to SOCKS5 or HTTP/1.1.
 pub async fn serve_mixed_stream(
     mut stream: BoxedStream,
     peer_addr: SocketAddr,

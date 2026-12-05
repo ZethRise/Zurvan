@@ -1,11 +1,3 @@
-//! Pure-Rust Chrome 131+ uTLS (TLS 1.3 + `X25519MLKEM768` + GREASE + ECH GREASE + ALPS)
-//! client implementation with `#![forbid(unsafe_code)]`.
-//!
-//! Produces a wire-level `ClientHello` matching Go `refraction-networking/utls` Chrome 131+
-//! (including GREASE values, randomized extension order, dual `X25519MLKEM768` + `X25519`
-//! key shares, `compress_certificate`, `encrypted_client_hello` GREASE, and `ALPS`) while
-//! completing the full RFC 8446 TLS 1.3 handshake and record-layer framing in pure Rust.
-
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -47,10 +39,8 @@ const GREASE_TABLE: [u16; 16] = [
     0xcaca, 0xdada, 0xeaea, 0xfafa,
 ];
 
-/// Configuration for [`UtlsClient`].
 #[derive(Debug, Clone)]
 pub struct UtlsClientOptions {
-    /// ALPN protocol list (e.g., `["h2", "http/1.1"]`).
     pub alpn: Vec<Vec<u8>>,
 }
 
@@ -74,9 +64,6 @@ struct CachedTlsTicket {
 
 type TicketCache = Arc<RwLock<HashMap<String, CachedTlsTicket>>>;
 
-/// Pure-Rust Chrome 131+ uTLS client performing RFC 8446 TLS 1.3 handshakes with authentic
-/// Chrome GREASE, ECH GREASE, dual `X25519MLKEM768` + `X25519` key shares, permuted
-/// extensions, and automatic PSK session ticket resumption.
 #[derive(Debug, Clone)]
 pub struct UtlsClient {
     options: UtlsClientOptions,
@@ -84,7 +71,6 @@ pub struct UtlsClient {
 }
 
 impl UtlsClient {
-    /// Create a new [`UtlsClient`] with the given options.
     pub fn new(options: UtlsClientOptions) -> Self {
         Self {
             options,
@@ -92,7 +78,6 @@ impl UtlsClient {
         }
     }
 
-    /// Perform a Chrome 131+ TLS 1.3 handshake over `stream` for `server_name`.
     #[allow(clippy::too_many_lines)]
     pub async fn connect<S: ProxyStream>(
         &self,
@@ -116,7 +101,6 @@ impl UtlsClient {
             cached_ticket.as_ref(),
         )?;
 
-        // Wrap ClientHello in TLS 1.0 outer record header (0x16 0x03 0x01) like Chrome/Go.
         let ch_len = u16::try_from(ch_hs.len())
             .map_err(|_| ZurvanError::Protocol("uTLS ClientHello exceeds 64 KiB".to_owned()))?;
         let mut ch_rec = Vec::with_capacity(5 + ch_hs.len());
@@ -129,7 +113,6 @@ impl UtlsClient {
         stream.write_all(&ch_rec).await?;
         stream.flush().await?;
 
-        // Read ServerHello handshake message (skipping any CCS records if present).
         let sh_hs = read_plain_handshake_msg(&mut stream, HS_SERVER_HELLO).await?;
         let sh = parse_server_hello(&sh_hs)?;
 
@@ -169,13 +152,11 @@ impl UtlsClient {
             }
         };
 
-        // Initialize transcript hash: ClientHello || ServerHello
         let mut transcript = TranscriptHash::new(suite);
         transcript.update(&ch_hs);
         transcript.update(&sh_hs);
         let ch_sh_hash = transcript.current_hash();
 
-        // RFC 8446 Section 7.1 key schedule (with PSK early_secret when resumed)
         let zeros = vec![0_u8; suite.hash_len()];
         let (early_secret, resumed) = match (sh.psk_selected, cached_ticket.as_ref()) {
             (Some(0), Some(t)) if t.suite == suite => (suite.hkdf_extract(&zeros, &t.psk), true),
@@ -192,7 +173,6 @@ impl UtlsClient {
         let mut srv_hs_rec = Tls13RecordCipher::from_traffic_secret(suite, &server_hs_secret)?;
         let mut cli_hs_rec = Tls13RecordCipher::from_traffic_secret(suite, &client_hs_secret)?;
 
-        // Read encrypted server handshake flight until server Finished.
         let mut hs_buf = BytesMut::new();
         let mut negotiated_alpn: Option<Vec<u8>> = None;
         let mut got_server_finished = false;
@@ -200,7 +180,6 @@ impl UtlsClient {
         while !got_server_finished {
             while let Some((msg_type, raw_msg)) = pop_handshake_message(&mut hs_buf) {
                 if msg_type == 0x08 {
-                    // EncryptedExtensions: extract ALPN if present.
                     if let Some(alpn) = parse_encrypted_extensions_alpn(&raw_msg[4..]) {
                         negotiated_alpn = Some(alpn);
                     }
@@ -218,7 +197,6 @@ impl UtlsClient {
                     got_server_finished = true;
                     break;
                 } else {
-                    // Certificate, CertificateVerify, CompressedCertificate, etc.
                     transcript.update(&raw_msg);
                 }
             }
@@ -237,7 +215,6 @@ impl UtlsClient {
             }
         }
 
-        // Derive application traffic secrets using transcript up through server Finished.
         let srv_fin_hash = transcript.current_hash();
         let derived_hs = suite.derive_secret(&handshake_secret, b"derived", &suite.empty_hash())?;
         let master_secret = suite.hkdf_extract(&derived_hs, &zeros);
@@ -246,7 +223,6 @@ impl UtlsClient {
         let server_app_secret =
             suite.derive_secret(&master_secret, b"s ap traffic", &srv_fin_hash)?;
 
-        // Build and send ChangeCipherSpec + encrypted Client Finished in ONE TCP write.
         let cli_verify = suite.finished_mac(&client_hs_secret, &srv_fin_hash)?;
         let mut cli_fin_hs = Vec::with_capacity(4 + cli_verify.len());
         cli_fin_hs.push(HS_FINISHED);
@@ -255,7 +231,6 @@ impl UtlsClient {
         cli_fin_hs.push(cli_verify.len() as u8);
         cli_fin_hs.extend_from_slice(&cli_verify);
 
-        // Derive resumption_master_secret using transcript through Client Finished (RFC 8446 §7.1).
         transcript.update(&cli_fin_hs);
         let cli_fin_hash = transcript.current_hash();
         let resumption_master_secret =
@@ -307,7 +282,6 @@ enum RecordReadPhase {
     },
 }
 
-/// Live TLS 1.3 stream established by [`UtlsClient`].
 #[derive(Debug)]
 pub struct UtlsClientStream<S> {
     inner: S,
@@ -328,17 +302,14 @@ pub struct UtlsClientStream<S> {
 }
 
 impl<S> UtlsClientStream<S> {
-    /// Returns the ALPN protocol negotiated by the server, if any.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
     }
 
-    /// Returns the TLS 1.3 key-exchange group negotiated (`0x11ec` or `0x001d`).
     pub const fn negotiated_group(&self) -> u16 {
         self.negotiated_group
     }
 
-    /// Returns `true` if this TLS 1.3 connection was resumed via a cached PSK session ticket.
     pub const fn is_resumed(&self) -> bool {
         self.resumed
     }
@@ -416,9 +387,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for UtlsClientStream<S> {
                                     pos: 0,
                                 };
                                 match h[0] {
-                                    TLS_RECORD_CHANGE_CIPHER_SPEC => {
-                                        // Ignore middlebox CCS records.
-                                    }
+                                    TLS_RECORD_CHANGE_CIPHER_SPEC => {}
                                     TLS_RECORD_ALERT => {
                                         if body.get(1).copied() == Some(0) {
                                             return Poll::Ready(Ok(()));
@@ -550,10 +519,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
 
 impl<S: ProxyStream> ProxyStream for UtlsClientStream<S> {}
 
-// ---------------------------------------------------------------------------
-// Chrome 131+ ClientHello Builder (matching Xray-core / uTLS wire format)
-// ---------------------------------------------------------------------------
-
 #[allow(clippy::too_many_lines)]
 fn build_chrome_client_hello(
     server_name: &str,
@@ -581,12 +546,11 @@ fn build_chrome_client_hello(
     rng.fill_bytes(&mut session_id);
 
     let mut body = Vec::with_capacity(2048);
-    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+    body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(&client_random);
     body.push(32);
     body.extend_from_slice(&session_id);
 
-    // Chrome 131+ cipher suites (16 suites including leading GREASE)
     let ciphers: [u16; 16] = [
         grease_cs,
         CS_AES_128_GCM_SHA256,
@@ -609,12 +573,10 @@ fn build_chrome_client_hello(
     for cs in ciphers {
         body.extend_from_slice(&cs.to_be_bytes());
     }
-    body.extend_from_slice(&[0x01, 0x00]); // legacy_compression_methods: null
+    body.extend_from_slice(&[0x01, 0x00]);
 
-    // Build Chrome 131+ extensions
     let mut middle_exts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(16);
 
-    // 0x0000: server_name (SNI)
     if !server_name.is_empty() {
         let name_bytes = server_name.as_bytes();
         let mut d = Vec::with_capacity(5 + name_bytes.len());
@@ -625,12 +587,10 @@ fn build_chrome_client_hello(
         middle_exts.push((0x0000, d));
     }
 
-    // 0x0017: extended_master_secret
     middle_exts.push((0x0017, Vec::new()));
-    // 0xff01: renegotiation_info
+
     middle_exts.push((0xff01, vec![0x00]));
 
-    // 0x000a: supported_groups (GREASE, X25519MLKEM768, X25519, P-256, P-384)
     {
         let groups = [
             grease_grp,
@@ -647,12 +607,10 @@ fn build_chrome_client_hello(
         middle_exts.push((0x000a, d));
     }
 
-    // 0x000b: ec_point_formats
     middle_exts.push((0x000b, vec![0x01, 0x00]));
-    // 0x0023: session_ticket
+
     middle_exts.push((0x0023, Vec::new()));
 
-    // 0x0010: ALPN
     if !alpn.is_empty() {
         let mut list = Vec::new();
         for proto in alpn {
@@ -669,10 +627,8 @@ fn build_chrome_client_hello(
         }
     }
 
-    // 0x0005: status_request (OCSP)
     middle_exts.push((0x0005, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
 
-    // 0x000d: signature_algorithms
     {
         let sigs: [u16; 8] = [
             0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
@@ -685,22 +641,20 @@ fn build_chrome_client_hello(
         middle_exts.push((0x000d, d));
     }
 
-    // 0x0012: signed_certificate_timestamp
     middle_exts.push((0x0012, Vec::new()));
 
-    // 0x0033: key_share (GREASE 1B + X25519MLKEM768 1216B + X25519 32B)
     {
         let mut ks = Vec::with_capacity(1280);
-        // GREASE key_share entry
+
         ks.extend_from_slice(&grease_grp.to_be_bytes());
         ks.extend_from_slice(&1_u16.to_be_bytes());
         ks.push(0x00);
-        // X25519MLKEM768 entry (ML-KEM-768 1184B ek || X25519 32B pub)
+
         ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
         ks.extend_from_slice(&((mlkem_ek.len() + 32) as u16).to_be_bytes());
         ks.extend_from_slice(mlkem_ek);
         ks.extend_from_slice(x25519_pub);
-        // X25519 entry (32B pub)
+
         ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
         ks.extend_from_slice(&32_u16.to_be_bytes());
         ks.extend_from_slice(x25519_pub);
@@ -711,10 +665,8 @@ fn build_chrome_client_hello(
         middle_exts.push((0x0033, d));
     }
 
-    // 0x002d: psk_key_exchange_modes (psk_dhe_ke)
     middle_exts.push((0x002d, vec![0x01, 0x01]));
 
-    // 0x002b: supported_versions (GREASE, TLS 1.3, TLS 1.2)
     {
         let mut d = Vec::with_capacity(7);
         d.push(6);
@@ -723,43 +675,38 @@ fn build_chrome_client_hello(
         middle_exts.push((0x002b, d));
     }
 
-    // 0x001b: compress_certificate (brotli = 0x0002)
     middle_exts.push((0x001b, vec![0x02, 0x00, 0x02]));
 
-    // 0xfe0d: encrypted_client_hello (Chrome ECH GREASE, 186 bytes)
     {
         let mut ech = vec![0_u8; 186];
-        ech[0] = 0x00; // outer
+        ech[0] = 0x00;
         ech[1] = 0x00;
-        ech[2] = 0x01; // KDF: HKDF-SHA256
+        ech[2] = 0x01;
         ech[3] = 0x00;
-        ech[4] = 0x01; // AEAD: AES-128-GCM
-        ech[5] = rand_idx[5]; // random config_id
+        ech[4] = 0x01;
+        ech[5] = rand_idx[5];
         ech[6] = 0x00;
-        ech[7] = 0x20; // enc len = 32
+        ech[7] = 0x20;
         rng.fill_bytes(&mut ech[8..40]);
         ech[40] = 0x00;
-        ech[41] = 0x90; // payload len = 144
+        ech[41] = 0x90;
         rng.fill_bytes(&mut ech[42..186]);
         middle_exts.push((0xfe0d, ech));
     }
 
-    // 0x44cd: application_settings (ALPS for h2)
     middle_exts.push((0x44cd, vec![0x00, 0x03, 0x02, b'h', b'2']));
 
-    // Chrome 106+ randomizes middle extension order.
     middle_exts.shuffle(&mut rng);
 
     let mut exts_wire = Vec::with_capacity(1800);
-    // Leading GREASE extension (0 bytes)
+
     write_ext(&mut exts_wire, grease_ext1, &[]);
     for (et, ed) in &middle_exts {
         write_ext(&mut exts_wire, *et, ed);
     }
-    // Trailing GREASE extension (1 zero byte)
+
     write_ext(&mut exts_wire, grease_ext2, &[0x00]);
 
-    // RFC 8446 §4.2.11: pre_shared_key (0x0029) MUST be the very last extension.
     let binder_info = if let Some(t) = ticket {
         let hlen = t.suite.hash_len();
         let elapsed_ms = u32::try_from(t.received_at.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -813,10 +760,6 @@ fn write_ext(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-// ---------------------------------------------------------------------------
-// ServerHello & EncryptedExtensions Parsers
-// ---------------------------------------------------------------------------
-
 struct ParsedServerHello {
     cipher_suite: u16,
     key_share_group: u16,
@@ -836,7 +779,7 @@ fn parse_server_hello(hs: &[u8]) -> Result<ParsedServerHello> {
         ));
     }
     let mut pos = 4;
-    pos += 2; // legacy_version
+    pos += 2;
     let random = &hs[pos..pos + 32];
     pos += 32;
     if random == HRR_RANDOM {
@@ -853,7 +796,7 @@ fn parse_server_hello(hs: &[u8]) -> Result<ParsedServerHello> {
     }
     let cipher_suite = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
     pos += 2;
-    pos += 1; // legacy_compression_method
+    pos += 1;
     let ext_len = usize::from(u16::from_be_bytes([hs[pos], hs[pos + 1]]));
     pos += 2;
     let ext_end = (pos + ext_len).min(hs.len());
@@ -1040,10 +983,6 @@ fn pop_handshake_message(buf: &mut BytesMut) -> Option<(u8, Vec<u8>)> {
     let raw = buf.split_to(4 + mlen).to_vec();
     Some((mtype, raw))
 }
-
-// ---------------------------------------------------------------------------
-// RFC 8446 TLS 1.3 Key Schedule & Record AEAD Cipher
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tls13Suite {
@@ -1244,7 +1183,7 @@ impl Tls13RecordCipher {
         let nonce = self.next_nonce();
         let mut buf = ciphertext.to_vec();
         self.cipher.decrypt_in_place(&nonce, &hdr, &mut buf)?;
-        // Strip trailing zero padding per RFC 8446 Section 5.4.
+
         while buf.last() == Some(&0) {
             buf.pop();
         }
@@ -1299,7 +1238,6 @@ mod tests {
         let srv_kx = srv_task.await.unwrap();
         assert_eq!(srv_kx, Some(rustls::NamedGroup::X25519MLKEM768));
 
-        // Second connection reuses the cached NewSessionTicket via TLS 1.3 PSK resumption!
         let (c2_io, s2_io) = tokio::io::duplex(64 * 1024);
         let resumed_srv = Arc::clone(&server);
         let resumed_task = tokio::spawn(async move {

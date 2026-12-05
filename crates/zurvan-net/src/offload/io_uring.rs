@@ -1,5 +1,3 @@
-//! Opt-in Linux `io_uring` capability probe and [`IoBackend`] with automatic `tokio` fallback.
-
 use std::net::SocketAddr;
 
 use zurvan_common::{BoxFuture, BoxedPacketConn, BoxedStream, Result};
@@ -7,18 +5,15 @@ use zurvan_common::{BoxFuture, BoxedPacketConn, BoxedStream, Result};
 use crate::backend::{AsyncTcpListener, IoBackend, IoBackendKind, TokioIoBackend};
 use crate::options::{TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
 
-/// Runtime probe result for Linux `io_uring` availability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IoUringCapabilities {
     pub available: bool,
     pub reason: &'static str,
 }
 
-/// Probes whether Linux `io_uring` is enabled on this host.
 pub fn probe_io_uring_support() -> IoUringCapabilities {
     #[cfg(target_os = "linux")]
     {
-        // Check sysctl `/proc/sys/kernel/io_uring_disabled` (0 = enabled, 1 = privileged, 2 = disabled).
         if let Ok(val) = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled") {
             match val.trim() {
                 "0" => {
@@ -56,8 +51,6 @@ pub fn probe_io_uring_support() -> IoUringCapabilities {
     }
 }
 
-/// Opt-in `io_uring`-capable [`IoBackend`] with automatic fallback to [`TokioIoBackend`] on
-/// unsupported kernels or non-Linux operating systems.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveIoBackend {
     prefer_io_uring: bool,
@@ -66,7 +59,6 @@ pub struct AdaptiveIoBackend {
 }
 
 impl AdaptiveIoBackend {
-    /// Creates a new backend, activating `io_uring` only when requested AND supported by the kernel.
     pub fn new(prefer_io_uring: bool) -> Self {
         let caps = probe_io_uring_support();
         Self {
@@ -76,12 +68,10 @@ impl AdaptiveIoBackend {
         }
     }
 
-    /// Returns `true` if `io_uring` was both requested and detected as available.
     pub const fn is_io_uring_active(&self) -> bool {
         self.io_uring_active
     }
 
-    /// Returns whether `io_uring` was requested by configuration.
     pub const fn prefer_io_uring(&self) -> bool {
         self.prefer_io_uring
     }

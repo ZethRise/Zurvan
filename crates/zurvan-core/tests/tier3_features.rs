@@ -1,11 +1,3 @@
-//! Tier 3 protocol & transport integration tests:
-//! 1. VMess AEAD (`vmess://` URI parsing, KDF/AuthID/Header sealing, `VmessOutbound` construction).
-//! 2. Live SOCKS5 Outbound (with RFC 1929 auth) -> Zurvan `Socks5Inbound` -> TCP echo.
-//! 3. Live HTTP CONNECT Outbound (with Basic auth) -> Zurvan `HttpInbound` -> TCP echo.
-//! 4. Live Tunnel Inbound (`dokodemo-door`) -> `ZurvanEngine` -> TCP echo.
-//! 5. Live WireGuard / AmneziaWG Outbound UDP junk + obfuscated Handshake Initiation.
-//! 6. Live `MuxOutbound` multiplexing multiple concurrent logical streams over one carrier.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +58,7 @@ fn vmess_uri_parsing_and_aead_header_sealing() {
         &Address::from_domain("example.com", 443),
     )
     .unwrap();
-    // 16 (AuthID) + 18 (enc_len) + 8 (nonce) + enc_header (>= 60 bytes)
+
     assert!(sealed.len() > 80);
 
     let vmess_ob = VmessOutbound::new(VmessOutboundConfig {
@@ -85,7 +77,6 @@ fn vmess_uri_parsing_and_aead_header_sealing() {
 
 #[tokio::test]
 async fn live_socks5_http_outbounds_and_tunnel_inbound_e2e() {
-    // 1. Live TCP echo server
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo.local_addr().unwrap();
     tokio::spawn(async move {
@@ -101,7 +92,6 @@ async fn live_socks5_http_outbounds_and_tunnel_inbound_e2e() {
         }
     });
 
-    // 2. Reserve 3 local ports for Socks5Inbound, HttpInbound, and TunnelInbound
     let free_port = || {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -155,7 +145,6 @@ final = "direct"
         "test",
     );
 
-    // A. Live Socks5Outbound (with auth) -> Socks5Inbound -> Echo
     let s5 = Socks5Outbound::new(Socks5OutboundConfig {
         tag: "s5-out".to_owned(),
         server: "127.0.0.1".to_owned(),
@@ -170,7 +159,6 @@ final = "direct"
     s5_stream.read_exact(&mut s5_reply).await.unwrap();
     assert_eq!(&s5_reply, b"via-socks5-out");
 
-    // B. Live HttpOutbound (with Basic auth) -> HttpInbound -> Echo
     let http_ob = HttpOutbound::new(HttpOutboundConfig {
         tag: "http-out".to_owned(),
         server: "127.0.0.1".to_owned(),
@@ -186,7 +174,6 @@ final = "direct"
     http_stream.read_exact(&mut http_reply).await.unwrap();
     assert_eq!(&http_reply, b"via-http-out");
 
-    // C. Live TunnelInbound (dokodemo-door) -> Echo
     let mut tun_cli = TcpStream::connect(format!("127.0.0.1:{tunnel_port}"))
         .await
         .unwrap();
@@ -235,7 +222,7 @@ async fn wireguard_amnezia_outbound_sends_junk_and_obfuscated_handshake() {
     wg.send_handshake_init(&cli_sock, peer_addr).await.unwrap();
 
     let mut buf = [0_u8; 512];
-    // 2 junk packets + 1 S1-prefixed 148-byte handshake init (160 bytes)
+
     let mut lengths = Vec::new();
     for _ in 0..3 {
         let (n, _) = udp_peer.recv_from(&mut buf).await.unwrap();

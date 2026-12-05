@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Phase 39: 72-hour continuous soak monitor logging RSS, VSZ, open FDs, and CPU% every 60s.
-# Usage: ./scripts/soak_monitor.sh <zurvan_pid> [output_csv]
 
 set -euo pipefail
 

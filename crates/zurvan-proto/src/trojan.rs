@@ -1,5 +1,3 @@
-//! Trojan protocol (SHA-224 auth over TLS/REALITY with transparent HTTP fallback).
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -13,7 +11,6 @@ use zurvan_common::{
 };
 use zurvan_crypto::constant_time_eq;
 
-/// Trojan command byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TrojanCommand {
@@ -21,7 +18,6 @@ pub enum TrojanCommand {
     UdpAssociate = 0x03,
 }
 
-/// Decoded Trojan request header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrojanRequest {
     pub user: String,
@@ -29,7 +25,6 @@ pub struct TrojanRequest {
     pub destination: Address,
 }
 
-/// Computes the 56-byte lowercase hex SHA-224 Trojan password hash.
 pub fn trojan_password_hash(password: &str) -> [u8; 56] {
     use std::fmt::Write as _;
     let digest = Sha224::digest(password.as_bytes());
@@ -42,7 +37,6 @@ pub fn trojan_password_hash(password: &str) -> [u8; 56] {
     out
 }
 
-/// Writes a Trojan client request header to `writer`.
 pub async fn write_trojan_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     password: &str,
@@ -79,7 +73,6 @@ pub async fn write_trojan_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Outcome of [`TrojanServer::handle_connection`].
 pub enum TrojanAcceptOutcome {
     Authorized(TrojanRequest, BoxedStream),
     FallbackCompleted { bytes_up: u64, bytes_down: u64 },
@@ -101,7 +94,6 @@ impl std::fmt::Debug for TrojanAcceptOutcome {
     }
 }
 
-/// Trojan server with constant-time SHA-224 authentication and transparent HTTP fallback.
 #[derive(Debug, Clone)]
 pub struct TrojanServer {
     users: HashMap<[u8; 56], String>,
@@ -109,7 +101,6 @@ pub struct TrojanServer {
 }
 
 impl TrojanServer {
-    /// Creates a new [`TrojanServer`] with optional transparent fallback address.
     pub fn new(fallback_addr: Option<SocketAddr>) -> Self {
         Self {
             users: HashMap::new(),
@@ -117,19 +108,17 @@ impl TrojanServer {
         }
     }
 
-    /// Registers a user with their plaintext password (stored only as SHA-224 hex hash).
     pub fn add_user(&mut self, name: impl Into<String>, password: &str) {
         let hash = trojan_password_hash(password);
         self.users.insert(hash, name.into());
     }
 
-    /// Authenticates an incoming stream or transparently relays unauthorized probes to `fallback_addr`.
     pub async fn handle_connection(
         &self,
         mut stream: BoxedStream,
         cancel: CancellationToken,
     ) -> Result<TrojanAcceptOutcome> {
-        let mut peek = [0_u8; 58]; // 56-byte hash + "\r\n"
+        let mut peek = [0_u8; 58];
         let mut filled = 0_usize;
         while filled < peek.len() {
             let n = stream.read(&mut peek[filled..]).await?;
@@ -137,7 +126,7 @@ impl TrojanServer {
                 break;
             }
             filled += n;
-            // If we already see a non-hex byte (e.g. HTTP "GET /..."), fall back immediately!
+
             if filled >= 4 && !peek[..filled.min(56)].iter().all(u8::is_ascii_hexdigit) {
                 break;
             }
@@ -202,7 +191,6 @@ impl TrojanServer {
             ));
         }
 
-        // Unauthenticated probe: transparently proxy peeked bytes + stream to fallback HTTP server.
         let Some(fallback) = self.fallback_addr else {
             return Err(ZurvanError::Protocol(
                 "Trojan auth failed (no fallback)".to_owned(),
@@ -236,7 +224,6 @@ impl TrojanServer {
     }
 }
 
-/// Configuration for a live [`TrojanOutbound`] client.
 #[derive(Debug, Clone)]
 pub struct TrojanOutboundConfig {
     pub tag: String,
@@ -248,7 +235,6 @@ pub struct TrojanOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-/// Live Trojan client outbound supporting TLS 1.3, REALITY, WebSocket, and HTTPUpgrade.
 #[derive(Debug)]
 pub struct TrojanOutbound {
     config: TrojanOutboundConfig,
@@ -257,7 +243,6 @@ pub struct TrojanOutbound {
 }
 
 impl TrojanOutbound {
-    /// Construct and validate a [`TrojanOutbound`].
     pub fn new(config: TrojanOutboundConfig) -> Result<Self> {
         use crate::vless::VlessSecurity;
         use base64::Engine;
@@ -528,7 +513,7 @@ impl zurvan_common::PacketConn for TrojanUdpPacketConn {
                     )));
                 }
             };
-            let mut meta_tail = [0_u8; 6]; // port(2) + length(2) + CRLF(2)
+            let mut meta_tail = [0_u8; 6];
             r.read_exact(&mut meta_tail).await?;
             let port = u16::from_be_bytes([meta_tail[0], meta_tail[1]]);
             let plen = usize::from(u16::from_be_bytes([meta_tail[2], meta_tail[3]]));
@@ -620,7 +605,6 @@ impl zurvan_common::Outbound for TrojanOutbound {
     }
 }
 
-/// Live Trojan server inbound listener (TLS 1.3 or plaintext + transparent HTTP fallback).
 pub struct TrojanInbound {
     tag: String,
     listen: SocketAddr,
@@ -640,7 +624,6 @@ impl std::fmt::Debug for TrojanInbound {
 }
 
 impl TrojanInbound {
-    /// Create a new Trojan server inbound listener.
     pub fn new(
         tag: impl Into<String>,
         listen: SocketAddr,

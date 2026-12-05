@@ -1,5 +1,3 @@
-//! Network address and transport protocol primitives.
-
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -8,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ZurvanError;
 
-/// Layer-4 transport network kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
@@ -25,7 +22,6 @@ impl fmt::Display for Network {
     }
 }
 
-/// Destination host component (IP address or domain name).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Host {
     Ip(IpAddr),
@@ -41,7 +37,6 @@ impl fmt::Display for Host {
     }
 }
 
-/// Unified proxy target address (`IP:port` or `domain:port`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Address {
     pub host: Host,
@@ -49,7 +44,6 @@ pub struct Address {
 }
 
 impl Address {
-    /// Creates an [`Address`] from a resolved [`SocketAddr`].
     pub const fn from_socket_addr(addr: SocketAddr) -> Self {
         Self {
             host: Host::Ip(addr.ip()),
@@ -57,7 +51,6 @@ impl Address {
         }
     }
 
-    /// Creates an [`Address`] from an [`IpAddr`] and port.
     pub const fn from_ip(ip: IpAddr, port: u16) -> Self {
         Self {
             host: Host::Ip(ip),
@@ -65,7 +58,6 @@ impl Address {
         }
     }
 
-    /// Creates an [`Address`] from a domain name and port.
     pub fn from_domain(domain: impl Into<String>, port: u16) -> Self {
         Self {
             host: Host::Domain(domain.into()),
@@ -73,7 +65,6 @@ impl Address {
         }
     }
 
-    /// Returns a [`SocketAddr`] if the host is already an IP address.
     pub const fn as_socket_addr(&self) -> Option<SocketAddr> {
         match self.host {
             Host::Ip(ip) => Some(SocketAddr::new(ip, self.port)),
@@ -81,7 +72,6 @@ impl Address {
         }
     }
 
-    /// Returns the domain string if this address targets a hostname.
     pub fn domain(&self) -> Option<&str> {
         match &self.host {
             Host::Domain(domain) => Some(domain.as_str()),

@@ -1,12 +1,8 @@
-//! Hardware-accelerated AEAD ciphers (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`)
-//! powered by `aws-lc-rs` (AES-NI / VAES / AVX2 / ARMv8 Crypto assembly).
-
 use aws_lc_rs::aead::{
     AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
 };
 use zurvan_common::{Result, ZurvanError};
 
-/// Supported AEAD cipher suites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AeadAlgorithm {
     Aes128Gcm,
@@ -15,7 +11,6 @@ pub enum AeadAlgorithm {
 }
 
 impl AeadAlgorithm {
-    /// Key length in bytes.
     pub const fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm => 16,
@@ -23,12 +18,10 @@ impl AeadAlgorithm {
         }
     }
 
-    /// Standard 96-bit nonce length (12 bytes).
     pub const fn nonce_len(self) -> usize {
         12
     }
 
-    /// Authentication tag length (16 bytes).
     pub const fn tag_len(self) -> usize {
         16
     }
@@ -42,8 +35,6 @@ impl AeadAlgorithm {
     }
 }
 
-/// Ready-to-use hardware-accelerated AEAD cipher instance supporting zero-copy in-place sealing
-/// and opening via `aws-lc-rs`.
 pub struct AeadCipher {
     algorithm: AeadAlgorithm,
     key: LessSafeKey,
@@ -58,7 +49,6 @@ impl std::fmt::Debug for AeadCipher {
 }
 
 impl AeadCipher {
-    /// Constructs a new [`AeadCipher`] from `algorithm` and `key`.
     pub fn new(algorithm: AeadAlgorithm, key: &[u8]) -> Result<Self> {
         if key.len() != algorithm.key_len() {
             return Err(ZurvanError::Protocol(format!(
@@ -75,12 +65,10 @@ impl AeadCipher {
         })
     }
 
-    /// Returns the cipher's [`AeadAlgorithm`].
     pub const fn algorithm(&self) -> AeadAlgorithm {
         self.algorithm
     }
 
-    /// Encrypts `buffer` in-place, appending the 16-byte authentication tag.
     pub fn encrypt_in_place(
         &self,
         nonce: &[u8; 12],
@@ -93,7 +81,6 @@ impl AeadCipher {
             .map_err(|_| ZurvanError::Protocol("AEAD encryption failed".to_owned()))
     }
 
-    /// Decrypts and verifies `buffer` in-place, stripping the trailing 16-byte authentication tag.
     pub fn decrypt_in_place(
         &self,
         nonce: &[u8; 12],

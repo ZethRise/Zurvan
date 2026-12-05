@@ -1,8 +1,3 @@
-//! Remote HTTP/HTTPS Subscription & GeoData (`.zrs` rule-set) manager.
-//!
-//! Uses `zurvan_net::connect_tcp_host` + `zurvan_tls::TlsClient` with redirect following and
-//! chunked transfer decoding — zero external HTTP client crate bloat.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,7 +12,6 @@ use zurvan_tls::{TlsClient, TlsClientOptions};
 
 use crate::ping::ParsedPingUrl;
 
-/// Fetch raw bytes from an `http://` or `https://` URL (following up to 5 redirects).
 pub async fn fetch_url_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     let mut current = url.to_owned();
     for _ in 0..5 {
@@ -147,7 +141,6 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Fetch and parse a remote subscription URL (Base64 share URIs or plain share URIs).
 pub async fn fetch_subscription_outbounds(
     url: &str,
     timeout: Duration,
@@ -158,13 +151,10 @@ pub async fn fetch_subscription_outbounds(
     parse_subscription(&text).map_err(|e| ZurvanError::Other(e.to_string()))
 }
 
-/// Build a ready-to-run [`Config`] from subscription `nodes` with automatic `urltest` (auto-fastest),
-/// `selector` (manual), `direct`, and `block` outbounds.
 pub fn build_subscription_config(nodes: Vec<OutboundConfig>, listen: &str, port: u16) -> Config {
     let mut node_tags = Vec::with_capacity(nodes.len());
     let mut outbounds = Vec::with_capacity(nodes.len() + 4);
 
-    // Ensure unique tags across subscription entries.
     let mut seen = std::collections::HashSet::new();
     for (idx, mut ob) in nodes.into_iter().enumerate() {
         let base = if ob.tag.trim().is_empty() {
@@ -239,8 +229,6 @@ pub fn build_subscription_config(nodes: Vec<OutboundConfig>, listen: &str, port:
     }
 }
 
-/// Download a remote GeoIP/GeoSite rule-set (sing-box JSON or plain CIDR/domain text list)
-/// and compile it directly into a zero-copy mmap `.zrs` archive at `output_zrs`.
 pub async fn fetch_and_compile_geodata(
     url: &str,
     output_zrs: &Path,

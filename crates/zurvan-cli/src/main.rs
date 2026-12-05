@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-//! Zurvan CLI binary (`zurvan`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,184 +53,135 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the Zurvan proxy core from a config file or a share URI (`vless://`, etc.).
     Run {
-        /// Path to a TOML/JSON/YAML configuration file.
         #[arg(short = 'c', long = "config", conflicts_with = "uri")]
         config: Option<PathBuf>,
 
-        /// Quick-start directly from a share URI (e.g. `vless://...`).
         #[arg(long = "uri", conflicts_with = "config")]
         uri: Option<String>,
 
-        /// Local SOCKS5/HTTP mixed listen address when using `--uri`.
         #[arg(long = "listen", default_value = "127.0.0.1:1080")]
         listen: String,
 
-        /// Automatically configure the OS desktop System Proxy (Windows/GNOME/KDE/macOS) and restore on exit.
         #[arg(long = "system-proxy")]
         system_proxy: bool,
 
-        /// Enable full-system TUN mode (Linux `/dev/net/tun`, Windows Wintun, or macOS `utun` + auto-route; requires root / Administrator).
         #[arg(long = "tun")]
         tun: bool,
 
-        /// TUN interface name when using `--tun`.
         #[arg(long = "tun-name", default_value = "zurvan0")]
         tun_name: String,
 
-        /// Enable Linux kernel TPROXY transparent proxy + auto-nftables (requires root / CAP_NET_ADMIN).
         #[arg(long = "tproxy")]
         tproxy: bool,
 
-        /// Listen port for `--tproxy`.
         #[arg(long = "tproxy-port", default_value_t = 12345)]
         tproxy_port: u16,
 
-        /// Enable client-side TLS ClientHello fragmentation to defeat SNI DPI (optional `min-max:min_ms-max_ms`, e.g. `10-40:5-15`).
         #[arg(long = "fragment", num_args = 0..=1, default_missing_value = "auto")]
         fragment: Option<String>,
 
-        /// Enable transparent FakeIP (`198.18.0.0/15`) DNS port-53 hijacking in TUN mode.
         #[arg(long = "fakeip")]
         fakeip: bool,
 
-        /// Explicitly override config format auto-detection.
         #[arg(long = "format", value_enum)]
         format: Option<FormatArg>,
     },
 
-    /// Parse and cross-validate a configuration file without starting the proxy.
     Check {
-        /// Path to the configuration file (.toml, .json, .yaml, .yml).
         #[arg(short = 'c', long = "config")]
         config: PathBuf,
 
-        /// Explicitly override format auto-detection.
         #[arg(long = "format", value_enum)]
         format: Option<FormatArg>,
 
-        /// Print the parsed configuration with all secrets redacted.
         #[arg(long = "dump-redacted")]
         dump_redacted: bool,
     },
 
-    /// Compile plain CIDR/domain lists or sing-box JSON rule-sets into zero-copy `.zrs` archives.
     CompileRules {
-        /// Input rule file (.txt, .list, or sing-box .json).
         #[arg(short = 'i', long = "input")]
         input: PathBuf,
 
-        /// Output `.zrs` binary path.
         #[arg(short = 'o', long = "output")]
         output: PathBuf,
     },
 
-    /// Probe a candidate REALITY camouflage target for TLS 1.3, H2, and X25519/PQC parity.
     RealityCheck {
-        /// Target host[:port] (defaults to port 443).
         target: String,
     },
 
-    /// Convert an Xray-core or sing-box JSON configuration into canonical Zurvan TOML/JSON/YAML.
     Convert {
-        /// Input Xray-core or sing-box JSON file.
         #[arg(short = 'i', long = "input")]
         input: PathBuf,
 
-        /// Output path (prints to stdout if omitted).
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Source format (`auto`, `sing-box`, `xray`).
         #[arg(long = "from", value_enum, default_value = "auto")]
         from: CompatArg,
 
-        /// Output format (`toml`, `json`, `yaml`).
         #[arg(long = "to", value_enum, default_value = "toml")]
         to: FormatArg,
     },
 
-    /// Measure TCP handshake ping and/or end-to-end Real Delay (HTTP 204) for share URIs or configs.
     Ping {
-        /// Path to a TOML/JSON/YAML configuration file.
         #[arg(short = 'c', long = "config", conflicts_with_all = ["uri", "sub"])]
         config: Option<PathBuf>,
 
-        /// Single share URI (`vless://`, `trojan://`, `ss://`, `hy2://`, `tuic://`, `anytls://`).
         #[arg(long = "uri", conflicts_with_all = ["config", "sub"])]
         uri: Option<String>,
 
-        /// Path to a Base64 or newline-separated subscription file of share URIs.
         #[arg(long = "sub", conflicts_with_all = ["config", "uri"])]
         sub: Option<PathBuf>,
 
-        /// Probe mode: `both` (TCP + Real Delay), `tcp` (tcping only), or `real` (HTTP 204 through proxy).
         #[arg(long = "mode", value_enum, default_value = "both")]
         mode: PingModeArg,
 
-        /// Target HTTP/HTTPS URL for Real Delay probing.
         #[arg(long = "url", default_value = zurvan_core::DEFAULT_PING_URL)]
         url: String,
 
-        /// Per-probe timeout in milliseconds.
         #[arg(long = "timeout", default_value_t = 5000)]
         timeout_ms: u64,
 
-        /// Number of TCP ping samples per node.
         #[arg(long = "count", default_value_t = 1)]
         count: usize,
 
-        /// Maximum concurrent probes when testing multiple nodes.
         #[arg(long = "concurrency", default_value_t = 16)]
         concurrency: usize,
 
-        /// Output machine-readable JSON instead of a table.
         #[arg(long = "json")]
         json: bool,
     },
 
-    /// Fetch a remote subscription URL and generate a ready-to-run Zurvan config with auto-fastest `urltest`.
     Sub {
-        /// Remote HTTP/HTTPS subscription URL.
         url: String,
 
-        /// Output TOML/JSON/YAML config file (prints to stdout if omitted).
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Local mixed proxy listen address for the generated config.
         #[arg(long = "listen", default_value = "127.0.0.1:1080")]
         listen: String,
 
-        /// Fetch timeout in milliseconds.
         #[arg(long = "timeout", default_value_t = 10000)]
         timeout_ms: u64,
     },
 
-    /// Download a remote GeoIP/GeoSite rule-set (sing-box JSON or CIDR/domain list) and compile to `.zrs`.
     Geodata {
-        /// Remote HTTP/HTTPS URL of the rule-set / GeoIP / GeoSite list.
         url: String,
 
-        /// Output `.zrs` binary archive path.
         #[arg(short = 'o', long = "output")]
         output: PathBuf,
 
-        /// Fetch timeout in milliseconds.
         #[arg(long = "timeout", default_value_t = 15000)]
         timeout_ms: u64,
     },
 
-    /// Display version, allocator, and build metadata.
     Version,
 
-    /// Diagnose host kernel capabilities (`io_uring`, `kTLS`, `splice`, BBR, TUN, IPv6, `nofile`).
     Doctor,
 
-    /// Generate cryptographic credentials (UUID, X25519, REALITY shortId, ML-KEM-768, SS-2022 PSK).
     Keygen {
-        /// Credential type to generate (`all`, `uuid`, `x25519`, `reality`, `mlkem768`, `ss2022`).
         #[arg(value_enum, default_value = "all")]
         kind: KeygenKind,
     },
@@ -708,8 +658,6 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         }
     });
 
-    // All OS guards (TUN routes, TPROXY nftables, System Proxy) have already been rolled back.
-    // Don't block process exit waiting for orphaned `spawn_blocking` DNS threads to time out.
     rt.shutdown_background();
     exit_code
 }

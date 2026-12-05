@@ -1,43 +1,39 @@
-//! Automatic system route & DNS setup with guaranteed RAII rollback on exit/drop.
-
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tracing::{debug, warn};
 
-/// System routing configuration for the TUN interface.
 #[derive(Debug, Clone)]
 pub struct TunRouteConfig {
-    /// Target TUN interface name.
     pub interface: String,
-    /// Install default routes (`0.0.0.0/0`, `::/0`) pointing into the TUN.
+
     pub auto_route: bool,
-    /// Block non-TUN egress leaks when `auto_route` is enabled.
+
     pub strict_route: bool,
-    /// Subnets excluded from TUN routing (e.g. LAN, upstream proxy server IPs).
+
     pub excluded_subnets: Vec<IpNet>,
-    /// Interfaces excluded from TUN capture.
+
     pub excluded_interfaces: Vec<String>,
-    /// Optional DNS servers to hijack into the TUN stack.
+
     pub dns_servers: Vec<IpAddr>,
-    /// Policy routing table ID on Linux.
+
     pub route_table: u32,
-    /// Firewall mark used to bypass TUN routing loops.
+
     pub bypass_fwmark: u32,
-    /// Windows Wintun adapter `NET_LUID` (populated by `WindowsTunDevice::adapter_luid()`).
+
     pub interface_luid: Option<u64>,
-    /// Windows physical egress NIC `if_index` for RFC1918 bypass routes.
+
     pub egress_if_index: Option<u32>,
-    /// Physical default gateway IP (used on macOS for RFC1918 LAN/AirDrop bypass routes).
+
     pub egress_gateway: Option<IpAddr>,
-    /// Active macOS Network Service name (e.g. `"Wi-Fi"`) for Split-DNS hijack & restore.
+
     pub macos_service: Option<String>,
-    /// Assigned IPv4 address + prefix for the TUN adapter (used by Windows IP Helper / macOS `ifconfig`).
+
     pub inet4_address: Option<Ipv4Net>,
-    /// Assigned IPv6 address + prefix for the TUN adapter (used by Windows IP Helper / macOS `ifconfig`).
+
     pub inet6_address: Option<Ipv6Net>,
-    /// Interface MTU (used by Windows `SetIpInterfaceEntry` / macOS `ifconfig`).
+
     pub mtu: u16,
 }
 
@@ -66,14 +62,12 @@ impl Default for TunRouteConfig {
     }
 }
 
-/// A single idempotent OS route/rule action paired with its rollback inverse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteAction {
     pub apply_cmd: String,
     pub rollback_cmd: String,
 }
 
-/// Build the platform-specific route installation & rollback plan for a [`TunRouteConfig`].
 pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
     let mut actions = Vec::new();
     if !cfg.auto_route {
@@ -133,8 +127,6 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
     actions
 }
 
-/// Apply `ip` commands using `ip -batch -` (IPv4) and `ip -6 -batch -` (IPv6).
-/// When `force` is true, passes `-force` so `ip` continues past already-deleted entries.
 fn run_ip_batch(cmds: &[&str], force: bool) -> zurvan_common::Result<()> {
     let mut v4_script = String::new();
     let mut v6_script = String::new();
@@ -194,10 +186,9 @@ fn exec_ip_batch(args: &[&str], script: &str, ignore_err: bool) -> zurvan_common
     }
     Ok(())
 }
-/// Callback invoked for each rollback command when [`RouteGuard`] drops.
+
 pub type RollbackExecutor = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// RAII guard guaranteeing that installed system routes are rolled back in reverse order on drop.
 pub struct RouteGuard {
     applied: Mutex<Vec<RouteAction>>,
     executor: RollbackExecutor,
@@ -218,10 +209,6 @@ impl std::fmt::Debug for RouteGuard {
 }
 
 impl RouteGuard {
-    /// Install a planned set of actions using the provided apply/rollback executors.
-    ///
-    /// If any `apply` step returns an error, all previously applied steps are rolled back
-    /// immediately before returning.
     pub fn apply_with<F>(
         plan: Vec<RouteAction>,
         mut apply_exec: F,
@@ -253,14 +240,6 @@ impl RouteGuard {
         })
     }
 
-    /// Apply a [`TunRouteConfig`] directly to the live OS routing table with RAII rollback.
-    ///
-    /// - On Linux: batches all `ip` commands into a single `ip -batch -` invocation.
-    /// - On macOS: configures `utunN` via `ifconfig`, installs split-default & LAN bypass
-    ///   routes via `/sbin/route`, configures Split-DNS via `networksetup`, and restores all
-    ///   state verbatim on drop.
-    /// - On Windows: uses IP Helper API (`CreateUnicastIpAddressEntry`, `SetIpInterfaceEntry`,
-    ///   `SetInterfaceDnsSettings`, `CreateIpForwardEntry2`) with full RAII rollback.
     pub fn apply_system(cfg: &TunRouteConfig) -> zurvan_common::Result<Self> {
         #[cfg(windows)]
         {
@@ -292,7 +271,6 @@ impl RouteGuard {
             });
 
             if cfg!(target_os = "linux") && plan.iter().all(|a| a.apply_cmd.starts_with("ip ")) {
-                // Clear any stale rules from a prior hard-killed run before applying.
                 let rb_refs: Vec<&str> =
                     plan.iter().rev().map(|a| a.rollback_cmd.as_str()).collect();
                 let _ = run_ip_batch(&rb_refs, true);
@@ -313,7 +291,6 @@ impl RouteGuard {
         }
     }
 
-    /// Manually roll back all routes immediately (idempotent).
     pub fn rollback_now(&self) {
         #[cfg(windows)]
         if let Ok(mut slot) = self.windows_rollback.lock()
@@ -404,7 +381,6 @@ mod windows_route {
         installed_routes: Vec<MIB_IPFORWARD_ROW2>,
     }
 
-    // SAFETY: `MIB_IPFORWARD_ROW2` and `GUID` are plain C POD structs with no thread affinity.
     #[allow(unsafe_code)]
     unsafe impl Send for WindowsRouteState {}
 
@@ -438,7 +414,6 @@ mod windows_route {
     }
 
     fn assign_unicast_v4(luid: NET_LUID_LH, net: Ipv4Net) -> Result<()> {
-        // SAFETY: `InitializeUnicastIpAddressEntry` initializes all fields of `row`.
         #[allow(unsafe_code)]
         let rc = unsafe {
             let mut row: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
@@ -446,7 +421,7 @@ mod windows_route {
             row.InterfaceLuid = luid;
             row.Address = sockaddr_inet_v4(net.addr());
             row.OnLinkPrefixLength = net.prefix_len();
-            row.DadState = 4; // IpDadStatePreferred
+            row.DadState = 4;
             CreateUnicastIpAddressEntry(&raw const row)
         };
         if rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS {
@@ -458,7 +433,6 @@ mod windows_route {
     }
 
     fn assign_unicast_v6(luid: NET_LUID_LH, net: Ipv6Net) -> Result<()> {
-        // SAFETY: `InitializeUnicastIpAddressEntry` initializes all fields of `row`.
         #[allow(unsafe_code)]
         let rc = unsafe {
             let mut row: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
@@ -466,7 +440,7 @@ mod windows_route {
             row.InterfaceLuid = luid;
             row.Address = sockaddr_inet_v6(net.addr());
             row.OnLinkPrefixLength = net.prefix_len();
-            row.DadState = 4; // IpDadStatePreferred
+            row.DadState = 4;
             CreateUnicastIpAddressEntry(&raw const row)
         };
         if rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS {
@@ -478,8 +452,6 @@ mod windows_route {
     }
 
     fn configure_interface_mtu_and_metric(luid: NET_LUID_LH, family: u16, mtu: u16) {
-        // SAFETY: `MIB_IPINTERFACE_ROW` is zero-initialized, queried via `GetIpInterfaceEntry`,
-        // updated, and applied via `SetIpInterfaceEntry`.
         #[allow(unsafe_code)]
         unsafe {
             let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
@@ -499,9 +471,6 @@ mod windows_route {
     }
 
     fn set_adapter_dns(guid: Option<GUID>, interface_name: &str, dns_servers: &[IpAddr]) {
-        // Windows `SetInterfaceDnsSettings` requires separate IPv4 (`DNS_SETTING_NAMESERVER`)
-        // and IPv6 (`DNS_SETTING_IPV6 | DNS_SETTING_NAMESERVER`) calls; mixing address families
-        // in one call fails with ERROR_INVALID_PARAMETER (87).
         let v4_dns: Vec<String> = dns_servers
             .iter()
             .filter(|ip| ip.is_ipv4())
@@ -524,7 +493,7 @@ mod windows_route {
                     NameServer: wide.as_mut_ptr(),
                     ..DNS_INTERFACE_SETTINGS::default()
                 };
-                // SAFETY: `wide` stays alive for the synchronous `SetInterfaceDnsSettings` call.
+
                 #[allow(unsafe_code)]
                 let rc = unsafe { SetInterfaceDnsSettings(g, &raw const settings) };
                 if rc == NO_ERROR {
@@ -546,7 +515,7 @@ mod windows_route {
                     NameServer: wide.as_mut_ptr(),
                     ..DNS_INTERFACE_SETTINGS::default()
                 };
-                // SAFETY: `wide` stays alive for the synchronous `SetInterfaceDnsSettings` call.
+
                 #[allow(unsafe_code)]
                 let rc = unsafe { SetInterfaceDnsSettings(g, &raw const settings) };
                 if rc == NO_ERROR {
@@ -560,7 +529,6 @@ mod windows_route {
             }
         }
 
-        // Fallback to `netsh` for older Windows builds.
         if let Some(v4) = v4_dns.first() {
             let _ = std::process::Command::new("netsh")
                 .args([
@@ -582,7 +550,6 @@ mod windows_route {
         row: &MIB_IPFORWARD_ROW2,
         installed: &mut Vec<MIB_IPFORWARD_ROW2>,
     ) -> Result<()> {
-        // SAFETY: `row` is a properly initialized `MIB_IPFORWARD_ROW2`.
         #[allow(unsafe_code)]
         let rc = unsafe { CreateIpForwardEntry2(row) };
         if rc == NO_ERROR {
@@ -602,7 +569,6 @@ mod windows_route {
         prefix: Ipv4Addr,
         prefix_len: u8,
     ) -> MIB_IPFORWARD_ROW2 {
-        // SAFETY: `InitializeIpForwardEntry` initializes all required defaults.
         #[allow(unsafe_code)]
         unsafe {
             let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
@@ -621,7 +587,6 @@ mod windows_route {
         prefix: Ipv6Addr,
         prefix_len: u8,
     ) -> MIB_IPFORWARD_ROW2 {
-        // SAFETY: `InitializeIpForwardEntry` initializes all required defaults.
         #[allow(unsafe_code)]
         unsafe {
             let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
@@ -637,7 +602,7 @@ mod windows_route {
 
     fn detect_egress_gateway_v4(egress_luid: NET_LUID_LH) -> Option<SOCKADDR_INET> {
         let dest = sockaddr_inet_v4(Ipv4Addr::new(1, 1, 1, 1));
-        // SAFETY: All pointers are valid stack-allocated structs.
+
         #[allow(unsafe_code)]
         unsafe {
             let mut best_route: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
@@ -662,7 +627,6 @@ mod windows_route {
         })?;
         let tun_luid = NET_LUID_LH { Value: luid_raw };
 
-        // 1. Assign IPv4 / IPv6 addresses and configure MTU + low interface metric.
         if let Some(v4) = cfg.inet4_address {
             assign_unicast_v4(tun_luid, v4)?;
             configure_interface_mtu_and_metric(tun_luid, AF_INET, cfg.mtu);
@@ -675,16 +639,14 @@ mod windows_route {
             }
         }
 
-        // Resolve adapter GUID for `SetInterfaceDnsSettings`.
         let mut guid = GUID::from_u128(0);
-        // SAFETY: `tun_luid` and `guid` are valid stack values.
+
         #[allow(unsafe_code)]
         let interface_guid = unsafe {
             (ConvertInterfaceLuidToGuid(&raw const tun_luid, &raw mut guid) == NO_ERROR)
                 .then_some(guid)
         };
 
-        // 2. Configure DNS servers on the Wintun adapter (defaults to 172.19.0.2 / fdfe:dcba:9876::2).
         let dns_servers: Vec<IpAddr> = if cfg.dns_servers.is_empty() {
             let mut defaults = Vec::new();
             if cfg.inet4_address.is_some() {
@@ -712,8 +674,6 @@ mod windows_route {
             });
         }
 
-        // 3. Install split-default routes (0.0.0.0/1 + 128.0.0.0/1, and ::/1 + 8000::/1)
-        //    pointing into the Wintun adapter so we override the default route cleanly.
         let mut try_install = |row: MIB_IPFORWARD_ROW2| -> Result<()> {
             if let Err(err) = install_route_row(&row, &mut installed_routes) {
                 rollback_windows_routes(WindowsRouteState {
@@ -741,10 +701,9 @@ mod windows_route {
             );
         }
 
-        // 4. Install explicit LAN/excluded bypass routes on the physical egress NIC.
         if let Some(egress_idx) = cfg.egress_if_index {
             let mut egress_luid = NET_LUID_LH { Value: 0 };
-            // SAFETY: Valid stack out-pointer.
+
             #[allow(unsafe_code)]
             let ok = unsafe {
                 ConvertInterfaceIndexToLuid(egress_idx, &raw mut egress_luid) == NO_ERROR
@@ -752,11 +711,10 @@ mod windows_route {
             if ok && let Some(next_hop) = detect_egress_gateway_v4(egress_luid) {
                 for subnet in &cfg.excluded_subnets {
                     if let IpNet::V4(v4net) = subnet {
-                        // Skip loopback (already handled by Windows loopback interface).
                         if v4net.addr().is_loopback() {
                             continue;
                         }
-                        // SAFETY: Initialize and populate bypass route row.
+
                         #[allow(unsafe_code)]
                         let row = unsafe {
                             let mut r: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
@@ -782,15 +740,13 @@ mod windows_route {
     }
 
     pub(super) fn rollback_windows_routes(state: WindowsRouteState) {
-        // Delete every installed route in reverse order.
         for row in state.installed_routes.into_iter().rev() {
-            // SAFETY: `row` was previously installed via `CreateIpForwardEntry2`.
             #[allow(unsafe_code)]
             unsafe {
                 let _ = DeleteIpForwardEntry2(&raw const row);
             }
         }
-        // Clear IPv4 & IPv6 DNS settings on the Wintun adapter.
+
         if let Some(g) = state.interface_guid {
             for flags in [
                 u64::from(DNS_SETTING_NAMESERVER),
@@ -802,7 +758,7 @@ mod windows_route {
                     NameServer: std::ptr::null_mut(),
                     ..DNS_INTERFACE_SETTINGS::default()
                 };
-                // SAFETY: Clearing NameServer with NULL resets DNS on the interface.
+
                 #[allow(unsafe_code)]
                 unsafe {
                     let _ = SetInterfaceDnsSettings(g, &raw const settings);
@@ -901,7 +857,6 @@ mod macos_route {
         let iface = cfg.interface.as_str();
         let mtu = cfg.mtu.to_string();
 
-        // 1. Configure utun IPv4 & IPv6 addresses and bring interface up.
         if let Some(v4) = cfg.inet4_address {
             let local = v4.addr().to_string();
             let peer = ipv4_peer_for(v4.addr()).to_string();
@@ -946,9 +901,7 @@ mod macos_route {
             });
         }
 
-        // 2. Install split-default routes pointing into utunN.
         let mut add_route = |add_args: Vec<String>, del_args: Vec<String>| -> Result<()> {
-            // Clear stale route if a prior run crashed.
             let _ = run_cmd("/sbin/route", &del_args);
             if let Err(err) = run_cmd("/sbin/route", &add_args) {
                 rollback_macos_routes(MacOsRouteState {
@@ -1008,7 +961,6 @@ mod macos_route {
             }
         }
 
-        // 3. Install RFC1918 LAN / AirDrop bypass routes via physical default gateway.
         if let Some(IpAddr::V4(gw)) = cfg.egress_gateway {
             let gw_str = gw.to_string();
             for subnet in &cfg.excluded_subnets {
@@ -1033,7 +985,6 @@ mod macos_route {
             }
         }
 
-        // 4. Snapshot and hijack macOS Network Service DNS for Split-DNS / FakeIP.
         if let Some(service) = &cfg.macos_service {
             let prev_dns = snapshot_macos_dns(service);
             let target_dns: Vec<String> = if cfg.dns_servers.is_empty() {

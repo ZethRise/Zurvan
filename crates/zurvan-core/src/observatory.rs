@@ -1,9 +1,3 @@
-//! Background Observatory health-probing engine for `urltest` / `fallback` outbound groups.
-//!
-//! Periodically measures end-to-end real delay (`real_delay_ping`) across group members,
-//! updates `UrlTestOutbound` (with hysteresis tolerance) and `OutboundManager` circuit breakers,
-//! and exposes live per-node health snapshots.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +11,6 @@ use tracing::{debug, info};
 use crate::outbound::{OutboundManager, UrlTestOutbound};
 use crate::ping::{DEFAULT_PING_URL, real_delay_ping};
 
-/// Specification for one `urltest` group monitored by [`Observatory`].
 #[derive(Debug, Clone)]
 pub struct ObservatoryGroupSpec {
     pub tag: String,
@@ -28,7 +21,6 @@ pub struct ObservatoryGroupSpec {
     pub group: Arc<UrlTestOutbound>,
 }
 
-/// Latest health/latency observation for a single outbound node.
 #[derive(Debug, Clone, Serialize)]
 pub struct ObservatoryNodeStatus {
     pub tag: String,
@@ -37,7 +29,6 @@ pub struct ObservatoryNodeStatus {
     pub error: Option<String>,
 }
 
-/// Live background Observatory probing configured `urltest` groups.
 #[derive(Debug)]
 pub struct Observatory {
     manager: Arc<OutboundManager>,
@@ -46,7 +37,6 @@ pub struct Observatory {
 }
 
 impl Observatory {
-    /// Create a new [`Observatory`] monitoring `groups` backed by `manager`.
     pub fn new(manager: Arc<OutboundManager>, groups: Vec<ObservatoryGroupSpec>) -> Self {
         Self {
             manager,
@@ -55,12 +45,10 @@ impl Observatory {
         }
     }
 
-    /// Returns `true` if there are no groups to probe.
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
 
-    /// Snapshot the latest per-node health & latency status map.
     pub fn snapshot(&self) -> BTreeMap<String, ObservatoryNodeStatus> {
         self.statuses
             .iter()
@@ -68,7 +56,6 @@ impl Observatory {
             .collect()
     }
 
-    /// Run one immediate probe cycle across all monitored groups and update their active picks.
     pub async fn probe_once(&self) {
         let sem = Arc::new(Semaphore::new(8));
         for spec in &self.groups {
@@ -120,7 +107,6 @@ impl Observatory {
         }
     }
 
-    /// Spawn the background periodic probe loop until `cancel` is triggered.
     pub fn spawn(self: Arc<Self>, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let min_interval = self
             .groups

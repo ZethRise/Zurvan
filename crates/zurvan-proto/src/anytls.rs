@@ -1,6 +1,3 @@
-//! AnyTLS protocol: SHA-256 password-hash authentication, reusable TLS session framing,
-//! and early-write record splitting/padding defeating TLS-in-TLS heuristics.
-
 use rand::Rng as _;
 use rand::RngCore as _;
 use sha2::{Digest as _, Sha256};
@@ -8,7 +5,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zurvan_common::{Result, ZurvanError};
 use zurvan_crypto::constant_time_eq;
 
-/// AnyTLS session command bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AnyTlsCommand {
@@ -21,7 +17,6 @@ pub enum AnyTlsCommand {
 }
 
 impl AnyTlsCommand {
-    /// Decodes a wire command byte.
     pub fn from_byte(b: u8) -> Result<Self> {
         match b {
             0 => Ok(Self::Waste),
@@ -37,16 +32,14 @@ impl AnyTlsCommand {
     }
 }
 
-/// Configurable early-write splitting and padding scheme defeating TLS-in-TLS DPI.
 #[derive(Debug, Clone, Copy)]
 pub struct AnyTlsPaddingScheme {
-    /// Number of initial packets to apply record splitting & waste padding.
     pub stop_after_packets: u8,
-    /// Minimum random waste padding bytes injected on early writes.
+
     pub min_pad: u16,
-    /// Maximum random waste padding bytes injected on early writes.
+
     pub max_pad: u16,
-    /// Maximum chunk size for early-write record splitting (0 = no split).
+
     pub split_chunk_size: usize,
 }
 
@@ -61,7 +54,6 @@ impl Default for AnyTlsPaddingScheme {
     }
 }
 
-/// Computes the 32-byte SHA-256 password hash used by AnyTLS authentication.
 pub fn anytls_password_hash(password: &str) -> [u8; 32] {
     let digest = Sha256::digest(password.as_bytes());
     let mut out = [0_u8; 32];
@@ -69,7 +61,6 @@ pub fn anytls_password_hash(password: &str) -> [u8; 32] {
     out
 }
 
-/// Performs the AnyTLS client opening authentication write (`sha256(password) + pad_len + pad`).
 pub async fn anytls_client_auth<W: AsyncWrite + Unpin>(
     writer: &mut W,
     password: &str,
@@ -92,7 +83,6 @@ pub async fn anytls_client_auth<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Verifies the AnyTLS client opening authentication header in constant time.
 pub async fn anytls_server_auth<R: AsyncRead + Unpin>(
     reader: &mut R,
     expected_password: &str,
@@ -118,7 +108,6 @@ pub async fn anytls_server_auth<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-/// A decoded AnyTLS multiplexed session frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnyTlsFrame {
     pub command: AnyTlsCommand,
@@ -126,7 +115,6 @@ pub struct AnyTlsFrame {
     pub data: Vec<u8>,
 }
 
-/// Writes an AnyTLS frame, applying early-write splitting and `Waste` padding when `packet_idx < scheme.stop_after_packets`.
 pub async fn write_anytls_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &AnyTlsFrame,
@@ -176,7 +164,6 @@ async fn write_raw_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads the next non-`Waste` AnyTLS frame from `reader` (transparently discarding padding frames).
 pub async fn read_anytls_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AnyTlsFrame> {
     let mut hdr = [0_u8; 7];
     loop {
@@ -199,7 +186,6 @@ pub async fn read_anytls_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<A
     }
 }
 
-/// Configuration for a live [`AnyTlsOutbound`] client.
 #[derive(Debug, Clone)]
 pub struct AnyTlsOutboundConfig {
     pub tag: String,
@@ -211,7 +197,6 @@ pub struct AnyTlsOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-/// Live AnyTLS client outbound over TLS 1.3.
 #[derive(Debug)]
 pub struct AnyTlsOutbound {
     config: AnyTlsOutboundConfig,
@@ -219,7 +204,6 @@ pub struct AnyTlsOutbound {
 }
 
 impl AnyTlsOutbound {
-    /// Construct and validate an [`AnyTlsOutbound`].
     pub fn new(config: AnyTlsOutboundConfig) -> Result<Self> {
         let tcp_alpn: Vec<Vec<u8>> = config
             .alpn

@@ -1,9 +1,3 @@
-//! Native cross-platform TUN engine, userspace L3→L4 packet stack, and RAII route rollback.
-//!
-//! Inherits workspace `deny(unsafe_code)` with narrowly scoped `unsafe` isolated to
-//! Linux `/dev/net/tun` (`linux`), macOS Darwin `utun` (`macos`), Windows Wintun FFI (`windows`),
-//! and Windows IP Helper (`route`).
-
 #[cfg(unix)]
 pub mod android;
 pub mod device;
@@ -60,7 +54,6 @@ mod tests {
         };
         let (stack, mut ch) = TunNetStack::new(cfg);
 
-        // 1. TCP SYN -> SYN-ACK + accepted TunTcpStream -> bidirectional data -> FIN
         let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 45000);
         let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
 
@@ -110,7 +103,6 @@ mod tests {
         drop(tcp_stream);
         assert_eq!(stack.active_tcp_flows(), 0);
 
-        // 2. IPv6 UDP roundtrip
         let v6_cli = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 51000);
         let v6_dns = SocketAddr::new(IpAddr::V6("2606:4700:4700::1111".parse().unwrap()), 53);
         let udp_req = build_udp_packet(v6_cli, v6_dns, b"dns-query").unwrap();
@@ -130,7 +122,6 @@ mod tests {
             ParsedPacket::Tcp(_) | ParsedPacket::Icmp(_) => panic!("expected UDP reply"),
         }
 
-        // 3. Stale flow pruning reaps idle flows deterministically
         let future = Instant::now() + Duration::from_secs(1);
         let (_tcp_pruned, udp_pruned) = stack.prune_stale_flows(future);
         assert_eq!(udp_pruned, 1);
@@ -164,7 +155,7 @@ mod tests {
             assert_eq!(applied_log.lock().unwrap().len(), plan.len());
             assert!(rolled_back.lock().unwrap().is_empty());
         }
-        // Guard dropped -> all routes rolled back in reverse order.
+
         let expected_rb: Vec<String> = plan.iter().rev().map(|a| a.rollback_cmd.clone()).collect();
         assert_eq!(*rolled_back.lock().unwrap(), expected_rb);
     }
@@ -175,11 +166,10 @@ mod tests {
 
         let (stack, mut ch) = TunNetStack::new(TunStackConfig::default());
 
-        // 1. ICMPv4 Echo Request (type 8) -> Echo Reply (type 0).
         let src4 = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
         let dst4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
         let mut req4 = build_icmp_echo_reply(src4, dst4, 0x1234, 7, b"ping-zurvan").unwrap();
-        // Flip reply type 0 -> request type 8 for test input.
+
         req4[20] = 8;
         stack.ingest_packet(&req4).unwrap();
         let reply4 = ch.egress_packets.recv().await.unwrap();
@@ -193,7 +183,6 @@ mod tests {
         assert_eq!(view4.seq, 7);
         assert_eq!(view4.payload, b"ping-zurvan");
 
-        // 2. Out-of-order TCP segments (chunk 3, chunk 2, chunk 1) reassemble in exact order.
         let cli: SocketAddr = "172.19.0.1:50001".parse().unwrap();
         let srv: SocketAddr = "93.184.216.34:443".parse().unwrap();
         let syn = build_tcp_packet(cli, srv, 1000, 0, tcp_flags::SYN, 65535, &[]).unwrap();
@@ -213,7 +202,6 @@ mod tests {
         assert_eq!(&reassembled, b"AAABBBCCC");
         while ch.egress_packets.try_recv().is_ok() {}
 
-        // 3. Server->client write + 3 duplicate ACKs trigger fast retransmit.
         stream.write_all(b"HELLO").await.unwrap();
         let first_tx = ch.egress_packets.recv().await.unwrap();
         let ParsedPacket::Tcp(tx_view) = parse_ip_packet(&first_tx).unwrap() else {

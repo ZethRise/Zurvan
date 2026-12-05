@@ -1,8 +1,3 @@
-//! VMess AEAD (`alterId = 0`) client outbound compatible with Xray-core, V2Ray, and sing-box.
-//!
-//! Supports `aes-128-gcm`, `chacha20-poly1305`, and `none` (`auto` -> `aes-128-gcm`),
-//! over raw TCP, TLS 1.3, REALITY, WebSocket, HTTPUpgrade, gRPC, and XHTTP transports.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -35,7 +30,6 @@ use crate::vless::{VlessSecurity, VlessTransport};
 const VMESS_MAGIC: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const VMESS_MAX_CHUNK: usize = 16 * 1024;
 
-/// Supported VMess AEAD payload ciphers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VmessSecurity {
     #[default]
@@ -45,7 +39,6 @@ pub enum VmessSecurity {
 }
 
 impl VmessSecurity {
-    /// Parse a VMess cipher name (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`, `zero`).
     pub fn parse(name: &str) -> Result<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "aes-128-gcm" => Ok(Self::Aes128Gcm),
@@ -66,7 +59,6 @@ impl VmessSecurity {
     }
 }
 
-/// Configuration for [`VmessOutbound`].
 #[derive(Debug, Clone)]
 pub struct VmessOutboundConfig {
     pub tag: String,
@@ -79,7 +71,6 @@ pub struct VmessOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-/// Live VMess AEAD outbound dialer.
 #[derive(Debug)]
 pub struct VmessOutbound {
     config: VmessOutboundConfig,
@@ -89,7 +80,6 @@ pub struct VmessOutbound {
 }
 
 impl VmessOutbound {
-    /// Construct a validated [`VmessOutbound`].
     pub fn new(config: VmessOutboundConfig) -> Result<Self> {
         use base64::Engine as _;
         use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -243,7 +233,6 @@ impl Outbound for VmessOutbound {
     }
 }
 
-/// Derive the 16-byte VMess command key `MD5(uuid || VMESS_MAGIC)`.
 pub fn vmess_cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
     let mut h = Md5::new();
     h.update(uuid);
@@ -254,7 +243,6 @@ pub fn vmess_cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-/// Recursive nested HMAC-SHA256 KDF specified by VMess AEAD.
 pub fn vmess_kdf(key: &[u8], path: &[&[u8]]) -> [u8; 32] {
     fn eval_nested(path: &[&[u8]], msg: &[u8]) -> [u8; 32] {
         let Some((last, rest)) = path.split_last() else {
@@ -354,7 +342,6 @@ fn create_auth_id(cmd_key: &[u8; 16], timestamp_secs: u64) -> [u8; 16] {
     out
 }
 
-/// Seal a VMess AEAD request header for `destination`.
 pub fn seal_vmess_aead_request(
     cmd_key: &[u8; 16],
     req_body_iv: &[u8; 16],
@@ -364,15 +351,15 @@ pub fn seal_vmess_aead_request(
     destination: &Address,
 ) -> Result<Vec<u8>> {
     let mut hdr = BytesMut::with_capacity(96);
-    hdr.put_u8(1); // Version 1
+    hdr.put_u8(1);
     hdr.put_slice(req_body_iv);
     hdr.put_slice(req_body_key);
     hdr.put_u8(resp_auth_v);
-    hdr.put_u8(0x01); // Standard chunk stream
+    hdr.put_u8(0x01);
     let pad_len = 0_u8;
     hdr.put_u8((pad_len << 4) | cipher.wire_byte());
-    hdr.put_u8(0x00); // reserved
-    hdr.put_u8(0x01); // TCP command
+    hdr.put_u8(0x00);
+    hdr.put_u8(0x01);
     hdr.put_u16(destination.port);
     match &destination.host {
         Host::Ip(std::net::IpAddr::V4(v4)) => {
@@ -520,7 +507,6 @@ impl VmessBodyCipher {
     }
 }
 
-/// Active bidirectional VMess AEAD client stream.
 #[derive(Debug)]
 pub struct VmessClientStream<S> {
     inner: S,
@@ -540,7 +526,6 @@ pub struct VmessClientStream<S> {
 }
 
 impl<S: ProxyStream> VmessClientStream<S> {
-    /// Perform VMess AEAD request header framing on `inner`.
     pub async fn connect(
         mut inner: S,
         cmd_key: [u8; 16],
@@ -594,7 +579,6 @@ impl<S: ProxyStream> VmessClientStream<S> {
         })
     }
 
-    /// Read one chunk synchronously for unit tests.
     pub async fn read_all_for_test(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         self.read_to_end(&mut out).await.map_err(ZurvanError::Io)?;
@@ -604,7 +588,6 @@ impl<S: ProxyStream> VmessClientStream<S> {
 
 impl<S> VmessClientStream<S> {
     fn try_parse_resp_header(&mut self) -> io::Result<bool> {
-        // AEAD response header: [enc_len (18B)] [enc_hdr (hdr_len + 16B)]
         if self.read_raw.len() < 18 {
             return Ok(false);
         }

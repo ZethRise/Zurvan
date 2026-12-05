@@ -1,6 +1,3 @@
-//! Live VLESS v0 client outbound supporting TCP, TLS 1.3, REALITY, `xtls-rprx-vision`,
-//! WebSocket, and HTTPUpgrade transports.
-
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -30,7 +27,6 @@ use crate::vless::codec::{
 use crate::vless::vision::VisionStream;
 use crate::vless::xray_enc::{XrayVlessEncConfig, XrayVlessEncStream};
 
-/// TLS or REALITY security mode for [`VlessOutbound`].
 #[derive(Debug, Clone)]
 pub enum VlessSecurity {
     None,
@@ -45,7 +41,6 @@ pub enum VlessSecurity {
     },
 }
 
-/// Optional L7 transport for [`VlessOutbound`].
 #[derive(Debug, Clone)]
 pub enum VlessTransport {
     Raw,
@@ -68,7 +63,6 @@ pub enum VlessTransport {
     },
 }
 
-/// Configuration for [`VlessOutbound`].
 #[derive(Debug, Clone)]
 pub struct VlessOutboundConfig {
     pub tag: String,
@@ -82,7 +76,6 @@ pub struct VlessOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-/// Live VLESS v0 outbound dialer.
 #[derive(Debug)]
 pub struct VlessOutbound {
     config: VlessOutboundConfig,
@@ -92,7 +85,6 @@ pub struct VlessOutbound {
 }
 
 impl VlessOutbound {
-    /// Construct and validate a [`VlessOutbound`] from configuration.
     pub fn new(config: VlessOutboundConfig) -> Result<Self> {
         let mut utls_client = None;
         let mut reality_client = None;
@@ -100,7 +92,6 @@ impl VlessOutbound {
         match &config.security {
             VlessSecurity::None => {}
             VlessSecurity::Tls { alpn, .. } => {
-                // Filter out `h3` on TCP TLS connections so servers negotiate h2 / http/1.1.
                 let tcp_alpn: Vec<Vec<u8>> = alpn
                     .iter()
                     .filter(|a| !a.eq_ignore_ascii_case("h3"))
@@ -172,7 +163,6 @@ impl VlessOutbound {
             Box::new(tcp)
         };
 
-        // 1. Security layer (Chrome uTLS 1.3 or REALITY)
         let secured: BoxedStream = match &self.config.security {
             VlessSecurity::None => base_io,
             VlessSecurity::Tls { server_name, .. } => {
@@ -197,7 +187,6 @@ impl VlessOutbound {
         };
         let t_tls = t0.elapsed();
 
-        // 2. Optional L7 transport layer (WS / HTTPUpgrade / gRPC / XHTTP)
         let transport_stream: BoxedStream = match &self.config.transport {
             VlessTransport::Raw => secured,
             VlessTransport::Ws { path, host } => {
@@ -227,7 +216,6 @@ impl VlessOutbound {
             }
         };
 
-        // 2b. Optional Xray-core VLESS Encryption (`mlkem768x25519plus`) layer
         let transport_stream: BoxedStream = if let Some(enc_cfg) = &self.xray_enc {
             Box::new(XrayVlessEncStream::connect(transport_stream, enc_cfg).await?)
         } else {
@@ -240,9 +228,6 @@ impl VlessOutbound {
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
         let (mut transport_stream, t_tcp, t_tls, t_enc) = self.dial_transport_inner().await?;
 
-        // 3. Build VLESS v0 request header (coalesced onto the first payload write for
-        // non-Vision streams so 0-RTT ClientHello + VLESS header + first HTTP/TLS flight
-        // go out in a single encrypted packet, matching Xray-core's prewrite behavior).
         let flow = self.config.flow.clone().unwrap_or_default();
         let req = VlessRequest {
             uuid: self.config.uuid,
@@ -261,7 +246,6 @@ impl VlessOutbound {
             "VLESS dial_tcp timings"
         );
 
-        // 4. Wrap with lazy VLESS response header stripper (and optional Vision)
         if flow == "xtls-rprx-vision" {
             write_vless_request(&mut transport_stream, &req).await?;
             let vless_stream = VlessClientStream::new(transport_stream);
@@ -307,7 +291,6 @@ impl Outbound for VlessOutbound {
     }
 }
 
-/// VLESS v0 length-prefixed UDP-over-TCP [`PacketConn`] (`[len_be16][payload]`).
 struct VlessUdpPacketConn {
     reader: Mutex<ReadHalf<BoxedStream>>,
     writer: Mutex<WriteHalf<BoxedStream>>,
@@ -372,17 +355,13 @@ impl PacketConn for VlessUdpPacketConn {
 
 #[derive(Debug)]
 enum RespHeaderState {
-    /// Reading the 2-byte `[version, addons_len]` prefix.
     HeaderPrefix { buf: [u8; 2], read: usize },
-    /// Skipping `remaining` addon bytes.
+
     SkipAddons { remaining: usize },
-    /// Header stripped; passing raw payload straight through.
+
     Streaming,
 }
 
-/// Client-side VLESS stream that lazily strips the server's `[0x00, addons_len, ...]`
-/// response header on the first read and optionally coalesces the VLESS request header
-/// onto the first payload write.
 #[derive(Debug)]
 pub struct VlessClientStream<S> {
     inner: S,
@@ -394,7 +373,6 @@ pub struct VlessClientStream<S> {
 }
 
 impl<S> VlessClientStream<S> {
-    /// Wraps `inner` after the VLESS request header has been written.
     pub const fn new(inner: S) -> Self {
         Self {
             inner,
@@ -409,8 +387,6 @@ impl<S> VlessClientStream<S> {
         }
     }
 
-    /// Wraps `inner` with an unsent VLESS request header that will be coalesced onto the
-    /// first `poll_write` payload (or flushed if `poll_flush` is called first).
     pub const fn with_pending_header(inner: S, req_header: Vec<u8>) -> Self {
         Self {
             inner,

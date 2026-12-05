@@ -1,5 +1,3 @@
-//! Reversed-label domain trie for O(labels) exact and suffix domain matching.
-
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
@@ -9,24 +7,20 @@ struct TrieNode {
     suffix_match: bool,
 }
 
-/// Fast reversed-label domain trie supporting exact (`example.com`) and suffix (`*.example.com`) rules.
 #[derive(Debug, Default)]
 pub struct DomainTrie {
     root: TrieNode,
 }
 
 impl DomainTrie {
-    /// Creates an empty [`DomainTrie`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Inserts an exact domain match rule.
     pub fn insert_exact(&mut self, domain: &str) {
         self.insert(domain, false);
     }
 
-    /// Inserts a domain suffix rule (matches both `domain` and any subdomain `*.domain`).
     pub fn insert_suffix(&mut self, suffix: &str) {
         self.insert(suffix, true);
     }
@@ -51,7 +45,6 @@ impl DomainTrie {
         }
     }
 
-    /// Returns `true` if `domain` matches any inserted exact or suffix rule.
     pub fn matches(&self, domain: &str) -> bool {
         let clean = domain.trim_end_matches('.');
         let mut stack_buf = [0_u8; 256];

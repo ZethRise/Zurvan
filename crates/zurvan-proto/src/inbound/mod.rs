@@ -1,5 +1,3 @@
-//! Local proxy inbounds (SOCKS5, HTTP CONNECT / plain HTTP, and zero-copy Mixed).
-
 pub mod http;
 pub mod mixed;
 pub mod socks5;
@@ -23,29 +21,24 @@ pub use http::HttpInbound;
 pub use mixed::MixedInbound;
 pub use socks5::{Socks5Inbound, decode_socks5_udp_packet, encode_socks5_udp_packet};
 
-/// Username/password credential store with constant-time verification.
 #[derive(Debug, Clone, Default)]
 pub struct AuthStore {
     users: HashMap<String, String>,
 }
 
 impl AuthStore {
-    /// Creates an empty auth store (no authentication required).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Inserts a username/password pair.
     pub fn insert(&mut self, username: impl Into<String>, password: impl Into<String>) {
         self.users.insert(username.into(), password.into());
     }
 
-    /// Returns `true` if no credentials are configured (anonymous access allowed).
     pub fn is_empty(&self) -> bool {
         self.users.is_empty()
     }
 
-    /// Verifies `username` and `password` using constant-time byte comparison.
     pub fn verify(&self, username: &str, password: &str) -> bool {
         let Some(expected) = self.users.get(username) else {
             return false;
@@ -54,8 +47,6 @@ impl AuthStore {
     }
 }
 
-/// Zero-copy stream adapter that yields already-peeked/rewritten prefix bytes before
-/// delegating directly to the underlying stream `S`.
 #[derive(Debug)]
 pub struct PrefixedStream<S> {
     prefix: Bytes,
@@ -63,7 +54,6 @@ pub struct PrefixedStream<S> {
 }
 
 impl<S> PrefixedStream<S> {
-    /// Wraps `inner` with `prefix` bytes to be read first.
     pub fn new(prefix: impl Into<Bytes>, inner: S) -> Self {
         Self {
             prefix: prefix.into(),
@@ -71,12 +61,10 @@ impl<S> PrefixedStream<S> {
         }
     }
 
-    /// Returns `true` if all prefix bytes have been consumed.
     pub fn prefix_drained(&self) -> bool {
         self.prefix.is_empty()
     }
 
-    /// Consumes the wrapper and returns the inner stream.
     pub fn into_inner(self) -> S {
         self.inner
     }
@@ -126,9 +114,7 @@ impl<S: ProxyStream> ProxyStream for PrefixedStream<S> {
     }
 }
 
-/// Callback interface used by inbounds to hand accepted sessions to the routing/outbound engine.
 pub trait SessionHandler: Send + Sync + 'static {
-    /// Handles an accepted TCP session.
     fn handle_tcp(
         &self,
         meta: SessionMeta,
@@ -136,7 +122,6 @@ pub trait SessionHandler: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<()>>;
 
-    /// Handles an accepted UDP packet session (e.g. SOCKS5 `UDP ASSOCIATE`).
     fn handle_udp(
         &self,
         meta: SessionMeta,
@@ -145,7 +130,6 @@ pub trait SessionHandler: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<()>>;
 }
 
-/// Simple [`SessionHandler`] forwarding every session directly to a single [`Outbound`].
 pub struct OutboundDispatcher {
     outbound: Arc<dyn Outbound>,
     relay_config: RelayConfig,
@@ -160,7 +144,6 @@ impl std::fmt::Debug for OutboundDispatcher {
 }
 
 impl OutboundDispatcher {
-    /// Creates a dispatcher routing all sessions to `outbound`.
     pub fn new(outbound: Arc<dyn Outbound>) -> Self {
         Self {
             outbound,

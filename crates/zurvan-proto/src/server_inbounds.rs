@@ -1,6 +1,3 @@
-//! Live server-side protocol inbounds: Shadowsocks (Classic AEAD + SIP022 2022),
-//! AnyTLS (TLS 1.3), Hysteria 2 (QUIC/Brutal), and TUIC v5 (QUIC).
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -24,8 +21,6 @@ use crate::ss2022::decode_psk;
 use crate::tuic::decode_tuic_connect;
 use crate::wireguard::{AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_TRANSPORT_DATA};
 
-/// Live Shadowsocks server inbound supporting both Classic AEAD (`aes-128-gcm`, `aes-256-gcm`,
-/// `chacha20-ietf-poly1305`) and SIP022 Shadowsocks-2022 (`2022-blake3-*`).
 pub struct ShadowsocksInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -45,7 +40,6 @@ impl std::fmt::Debug for ShadowsocksInbound {
 }
 
 impl ShadowsocksInbound {
-    /// Create a new [`ShadowsocksInbound`] from method name and password/PSK.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,
@@ -57,7 +51,7 @@ impl ShadowsocksInbound {
         let master_key = if let Some(c2022) = method.as_ss2022() {
             decode_psk(c2022, password)?
         } else {
-            let _ = derive_classic_subkey; // keep classic path explicit
+            let _ = derive_classic_subkey;
             evp_bytes_to_key(password.as_bytes(), method.key_len())
         };
         Ok(Self {
@@ -124,7 +118,7 @@ impl Inbound for ShadowsocksInbound {
         })
     }
 }
-/// Live AnyTLS server inbound (TLS 1.3 + SHA-256 auth + framed SYN/PSH/FIN transport).
+
 pub struct AnyTlsInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -144,7 +138,6 @@ impl std::fmt::Debug for AnyTlsInbound {
 }
 
 impl AnyTlsInbound {
-    /// Create a new [`AnyTlsInbound`] with allowed user passwords and optional TLS server.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,
@@ -234,7 +227,7 @@ impl Inbound for AnyTlsInbound {
         })
     }
 }
-/// Live Hysteria 2 QUIC server inbound (`quinn` + Brutal CC / BBR + TCP stream framing).
+
 pub struct Hysteria2Inbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -253,7 +246,6 @@ impl std::fmt::Debug for Hysteria2Inbound {
 }
 
 impl Hysteria2Inbound {
-    /// Create a new [`Hysteria2Inbound`] QUIC listener.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,
@@ -337,7 +329,7 @@ impl Inbound for Hysteria2Inbound {
         })
     }
 }
-/// Live TUIC v5 QUIC server inbound (`quinn` + `Connect` bidirectional stream dispatch).
+
 pub struct TuicInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -355,7 +347,6 @@ impl std::fmt::Debug for TuicInbound {
 }
 
 impl TuicInbound {
-    /// Create a new [`TuicInbound`] QUIC listener.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,
@@ -424,8 +415,6 @@ impl Inbound for TuicInbound {
     }
 }
 
-/// Live VMess AEAD (`alterId = 0`) server inbound supporting raw TCP, TLS 1.3, and
-/// CDN transports (WebSocket, HTTPUpgrade, XHTTP, gRPC).
 pub struct VmessInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -447,7 +436,6 @@ impl std::fmt::Debug for VmessInbound {
 }
 
 impl VmessInbound {
-    /// Create a new [`VmessInbound`] accepting the given user UUIDs over optional TLS + CDN transport.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,
@@ -532,8 +520,6 @@ impl Inbound for VmessInbound {
     }
 }
 
-/// Authenticate a VMess AEAD client AuthID (`AES-128-ECB`) against `user_uuids`, verify the
-/// ±120s timestamp window, and parse the target address.
 async fn vmess_accept_header(
     stream: &mut BoxedStream,
     user_uuids: &[[u8; 16]],
@@ -561,7 +547,6 @@ async fn vmess_accept_header(
         md5.update(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
         let cmd_key: [u8; 16] = md5.finalize().into();
 
-        // Derive AES-128-ECB auth key via VMess KDF ("AES Auth ID Encryption").
         let mut sha = Sha256::new();
         sha.update(cmd_key);
         sha.update(b"AES Auth ID Encryption");
@@ -583,7 +568,6 @@ async fn vmess_accept_header(
         return Err(ZurvanError::Protocol("VMess AEAD AuthID mismatch".into()));
     };
 
-    // Read AEAD length (2+16) + connection nonce (8) for standard VMess AEAD framing.
     let mut len_and_nonce = [0_u8; 26];
     stream
         .read_exact(&mut len_and_nonce)
@@ -598,7 +582,6 @@ async fn vmess_accept_header(
     ))
 }
 
-/// Live WireGuard / AmneziaWG server-side UDP inbound accepting tunnelled peer datagrams.
 pub struct WireGuardInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -618,7 +601,6 @@ impl std::fmt::Debug for WireGuardInbound {
 }
 
 impl WireGuardInbound {
-    /// Create a new WireGuard / AmneziaWG UDP server inbound.
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,

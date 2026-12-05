@@ -1,6 +1,3 @@
-//! Lock-free sharded FakeIP pool (`198.18.0.0/15` + IPv6 ULA) with reverse IP -> domain
-//! lookup, bounded ring eviction, and optional disk persistence.
-
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -10,16 +7,14 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use dashmap::DashMap;
 use ipnet::{Ipv4Net, Ipv6Net};
 
-/// Configuration for [`FakeIpPool`].
 #[derive(Debug, Clone, Copy)]
 pub struct FakeIpPoolConfig {
-    /// IPv4 CIDR pool (default `198.18.0.0/15` — 131,070 usable host addresses).
     pub inet4_range: Ipv4Net,
-    /// Optional IPv6 ULA CIDR pool (default `Some(fc00::/18)`).
+
     pub inet6_range: Option<Ipv6Net>,
-    /// Maximum number of IPv4 entries retained before ring reuse.
+
     pub max_v4_entries: u32,
-    /// Maximum number of IPv6 entries retained before ring reuse.
+
     pub max_v6_entries: u64,
 }
 
@@ -37,7 +32,6 @@ impl Default for FakeIpPoolConfig {
     }
 }
 
-/// Lock-free / sharded FakeIP allocator with bidirectional `domain <-> IP` mapping.
 #[derive(Debug)]
 pub struct FakeIpPool {
     v4_net: Ipv4Net,
@@ -57,11 +51,10 @@ pub struct FakeIpPool {
 }
 
 impl FakeIpPool {
-    /// Creates a new [`FakeIpPool`] from `config`.
     pub fn new(config: FakeIpPoolConfig) -> Self {
         let v4_net = config.inet4_range.trunc();
         let host_bits_v4 = 32_u32.saturating_sub(u32::from(v4_net.prefix_len()));
-        // Skip network (.0) and broadcast (.255) addresses.
+
         let usable_v4 = if host_bits_v4 >= 2 {
             (1_u32.checked_shl(host_bits_v4).unwrap_or(u32::MAX)).saturating_sub(2)
         } else {
@@ -94,7 +87,6 @@ impl FakeIpPool {
         }
     }
 
-    /// Returns `true` if `ip` belongs to this FakeIP pool's IPv4 or IPv6 CIDR range.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => self.v4_net.contains(&v4),
@@ -102,7 +94,6 @@ impl FakeIpPool {
         }
     }
 
-    /// Assigns (or returns an existing) FakeIPv4 address for `domain`.
     pub fn assign_v4(&self, domain: &str) -> Ipv4Addr {
         let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
         if let Some(existing) = self.domain_to_v4.get(normalized.as_str()) {
@@ -113,7 +104,6 @@ impl FakeIpPool {
         let ip = Ipv4Addr::from(self.v4_base.wrapping_add(slot));
         let key: Arc<str> = Arc::from(normalized);
 
-        // Evict previous domain mapped to this ring slot if wrapping around.
         if let Some(old_domain) = self.v4_to_domain.insert(ip, Arc::clone(&key)) {
             let _ = self.domain_to_v4.remove(&old_domain);
         }
@@ -121,7 +111,6 @@ impl FakeIpPool {
         ip
     }
 
-    /// Assigns (or returns an existing) FakeIPv6 address for `domain` if IPv6 FakeIP is enabled.
     pub fn assign_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         self.v6_net?;
         let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -140,7 +129,6 @@ impl FakeIpPool {
         Some(ip)
     }
 
-    /// Reverse-maps a FakeIP address back to its original domain name.
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<Arc<str>> {
         match ip {
             IpAddr::V4(v4) => self.v4_to_domain.get(&v4).map(|entry| Arc::clone(&entry)),
@@ -148,17 +136,14 @@ impl FakeIpPool {
         }
     }
 
-    /// Number of currently mapped IPv4 FakeIP entries.
     pub fn len_v4(&self) -> usize {
         self.v4_to_domain.len()
     }
 
-    /// Number of currently mapped IPv6 FakeIP entries.
     pub fn len_v6(&self) -> usize {
         self.v6_to_domain.len()
     }
 
-    /// Persists current FakeIP mappings to a compact tab-separated file for restart continuity.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let mut out = String::with_capacity((self.len_v4() + self.len_v6()) * 40);
         for entry in &self.v4_to_domain {
@@ -176,7 +161,6 @@ impl FakeIpPool {
         std::fs::write(path, out)
     }
 
-    /// Restores persisted FakeIP mappings from disk, ignoring any IPs outside the current CIDR.
     pub fn load_from_file(&self, path: impl AsRef<Path>) -> io::Result<usize> {
         let content = std::fs::read_to_string(path)?;
         let mut loaded = 0_usize;

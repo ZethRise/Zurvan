@@ -1,17 +1,10 @@
-//! Linux `splice(2)` zero-copy bidirectional relay implementing [`zurvan_common::FastPathHook`].
-
 use tokio_util::sync::CancellationToken;
 use zurvan_common::{BoxFuture, FastPathHook, ProxyStream, Result, TrafficCounters};
 
-/// Zero-copy kernel `splice(2)` fast-path relayer for raw TCP / kTLS-offloaded sockets on Linux.
-///
-/// Automatically falls back (`Ok(None)`) on non-Linux platforms or when either stream is not
-/// splice-eligible.
 #[derive(Debug, Clone, Copy)]
 pub struct LinuxSpliceFastPath {
-    /// Target kernel pipe buffer size in bytes (default 256 KiB).
     pub pipe_capacity: usize,
-    /// Maximum bytes moved per `splice(2)` syscall (default 64 KiB).
+
     pub chunk_size: usize,
 }
 
@@ -84,23 +77,17 @@ mod linux_impl {
 
     const SPLICE_FLAGS: libc::c_uint = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
 
-    /// Duplicates `fd` with `F_DUPFD_CLOEXEC` into an I/O-safe `OwnedFd` so we can register it
-    /// with `AsyncFd::register` without colliding (`EEXIST`) with Tokio's existing epoll entry.
     fn dup_fd(fd: RawFd) -> io::Result<OwnedFd> {
-        // SAFETY: `fd` is a valid open socket file descriptor for the duration of this call,
-        // and the newly duplicated FD is exclusively owned by the returned `OwnedFd`.
         #[allow(unsafe_code)]
         let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             Err(io::Error::last_os_error())
         } else {
-            // SAFETY: `dup` is a freshly created, exclusively owned file descriptor.
             #[allow(unsafe_code)]
             Ok(unsafe { OwnedFd::from_raw_fd(dup) })
         }
     }
 
-    /// RAII kernel pipe pair (`read_fd`, `write_fd`) used as the zero-copy staging buffer.
     struct PipePair {
         read_fd: RawFd,
         write_fd: RawFd,
@@ -158,7 +145,7 @@ mod linux_impl {
 
         fn new(capacity: usize) -> io::Result<Self> {
             let mut fds = [0 as RawFd; 2];
-            // SAFETY: `fds` is a valid mutable 2-element `c_int` array passed to `pipe2`.
+
             #[allow(unsafe_code)]
             let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
             if rc < 0 {
@@ -169,9 +156,8 @@ mod linux_impl {
                 write_fd: fds[1],
                 capacity,
             };
-            // Best-effort pipe capacity tuning (may fail if above /proc/sys/fs/pipe-max-size).
+
             if let Ok(cap_i32) = libc::c_int::try_from(capacity) {
-                // SAFETY: `pair.write_fd` is a valid pipe FD owned by `pair`.
                 #[allow(unsafe_code)]
                 unsafe {
                     let _ = libc::fcntl(pair.write_fd, libc::F_SETPIPE_SZ, cap_i32);
@@ -183,7 +169,6 @@ mod linux_impl {
 
     impl Drop for PipePair {
         fn drop(&mut self) {
-            // SAFETY: Both pipe FDs are exclusively owned by `PipePair`.
             #[allow(unsafe_code)]
             unsafe {
                 libc::close(self.read_fd);
@@ -193,7 +178,6 @@ mod linux_impl {
     }
 
     fn splice_once(in_fd: RawFd, out_fd: RawFd, len: usize) -> io::Result<usize> {
-        // SAFETY: Both descriptors are valid open non-blocking FDs (one is a kernel pipe).
         #[allow(unsafe_code)]
         let n = unsafe {
             libc::splice(
@@ -213,14 +197,12 @@ mod linux_impl {
     }
 
     fn shutdown_wr(fd: RawFd) {
-        // SAFETY: `fd` is a valid live socket FD.
         #[allow(unsafe_code)]
         unsafe {
             let _ = libc::shutdown(fd, libc::SHUT_WR);
         }
     }
 
-    /// Zero-dup, zero-epoll-registration `splice(2)` directly over Tokio's existing `TcpStream`s.
     pub(super) async fn splice_bidirectional_tcp(
         a: &TcpStream,
         b: &TcpStream,
@@ -321,13 +303,12 @@ mod linux_impl {
     ) -> Result<(u64, u64)> {
         let register_dup = |fd: RawFd| -> Result<AsyncFd<OwnedFd>> {
             let owned = dup_fd(fd)?;
-            // SAFETY: `owned` is a freshly duplicated, live, non-blocking socket FD exclusively
-            // owned by the returned `AsyncFd` and closed only when `AsyncFd` is dropped.
+
             #[allow(unsafe_code)]
             unsafe { AsyncFd::register(owned) }
                 .map_err(|err| ZurvanError::Other(format!("AsyncFd register failed: {err}")))
         };
-        // Only 2 AsyncFds (instead of 4): `readable()` and `writable()` safely share `&AsyncFd`.
+
         let a_async = register_dup(a_fd)?;
         let b_async = register_dup(b_fd)?;
 
@@ -355,9 +336,7 @@ mod linux_impl {
         let mut in_pipe = 0_usize;
 
         let res: Result<u64> = 'relay: loop {
-            // 1. Drain any bytes currently staged in the kernel pipe to `dst`.
             while in_pipe > 0 {
-                // Optimistic non-blocking splice before awaiting epoll writability.
                 match splice_once(pipe.read_fd, dst.as_raw_fd(), in_pipe) {
                     Ok(0) => {
                         break 'relay Err(ZurvanError::Io(io::Error::new(
@@ -410,7 +389,6 @@ mod linux_impl {
                 }
             }
 
-            // 2. Pull next chunk from `src` into the kernel pipe without copying to userspace.
             match splice_once(src.as_raw_fd(), pipe.write_fd, chunk_size) {
                 Ok(0) => {
                     shutdown_wr(dst.as_raw_fd());
@@ -447,7 +425,6 @@ mod linux_impl {
             }
         };
 
-        // Only recycle the pipe into the pool when it is completely drained (in_pipe == 0).
         if in_pipe == 0 {
             pipe.release_clean();
         }

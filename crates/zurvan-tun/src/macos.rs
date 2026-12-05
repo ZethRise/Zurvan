@@ -1,9 +1,3 @@
-//! Native macOS Darwin `utun` device (`PF_SYSTEM` + `SYSPROTO_CONTROL` + `AsyncFd`)
-//! with 4-byte `AF_INET`/`AF_INET6` header framing and zero-copy `writev` egress.
-//!
-//! All `unsafe` FFI calls are isolated to this module and documented with explicit
-//! `// SAFETY:` invariants.
-
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -17,16 +11,13 @@ use crate::device::{TunConfig, TunDevice, validate_tun_config};
 const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control\0";
 const UTUN_HEADER_LEN: usize = 4;
 
-/// Returns `true` if the current macOS process is running as `root` (`euid == 0`).
 pub fn is_root() -> bool {
-    // SAFETY: `geteuid` is an async-signal-safe POSIX getter with no preconditions.
     #[allow(unsafe_code)]
     unsafe {
         libc::geteuid() == 0
     }
 }
 
-/// Live macOS `utun` device implementing [`TunDevice`].
 #[derive(Debug)]
 pub struct MacOsTunDevice {
     name: String,
@@ -35,7 +26,6 @@ pub struct MacOsTunDevice {
 }
 
 impl MacOsTunDevice {
-    /// Open and connect a native Darwin `utun` kernel control socket.
     pub fn open(cfg: &TunConfig) -> Result<Self> {
         validate_tun_config(cfg)?;
         if cfg.raw_fd.is_none() && !is_root() {
@@ -46,7 +36,7 @@ impl MacOsTunDevice {
 
         let (owned_fd, actual_name) = if let Some(raw) = cfg.raw_fd {
             set_nonblocking_cloexec(raw)?;
-            // SAFETY: Caller transferred ownership of a valid open `utun` descriptor.
+
             #[allow(unsafe_code)]
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let name = get_utun_ifname(fd.as_raw_fd()).unwrap_or_else(|_| cfg.name.clone());
@@ -55,7 +45,6 @@ impl MacOsTunDevice {
             open_utun_socket(&cfg.name)?
         };
 
-        // SAFETY: `owned_fd` is a valid, exclusively owned, non-blocking descriptor.
         #[allow(unsafe_code)]
         let async_fd = unsafe { AsyncFd::register(owned_fd) }
             .map_err(|e| ZurvanError::Other(e.to_string()))?;
@@ -74,17 +63,15 @@ impl MacOsTunDevice {
 }
 
 fn open_utun_socket(requested_name: &str) -> Result<(OwnedFd, String)> {
-    // SAFETY: Creating a Darwin PF_SYSTEM control socket for `com.apple.net.utun_control`.
     #[allow(unsafe_code)]
     let raw_fd = unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
     if raw_fd < 0 {
         return Err(ZurvanError::Io(io::Error::last_os_error()));
     }
-    // SAFETY: `raw_fd` is a newly created owned socket descriptor.
+
     #[allow(unsafe_code)]
     let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-    // SAFETY: Zero-initialized `ctl_info` filled with `com.apple.net.utun_control`.
     #[allow(unsafe_code)]
     let ctl_id = unsafe {
         let mut info: libc::ctl_info = std::mem::zeroed();
@@ -97,7 +84,6 @@ fn open_utun_socket(requested_name: &str) -> Result<(OwnedFd, String)> {
         info.ctl_id
     };
 
-    // If caller passed `utunN`, request unit `N + 1`; otherwise `0` lets Darwin auto-assign.
     let sc_unit: u32 = requested_name
         .strip_prefix("utun")
         .and_then(|s| s.parse::<u32>().ok())
@@ -112,7 +98,6 @@ fn open_utun_socket(requested_name: &str) -> Result<(OwnedFd, String)> {
         sc_reserved: [0; 5],
     };
 
-    // SAFETY: `addr` is a fully initialized `sockaddr_ctl` whose size matches `socklen_t`.
     #[allow(unsafe_code)]
     let rc = unsafe {
         libc::connect(
@@ -133,7 +118,7 @@ fn open_utun_socket(requested_name: &str) -> Result<(OwnedFd, String)> {
 fn get_utun_ifname(raw_fd: libc::c_int) -> Result<String> {
     let mut name_buf = [0_u8; libc::IFNAMSIZ];
     let mut name_len = u32::try_from(name_buf.len()).unwrap_or(16);
-    // SAFETY: `name_buf` is writable for `name_len` bytes.
+
     #[allow(unsafe_code)]
     let rc = unsafe {
         libc::getsockopt(
@@ -155,7 +140,6 @@ fn get_utun_ifname(raw_fd: libc::c_int) -> Result<String> {
 }
 
 fn set_nonblocking_cloexec(raw_fd: libc::c_int) -> Result<()> {
-    // SAFETY: Standard POSIX `fcntl` flags update on a live socket FD.
     #[allow(unsafe_code)]
     unsafe {
         let flags = libc::fcntl(raw_fd, libc::F_GETFL);
@@ -187,7 +171,7 @@ impl TunDevice for MacOsTunDevice {
             loop {
                 let mut guard = self.fd.readable().await.map_err(ZurvanError::Io)?;
                 let raw_fd = self.fd.get_ref().as_raw_fd();
-                // SAFETY: `raw_fd` is live and `buf` is writable for `buf.len()` bytes.
+
                 #[allow(unsafe_code)]
                 let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr().cast(), buf.len()) };
                 if n < 0 {
@@ -200,7 +184,6 @@ impl TunDevice for MacOsTunDevice {
                 }
                 let n = n as usize;
                 if n <= UTUN_HEADER_LEN {
-                    // Ignore malformed or header-only frames.
                     continue;
                 }
                 return Ok(Bytes::copy_from_slice(&buf[UTUN_HEADER_LEN..n]));
@@ -236,7 +219,7 @@ impl TunDevice for MacOsTunDevice {
                         iov_len: packet.len(),
                     },
                 ];
-                // SAFETY: Both `header` and `packet` remain alive for the synchronous `writev`.
+
                 #[allow(unsafe_code)]
                 let n = unsafe { libc::writev(raw_fd, iov.as_ptr(), 2) };
                 if n < 0 {

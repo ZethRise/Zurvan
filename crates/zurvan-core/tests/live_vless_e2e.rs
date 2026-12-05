@@ -1,7 +1,3 @@
-//! Live end-to-end client-to-server VLESS test:
-//! SOCKS5 Client -> Zurvan Client (MixedInbound -> VlessOutbound) ->
-//! Zurvan Server (VlessInbound -> DirectOutbound) -> TCP Echo Server.
-
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,7 +17,6 @@ fn pick_free_port() -> u16 {
 
 #[tokio::test]
 async fn live_socks5_to_vless_client_to_vless_server_to_echo_end_to_end() {
-    // 1. Target TCP echo server
     let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
     let echo_task = tokio::spawn(async move {
@@ -32,7 +27,6 @@ async fn live_socks5_to_vless_client_to_vless_server_to_echo_end_to_end() {
         let _ = sock.shutdown().await;
     });
 
-    // 2. Zurvan VLESS Server (VlessInbound -> DirectOutbound)
     let vless_port = pick_free_port();
     let server_toml = format!(
         r#"
@@ -60,7 +54,6 @@ final = "direct"
         .await
         .unwrap();
 
-    // 3. Zurvan VLESS Client (MixedInbound -> VlessOutbound)
     let socks_port = pick_free_port();
     let client_toml = format!(
         r#"
@@ -87,18 +80,15 @@ final = "vless-out"
         .await
         .unwrap();
 
-    // Give spawned accept loops a brief moment to bind
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // 4. Perform real SOCKS5 CONNECT to `echo_addr` through Zurvan Client -> Zurvan Server!
     let mut s = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
-    // Greeting: SOCKS5, 1 method, No-Auth (0x00)
+
     s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
     let mut rep = [0_u8; 2];
     s.read_exact(&mut rep).await.unwrap();
     assert_eq!(rep, [0x05, 0x00]);
 
-    // CONNECT to 127.0.0.1:<echo_port>
     let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
     req.extend_from_slice(&echo_addr.port().to_be_bytes());
     s.write_all(&req).await.unwrap();
@@ -106,7 +96,6 @@ final = "vless-out"
     s.read_exact(&mut conn_rep).await.unwrap();
     assert_eq!(conn_rep[1], 0x00, "SOCKS5 CONNECT must succeed");
 
-    // 5. Exchange payload end-to-end!
     s.write_all(b"zurvan-vless-e2e-ok").await.unwrap();
     let mut got = [0_u8; 19];
     s.read_exact(&mut got).await.unwrap();

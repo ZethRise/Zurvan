@@ -1,6 +1,3 @@
-//! TCP handshake latency (`tcping`) and end-to-end proxy real-delay (`urltest` HTTP/HTTPS 204)
-//! probing for individual outbounds and concurrent multi-node batches.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,10 +11,8 @@ use zurvan_tls::{TlsClient, TlsClientOptions};
 
 use crate::outbound::OutboundManager;
 
-/// Default lightweight HTTP 204 endpoint used for real-delay proxy probing.
 pub const DEFAULT_PING_URL: &str = "http://www.gstatic.com/generate_204";
 
-/// Result of a direct TCP handshake ping (`tcping`) to an outbound server.
 #[derive(Debug, Clone, Serialize)]
 pub struct TcpPingResult {
     pub tag: String,
@@ -31,7 +26,6 @@ pub struct TcpPingResult {
     pub error: Option<String>,
 }
 
-/// Result of an end-to-end real-delay HTTP/HTTPS probe through a proxy outbound.
 #[derive(Debug, Clone, Serialize)]
 pub struct RealDelayResult {
     pub tag: String,
@@ -41,7 +35,6 @@ pub struct RealDelayResult {
     pub error: Option<String>,
 }
 
-/// Parsed HTTP/HTTPS probe target URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPingUrl {
     pub tls: bool,
@@ -51,7 +44,6 @@ pub struct ParsedPingUrl {
 }
 
 impl ParsedPingUrl {
-    /// Parse an `http://` or `https://` probe URL into `(tls, host, port, path)`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let (tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -71,7 +63,6 @@ impl ParsedPingUrl {
 
         let default_port = if tls { 443 } else { 80 };
         let (host, port) = if let Some(bracket_end) = authority.find(']') {
-            // IPv6 literal: `[::1]:8080`
             let h = authority[..=bracket_end]
                 .trim_start_matches('[')
                 .trim_end_matches(']')
@@ -108,7 +99,6 @@ impl ParsedPingUrl {
     }
 }
 
-/// Extract `(server, port)` from a configured remote outbound for TCP ping probing.
 pub fn extract_outbound_endpoint(ob: &OutboundConfig) -> Option<(String, u16)> {
     match &ob.settings {
         OutboundSettings::Vless {
@@ -175,10 +165,6 @@ pub fn extract_outbound_endpoint(ob: &OutboundConfig) -> Option<(String, u16)> {
     }
 }
 
-/// Measure direct TCP 3-way handshake latency (`tcping`) to `server:port`.
-///
-/// DNS resolution is performed once *before* timing so the reported RTT reflects pure
-/// TCP handshake latency rather than local DNS resolver jitter.
 pub async fn tcp_ping(
     tag: impl Into<String>,
     server: impl Into<String>,
@@ -261,13 +247,6 @@ pub async fn tcp_ping(
     }
 }
 
-/// Measure end-to-end unified real delay (`urltest`) through `outbound`.
-///
-/// Matches `sing-box` (`unified_delay`) / Clash Meta / v2rayN: opens the tunnel and sends a
-/// warm-up `HEAD` request with `Connection: keep-alive` to complete TCP/TLS/proxy handshakes,
-/// then measures a second `HEAD` request over the already-open tunnel so the reported RTT
-/// reflects true application round-trip latency (falling back to the first request's RTT if
-/// the target closes the connection).
 #[allow(clippy::too_many_lines)]
 pub async fn real_delay_ping(
     outbound: &dyn Outbound,
@@ -319,7 +298,6 @@ pub async fn real_delay_ping(
             format!("{}:{}", parsed.host, parsed.port)
         };
 
-        // 1. Warm-up request (completes TCP + TLS + proxy handshake & primes keep-alive).
         let warmup_req = format!(
             "HEAD {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: zurvan-ping/0.1\r\nConnection: keep-alive\r\n\r\n",
             parsed.path
@@ -336,7 +314,6 @@ pub async fn real_delay_ping(
             .unwrap_or(u64::MAX)
             .max(1);
 
-        // If target asked to close the connection, return the first measurement.
         if first_head
             .to_ascii_lowercase()
             .contains("connection: close")
@@ -344,7 +321,6 @@ pub async fn real_delay_ping(
             return Ok::<(u16, u64), ZurvanError>((first_code, first_rtt));
         }
 
-        // 2. Measure true unified RTT on the already-open keep-alive tunnel.
         let rtt_start = Instant::now();
         let probe_req = format!(
             "HEAD {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: zurvan-ping/0.1\r\nConnection: close\r\n\r\n",
@@ -389,7 +365,6 @@ pub async fn real_delay_ping(
     }
 }
 
-/// Read HTTP response headers up to `\r\n\r\n` (capped at 4 KiB).
 async fn read_http_headers(stream: &mut BoxedStream) -> Result<String> {
     let mut acc = Vec::with_capacity(512);
     let mut chunk = [0_u8; 512];
@@ -421,7 +396,6 @@ fn parse_http_status_code(response_head: &str) -> Result<u16> {
         .map_err(|e| ZurvanError::Protocol(format!("invalid HTTP status code '{code_str}': {e}")))
 }
 
-/// Concurrently TCP-ping all remote outbounds in `outbounds`, sorted fastest-first.
 pub async fn ping_outbounds_tcp(
     outbounds: &[OutboundConfig],
     timeout: Duration,
@@ -452,7 +426,6 @@ pub async fn ping_outbounds_tcp(
     results
 }
 
-/// Concurrently run real-delay HTTP/HTTPS probes across `tags` via `manager`, sorted fastest-first.
 pub async fn ping_outbounds_real_delay(
     manager: Arc<OutboundManager>,
     tags: Vec<String>,

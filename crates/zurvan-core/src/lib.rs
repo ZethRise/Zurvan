@@ -1,9 +1,3 @@
-//! Unified Zurvan proxy engine: outbound chaining, groups, circuit breakers,
-//! zero-downtime `arc-swap` hot reload, and graceful lifecycle orchestration.
-//!
-//! Inherits workspace `deny(unsafe_code)` with narrowly scoped `unsafe` isolated to
-//! Windows console signal/UTF-8 and Win32 Registry/WinINet system proxy FFI.
-
 pub mod lifecycle;
 pub mod observatory;
 pub mod outbound;
@@ -174,19 +168,17 @@ mod tests {
             "mixed-in",
         );
 
-        // Fallback automatically fails over from broken primary to healthy backup.
         let fallback = FallbackOutbound::new(
             "auto-failover",
             vec!["primary".into(), "backup".into()],
             Arc::clone(&mgr),
         );
         let _stream = fallback.dial_tcp(&meta).await.unwrap();
-        // Second failure trips primary's circuit breaker open.
+
         let _stream2 = fallback.dial_tcp(&meta).await.unwrap();
         assert_eq!(mgr.breaker("primary").unwrap().state(), CircuitState::Open);
         assert_eq!(fallback.pick_member(Instant::now()), Some("backup"));
 
-        // Selector switches atomically.
         let selector = SelectorOutbound::new(
             "manual",
             vec!["primary".into(), "backup".into()],
@@ -198,7 +190,6 @@ mod tests {
         selector.select("backup").unwrap();
         assert_eq!(selector.current(), "backup");
 
-        // UrlTest respects hysteresis tolerance.
         let urltest = UrlTestOutbound::new(
             "fastest",
             vec!["primary".into(), "backup".into()],
@@ -208,13 +199,12 @@ mod tests {
         .unwrap();
         urltest.record_probe("primary", Some(Duration::from_millis(100)));
         urltest.record_probe("backup", Some(Duration::from_millis(80)));
-        // Within 30ms tolerance -> stays on primary
+
         assert_eq!(urltest.active(), "primary");
-        // Faster by > 30ms -> switches to backup
+
         urltest.record_probe("backup", Some(Duration::from_millis(50)));
         assert_eq!(urltest.active(), "backup");
 
-        // LoadBalance consistent hash is deterministic for the same destination.
         let lb = LoadBalanceOutbound::new(
             "lb",
             vec!["primary".into(), "backup".into()],
@@ -248,7 +238,6 @@ final = "direct"
             .await
             .unwrap();
 
-        // Hold an active session across 100 consecutive hot reloads.
         let root_cancel = RootCancellation::new();
         let svc_cancel = root_cancel.child_service("in-keep");
         let meta = SessionMeta::new(
@@ -291,7 +280,6 @@ outbound = "direct"
         assert_eq!(engine.snapshot().generation, 101);
         assert_eq!(tracker.snapshot().active_connections, 1);
 
-        // Release active session and confirm clean zero-remaining graceful shutdown.
         drop(active_guard);
         let remaining = engine.shutdown(Duration::from_millis(100)).await;
         assert_eq!(remaining, 0);
@@ -309,16 +297,15 @@ outbound = "direct"
 
         let p1 = guard.try_accept(ip, t0).unwrap();
         let p2 = guard.try_accept(ip, t0).unwrap();
-        // 3rd simultaneous conn exceeds max_conns_per_ip = 2.
+
         assert!(guard.try_accept(ip, t0).is_none());
         drop(p1);
         let p3 = guard.try_accept(ip, t0).unwrap();
         drop(p2);
         drop(p3);
-        // 4th handshake in same window exceeds max_handshakes_per_window = 3.
+
         assert!(guard.try_accept(ip, t0).is_none());
 
-        // After window expires, reaping frees the idle bucket.
         assert_eq!(guard.reap_idle(t0 + Duration::from_secs(11)), 1);
         assert_eq!(guard.tracked_ips(), 0);
 

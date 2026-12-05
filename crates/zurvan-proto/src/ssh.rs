@@ -1,5 +1,3 @@
-//! SSH-2.0 (`direct-tcpip`) client outbound compatible with OpenSSH / sing-box SSH outbounds.
-
 use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
@@ -9,10 +7,8 @@ use zurvan_common::{
 };
 use zurvan_net::connect_tcp_host;
 
-/// SSH-2.0 `SSH_MSG_CHANNEL_OPEN` message type (RFC 4254 §5.1).
 pub const SSH_MSG_CHANNEL_OPEN: u8 = 90;
 
-/// Configuration for an [`SshOutbound`] tunnel.
 #[derive(Debug, Clone)]
 pub struct SshOutboundConfig {
     pub tag: String,
@@ -40,7 +36,6 @@ impl Default for SshOutboundConfig {
     }
 }
 
-/// Encode an RFC 4254 §7.2 `direct-tcpip` `SSH_MSG_CHANNEL_OPEN` payload for `dest`.
 pub fn encode_ssh_direct_tcpip_open(
     sender_channel: u32,
     initial_window: u32,
@@ -64,7 +59,6 @@ pub fn encode_ssh_direct_tcpip_open(
     buf.to_vec()
 }
 
-/// Decode an RFC 4254 `direct-tcpip` `SSH_MSG_CHANNEL_OPEN` payload into `(sender_channel, dest)`.
 pub fn decode_ssh_direct_tcpip_open(payload: &[u8]) -> Result<(u32, Address)> {
     if payload.first().copied() != Some(SSH_MSG_CHANNEL_OPEN) {
         return Err(ZurvanError::Protocol(
@@ -88,7 +82,7 @@ pub fn decode_ssh_direct_tcpip_open(payload: &[u8]) -> Result<(u32, Address)> {
         payload[pos + 2],
         payload[pos + 3],
     ]);
-    pos += 12; // sender_channel + initial_window + max_packet_size
+    pos += 12;
     let host_bytes = read_ssh_string(payload, &mut pos)?;
     if pos + 4 > payload.len() {
         return Err(ZurvanError::Protocol("truncated SSH dest port".into()));
@@ -130,7 +124,6 @@ fn read_ssh_string<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
     Ok(slice)
 }
 
-/// Live SSH-2.0 client outbound.
 #[derive(Debug)]
 pub struct SshOutbound {
     config: SshOutboundConfig,

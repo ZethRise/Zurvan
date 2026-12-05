@@ -1,6 +1,3 @@
-//! Share URI parser & generator (`vless://`, `hy2://`, `hysteria2://`, `tuic://`,
-//! `ss://`, `trojan://`, `anytls://`) and Base64 subscription feed decoder.
-
 use std::collections::HashMap;
 
 use base64::Engine;
@@ -84,7 +81,6 @@ fn decode_b64_flex(s: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// Parse a single proxy share URI into a canonical [`OutboundConfig`].
 #[allow(clippy::too_many_lines)]
 pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     let trimmed = uri.trim();
@@ -93,7 +89,6 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
         .ok_or_else(|| uri_err("missing scheme:// separator"))?;
     let scheme_lc = scheme.to_ascii_lowercase();
 
-    // V2RayN `vmess://<base64-json>` format
     if scheme_lc == "vmess" {
         return parse_vmess_uri(rest);
     }
@@ -419,7 +414,6 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
     })
 }
 
-/// Serialize a supported [`OutboundConfig`] back into a standard share URI.
 #[allow(clippy::too_many_lines)]
 pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
     match &outbound.settings {
@@ -574,7 +568,6 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
     }
 }
 
-/// Parse a plain newline-separated or Base64-encoded subscription feed into outbounds.
 pub fn parse_subscription(input: &str) -> Result<Vec<OutboundConfig>, ConfigError> {
     let trimmed = input.trim();
     let text = if trimmed.contains("://") {

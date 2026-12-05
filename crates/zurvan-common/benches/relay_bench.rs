@@ -10,7 +10,6 @@ use zurvan_common::{
 };
 
 fn bench_slab_pool_acquire_release(c: &mut Criterion) {
-    // Prime the thread-local pool so steady-state measures pure pool hits.
     drop(PooledBuf::acquire(SizeClass::Small));
     drop(PooledBuf::acquire(SizeClass::XLarge));
 
@@ -31,7 +30,6 @@ fn bench_slab_pool_acquire_release(c: &mut Criterion) {
 }
 
 fn bench_pooled_relay_throughput(c: &mut Criterion) {
-    // 4 MiB transfer per iteration to measure sustained throughput cleanly.
     const TRANSFER_BYTES: usize = 4 * 1024 * 1024;
 
     let rt = tokio::runtime::Builder::new_multi_thread()

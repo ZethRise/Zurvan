@@ -1,5 +1,3 @@
-//! Bounded peek-buffer protocol sniffing engine (TLS, HTTP/1.x, QUIC Initial, DNS, BitTorrent).
-
 pub mod http;
 pub mod quic;
 pub mod tls;
@@ -13,7 +11,6 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use zurvan_common::{ProxyStream, Result};
 
-/// Detected application-layer protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SniffProtocol {
     Tls,
@@ -28,7 +25,6 @@ pub enum SniffProtocol {
 }
 
 impl SniffProtocol {
-    /// Canonical lowercase protocol identifier used in routing rules.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tls => "tls",
@@ -44,7 +40,6 @@ impl SniffProtocol {
     }
 }
 
-/// Owned sniffing result extracted from a stream or datagram.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffResult {
     pub protocol: SniffProtocol,
@@ -52,14 +47,12 @@ pub struct SniffResult {
     pub alpn: Option<String>,
 }
 
-/// Configuration for [`sniff_stream`].
 #[derive(Debug, Clone, Copy)]
 pub struct SniffConfig {
-    /// Maximum time to wait for client-speaks-first bytes before falling through (protects SSH/SMTP).
     pub timeout: Duration,
-    /// Maximum bytes to peek from the stream head.
+
     pub max_peek_bytes: usize,
-    /// Whether callers should override the session destination with the sniffed domain.
+
     pub override_destination: bool,
 }
 
@@ -73,7 +66,6 @@ impl Default for SniffConfig {
     }
 }
 
-/// Sniffs a TCP payload prefix for TLS ClientHello (SNI/ALPN), HTTP/1.x (`Host`), BitTorrent, or TCP DNS.
 pub fn sniff_tcp(buf: &[u8]) -> Option<SniffResult> {
     if let Some(tls_res) = tls::sniff_tls_any(buf) {
         return Some(SniffResult {
@@ -120,7 +112,6 @@ pub fn sniff_tcp(buf: &[u8]) -> Option<SniffResult> {
     None
 }
 
-/// Sniffs a UDP datagram for QUIC Initial (RFC 9001 SNI/ALPN), DTLS, STUN, or UDP DNS.
 pub fn sniff_udp(buf: &[u8]) -> Option<SniffResult> {
     if let Some(quic_res) = quic::sniff_quic_initial(buf) {
         return Some(SniffResult {
@@ -153,12 +144,10 @@ pub fn sniff_udp(buf: &[u8]) -> Option<SniffResult> {
     None
 }
 
-/// Detect SSH-2.0 / SSH-1.x protocol identification banner (`SSH-2.0-...`).
 fn is_ssh_banner(buf: &[u8]) -> bool {
     buf.starts_with(b"SSH-2.0-") || buf.starts_with(b"SSH-1.")
 }
 
-/// Detect RDP TPKT v3 (`0x03 0x00`) + X.224 Connection Request (`0xE0`).
 fn is_rdp_connection_request(buf: &[u8]) -> bool {
     if buf.len() < 11 || buf[0] != 0x03 || buf[1] != 0x00 {
         return false;
@@ -167,12 +156,10 @@ fn is_rdp_connection_request(buf: &[u8]) -> bool {
     tpkt_len >= 11 && buf[5] == 0xE0
 }
 
-/// Detect RFC 5389 / 8489 STUN packet (top two bits `00` + magic cookie `0x2112A442`).
 fn is_stun_packet(buf: &[u8]) -> bool {
     buf.len() >= 20 && (buf[0] & 0xC0) == 0 && buf[4..8] == [0x21, 0x12, 0xA4, 0x42]
 }
 
-/// Detect DTLS 1.0 (`0xFE 0xFF`) or DTLS 1.2 (`0xFE 0xFD`) Handshake ClientHello.
 fn is_dtls_client_hello(buf: &[u8]) -> bool {
     buf.len() >= 25
         && buf[0] == 22
@@ -181,7 +168,6 @@ fn is_dtls_client_hello(buf: &[u8]) -> bool {
         && buf[13] == 1
 }
 
-/// Stream wrapper preserving peeked bytes without copying the rest of the stream.
 #[derive(Debug)]
 pub struct PeekedStream<S> {
     peeked: Bytes,
@@ -189,7 +175,6 @@ pub struct PeekedStream<S> {
 }
 
 impl<S> PeekedStream<S> {
-    /// Returns the number of buffered peek bytes still unread.
     pub fn remaining_peeked(&self) -> usize {
         self.peeked.len()
     }
@@ -239,8 +224,6 @@ impl<S: ProxyStream> ProxyStream for PeekedStream<S> {
     }
 }
 
-/// Peeks the opening bytes of `stream` with a strict timeout guard (never stalling
-/// server-speaks-first protocols like SSH or SMTP) and returns `(Option<SniffResult>, PeekedStream)`.
 pub async fn sniff_stream<S: ProxyStream>(
     mut stream: S,
     config: SniffConfig,
@@ -258,16 +241,11 @@ pub async fn sniff_stream<S: ProxyStream>(
                 },
             ));
         }
-        Ok(Ok(_)) => {
+        Ok(Ok(_)) | Err(_) => {
             buf.clear();
             None
         }
         Ok(Err(err)) => return Err(err.into()),
-        Err(_) => {
-            // Timeout elapsed (e.g. server-speaks-first SSH/SMTP): fall through cleanly.
-            buf.clear();
-            None
-        }
     };
 
     Ok((

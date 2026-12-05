@@ -1,5 +1,3 @@
-//! Low-level `socket2`-backed factories for TCP listeners, TCP dialers, and UDP sockets.
-
 use std::io;
 use std::net::SocketAddr;
 
@@ -10,7 +8,6 @@ use zurvan_common::{Result, ZurvanError};
 use crate::options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
 use crate::platform;
 
-/// Factory creating tuned non-blocking TCP listeners ready for async accept loops.
 #[derive(Debug, Clone)]
 pub struct TcpListenerFactory {
     options: TcpListenerOptions,
@@ -23,17 +20,14 @@ impl Default for TcpListenerFactory {
 }
 
 impl TcpListenerFactory {
-    /// Creates a new factory with the supplied listener options.
     pub const fn new(options: TcpListenerOptions) -> Self {
         Self { options }
     }
 
-    /// Returns a reference to the configured listener options.
     pub const fn options(&self) -> &TcpListenerOptions {
         &self.options
     }
 
-    /// Builds a configured, bound, listening `std::net::TcpListener` (non-blocking).
     pub fn bind_std(&self, addr: SocketAddr) -> io::Result<std::net::TcpListener> {
         let domain = Domain::for_address(addr);
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -81,14 +75,12 @@ impl TcpListenerFactory {
         Ok(socket.into())
     }
 
-    /// Builds and wraps a tuned [`tokio::net::TcpListener`].
     pub fn bind_tokio(&self, addr: SocketAddr) -> Result<TcpListener> {
         let std_listener = self.bind_std(addr)?;
         TcpListener::from_std(std_listener).map_err(ZurvanError::Io)
     }
 }
 
-/// Outbound TCP dialer applying low-level socket tuning prior to `connect(2)`.
 #[derive(Debug, Clone)]
 pub struct TcpDialer {
     options: TcpDialerOptions,
@@ -101,17 +93,14 @@ impl Default for TcpDialer {
 }
 
 impl TcpDialer {
-    /// Creates a new TCP dialer with the supplied options.
     pub const fn new(options: TcpDialerOptions) -> Self {
         Self { options }
     }
 
-    /// Returns a reference to the configured dialer options.
     pub const fn options(&self) -> &TcpDialerOptions {
         &self.options
     }
 
-    /// Builds a pre-configured non-blocking `tokio::net::TcpSocket` ready for `connect`.
     pub fn prepare_tokio_socket(&self, target: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
         let domain = Domain::for_address(target);
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -160,11 +149,10 @@ impl TcpDialer {
         }
 
         let std_stream: std::net::TcpStream = socket.into();
-        // Convert owned raw socket into tokio::net::TcpSocket cleanly via std::os::fd / socket2.
+
         Ok(tokio_tcp_socket_from_std(std_stream))
     }
 
-    /// Connects asynchronously to `target`, honoring `connect_timeout` if set.
     pub async fn connect(&self, target: SocketAddr) -> Result<TcpStream> {
         let tokio_sock = self.prepare_tokio_socket(target)?;
         let connect_fut = tokio_sock.connect(target);
@@ -183,7 +171,6 @@ impl TcpDialer {
             connect_fut.await?
         };
 
-        // Re-assert TCP_NODELAY after connect on non-Linux platforms where pre-connect may not persist.
         #[cfg(not(target_os = "linux"))]
         if self.options.nodelay {
             stream.set_nodelay(true)?;
@@ -193,7 +180,6 @@ impl TcpDialer {
     }
 }
 
-/// Factory creating tuned non-blocking UDP sockets.
 #[derive(Debug, Clone)]
 pub struct UdpSocketFactory {
     options: UdpSocketOptions,
@@ -206,17 +192,14 @@ impl Default for UdpSocketFactory {
 }
 
 impl UdpSocketFactory {
-    /// Creates a new UDP socket factory with the supplied options.
     pub const fn new(options: UdpSocketOptions) -> Self {
         Self { options }
     }
 
-    /// Returns a reference to the configured UDP options.
     pub const fn options(&self) -> &UdpSocketOptions {
         &self.options
     }
 
-    /// Builds a configured, bound, non-blocking `std::net::UdpSocket`.
     pub fn bind_std(&self, addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         let domain = Domain::for_address(addr);
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
@@ -262,7 +245,6 @@ impl UdpSocketFactory {
         Ok(socket.into())
     }
 
-    /// Builds and wraps a tuned [`tokio::net::UdpSocket`].
     pub fn bind_tokio(&self, addr: SocketAddr) -> Result<UdpSocket> {
         let std_sock = self.bind_std(addr)?;
         UdpSocket::from_std(std_sock).map_err(ZurvanError::Io)
@@ -301,8 +283,7 @@ fn apply_keepalive(socket: &Socket, ka: KeepaliveOptions) -> io::Result<()> {
 fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSocket {
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     let raw_fd = stream.into_raw_fd();
-    // SAFETY: `raw_fd` was just transferred out of an owned, live, non-blocking `std::net::TcpStream`
-    // with `into_raw_fd()`, so `tokio::net::TcpSocket` becomes the sole owner of the descriptor.
+
     #[allow(unsafe_code)]
     unsafe {
         tokio::net::TcpSocket::from_raw_fd(raw_fd)
@@ -313,7 +294,7 @@ fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSock
 fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSocket {
     use std::os::windows::io::{FromRawSocket, IntoRawSocket};
     let raw = stream.into_raw_socket();
-    // SAFETY: `raw` was just transferred out of an owned `std::net::TcpStream` via `into_raw_socket()`.
+
     #[allow(unsafe_code)]
     unsafe {
         tokio::net::TcpSocket::from_raw_socket(raw)
@@ -328,13 +309,10 @@ type DnsCacheMap = std::collections::HashMap<(String, u16), (Vec<SocketAddr>, st
 static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<DnsCacheMap>> = std::sync::OnceLock::new();
 const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Set a process-wide default Linux `SO_MARK` (`fwmark`) applied to outbound TCP connections
-/// when TUN or TPROXY is active, preventing routing loops without blocking startup on DNS.
 pub fn set_default_outbound_fwmark(mark: Option<u32>) {
     DEFAULT_OUTBOUND_FWMARK.store(mark.unwrap_or(0), std::sync::atomic::Ordering::Release);
 }
 
-/// Read the currently configured process-wide default outbound `fwmark`, if any.
 pub fn default_outbound_fwmark() -> Option<u32> {
     match DEFAULT_OUTBOUND_FWMARK.load(std::sync::atomic::Ordering::Acquire) {
         0 => None,
@@ -342,14 +320,10 @@ pub fn default_outbound_fwmark() -> Option<u32> {
     }
 }
 
-/// Set a process-wide default outbound interface index (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`)
-/// applied to non-loopback outbound TCP/UDP sockets when Windows TUN mode is active,
-/// preventing routing loops without blocking startup on DNS.
 pub fn set_default_outbound_if_index(if_index: Option<u32>) {
     DEFAULT_OUTBOUND_IF_INDEX.store(if_index.unwrap_or(0), std::sync::atomic::Ordering::Release);
 }
 
-/// Read the currently configured process-wide default outbound interface index, if any.
 pub fn default_outbound_if_index() -> Option<u32> {
     match DEFAULT_OUTBOUND_IF_INDEX.load(std::sync::atomic::Ordering::Acquire) {
         0 => None,
@@ -357,14 +331,11 @@ pub fn default_outbound_if_index() -> Option<u32> {
     }
 }
 
-/// Callback invoked for every non-loopback outbound socket descriptor before `connect`/`bind`
-/// (e.g. Android `VpnService.protect(fd)`).
 pub type SocketProtector = std::sync::Arc<dyn Fn(i32) -> io::Result<()> + Send + Sync>;
 
 static SOCKET_PROTECTOR: std::sync::OnceLock<std::sync::RwLock<Option<SocketProtector>>> =
     std::sync::OnceLock::new();
 
-/// Install or clear the process-wide outbound socket protector (e.g. Android `VpnService.protect`).
 pub fn set_socket_protector(protector: Option<SocketProtector>) {
     let lock = SOCKET_PROTECTOR.get_or_init(|| std::sync::RwLock::new(None));
     if let Ok(mut guard) = lock.write() {
@@ -372,8 +343,6 @@ pub fn set_socket_protector(protector: Option<SocketProtector>) {
     }
 }
 
-/// Convenience helper installing a process-wide [`SocketProtector`] that forwards socket FDs
-/// to an Android `VpnService` `protect_path` Unix domain socket via `SCM_RIGHTS`.
 pub fn set_protect_socket_path(path: Option<std::path::PathBuf>) {
     match path {
         Some(sock_path) => {
@@ -386,7 +355,6 @@ pub fn set_protect_socket_path(path: Option<std::path::PathBuf>) {
     }
 }
 
-/// Invoke the registered process-wide [`SocketProtector`] (if any) on `fd`.
 pub fn protect_raw_fd(fd: i32) -> io::Result<()> {
     let Some(lock) = SOCKET_PROTECTOR.get() else {
         return Ok(());
@@ -398,7 +366,6 @@ pub fn protect_raw_fd(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolve `host:port` with a 60-second in-process cache, sorting IPv4 addresses first.
 pub async fn resolve_host_cached(
     host: &str,
     port: u16,
@@ -427,7 +394,7 @@ pub async fn resolve_host_cached(
         .map_err(ZurvanError::Io)?;
 
     let mut addrs: Vec<SocketAddr> = resolved.collect();
-    // Prefer IPv4 addresses first so broken ISP IPv6 never adds multi-second delays.
+
     addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
     if addrs.is_empty() {
         return Err(ZurvanError::Other(format!(
@@ -440,8 +407,6 @@ pub async fn resolve_host_cached(
     Ok(addrs)
 }
 
-/// Resolve `host:port` and connect a TCP stream with `TCP_NODELAY` and the active
-/// process-wide `default_outbound_fwmark()` (if set), preferring IPv4 first.
 pub async fn connect_tcp_host(
     host: &str,
     port: u16,

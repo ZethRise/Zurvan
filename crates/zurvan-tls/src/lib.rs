@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-//! TLS 1.3 (`rustls` + `aws-lc-rs` + `X25519MLKEM768` + ECH), browser JA3/JA4/H2 fingerprint
-//! impersonation engine, and probe-proof XTLS REALITY client & server.
 
 pub mod core;
 pub mod fingerprint;
@@ -88,7 +86,6 @@ mod tests {
         let srv_kx = srv_task.await.unwrap();
         assert_eq!(srv_kx, Some(rustls::NamedGroup::X25519MLKEM768));
 
-        // Hot-reload server cert to `beta.zurvan.test` with zero downtime!
         let mut new_map = HashMap::new();
         new_map.insert("beta.zurvan.test".to_owned(), ck_b);
         server.cert_resolver().hot_reload(None, new_map);
@@ -135,7 +132,6 @@ mod tests {
         assert!(ja4_firefox.starts_with("t13d1312h2_"), "{ja4_firefox}");
         assert_ne!(ja4_chrome, ja4_firefox);
 
-        // Verify paired Akamai H2 fingerprints match browser pseudo-header orders
         assert!(chrome.h2.akamai_fingerprint().ends_with("|m,a,s,p"));
         assert!(firefox.h2.akamai_fingerprint().ends_with("|m,p,a,s"));
         assert!(safari.h2.akamai_fingerprint().ends_with("|m,s,p,a"));
@@ -143,7 +139,6 @@ mod tests {
 
     #[tokio::test]
     async fn reality_authenticates_authorized_client_and_falls_back_probes_transparently() {
-        // 1. Mock real `dest` origin server that echoes back a distinct banner for probes.
         let dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dest_addr = dest_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -174,7 +169,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen_addr = listener.local_addr().unwrap();
 
-        // 2. Authorized REALITY client handshake succeeds and tunnels encrypted data!
         let srv_auth = Arc::clone(&reality_server);
         let accept_auth = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
@@ -211,7 +205,6 @@ mod tests {
 
         let listener = accept_auth.await.unwrap();
 
-        // 3. Unauthorized active probe (plain HTTP or wrong short_id) transparently falls back to `dest`!
         let srv_probe = Arc::clone(&reality_server);
         let accept_probe = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();

@@ -1,26 +1,21 @@
-//! Desktop OS System Proxy controller (GNOME, KDE Plasma, macOS, Windows) with guaranteed RAII restore.
-
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use tracing::{debug, info, warn};
 use zurvan_common::{Result, ZurvanError};
 
-/// Configuration for the OS-level system proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemProxyConfig {
-    /// Local proxy host (typically `127.0.0.1`).
     pub host: String,
-    /// Local HTTP/HTTPS proxy port (mixed inbound port).
+
     pub http_port: u16,
-    /// Local SOCKS5 proxy port (same as `http_port` for mixed inbound).
+
     pub socks_port: u16,
-    /// Hosts/CIDRs that bypass the system proxy.
+
     pub bypass: Vec<String>,
 }
 
 impl SystemProxyConfig {
-    /// Create a default configuration pointing at a local mixed HTTP+SOCKS5 listener.
     pub fn local_mixed(host: impl Into<String>, port: u16) -> Self {
         Self {
             host: host.into(),
@@ -38,23 +33,20 @@ impl SystemProxyConfig {
     }
 }
 
-/// Detected desktop environment / OS system proxy backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemProxyBackend {
-    /// GNOME / Cinnamon / MATE / Ubuntu (`gsettings`).
     Gnome,
-    /// KDE Plasma 5/6 (`kwriteconfig6` or `kwriteconfig5`).
+
     Kde { plasma6: bool },
-    /// macOS (`networksetup`).
+
     MacOs,
-    /// Windows (`HKCU\...\Internet Settings` + WinINet `InternetSetOptionW`).
+
     Windows,
-    /// No supported desktop proxy backend detected.
+
     Unsupported,
 }
 
 impl SystemProxyBackend {
-    /// Detect the active desktop proxy backend on this host.
     pub fn detect() -> Self {
         if cfg!(target_os = "windows") {
             return Self::Windows;
@@ -102,7 +94,6 @@ fn command_exists(program: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// A single shell-free command invocation (`program` + `args`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysProxyCommand {
     pub program: String,
@@ -118,7 +109,6 @@ impl SysProxyCommand {
     }
 }
 
-/// Build the `(enable_commands, disable_commands)` plan for a given backend and config.
 #[allow(clippy::too_many_lines)]
 pub fn build_system_proxy_plan(
     backend: SystemProxyBackend,
@@ -296,7 +286,6 @@ pub fn build_system_proxy_plan(
     }
 }
 
-/// A single macOS `networksetup` proxy endpoint (HTTP, HTTPS, or SOCKS5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MacOsProxyEndpoint {
     pub enabled: bool,
@@ -304,8 +293,6 @@ pub struct MacOsProxyEndpoint {
     pub port: u16,
 }
 
-/// Snapshot of a macOS Network Service's proxy state captured before modification
-/// so RAII restore returns the exact previous settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MacOsProxySnapshot {
     pub service: String,
@@ -315,8 +302,6 @@ pub struct MacOsProxySnapshot {
     pub bypass_domains: Vec<String>,
 }
 
-/// Parse `networksetup -listallhardwareports` to map a BSD interface (e.g. `en0`)
-/// to its macOS Network Service / Hardware Port name (e.g. `"Wi-Fi"`).
 pub fn parse_macos_hardware_ports(output: &str, bsd_device: &str) -> Option<String> {
     let mut current_port: Option<String> = None;
     for line in output.lines() {
@@ -333,8 +318,6 @@ pub fn parse_macos_hardware_ports(output: &str, bsd_device: &str) -> Option<Stri
     None
 }
 
-/// Parse `networksetup -listallnetworkservices` into enabled service names
-/// (skipping the header line and `*`-prefixed disabled services).
 pub fn parse_macos_network_services(output: &str) -> Vec<String> {
     output
         .lines()
@@ -345,7 +328,6 @@ pub fn parse_macos_network_services(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse the output of `networksetup -getwebproxy` / `-getsecurewebproxy` / `-getsocksfirewallproxy`.
 pub fn parse_macos_proxy_query(output: &str) -> MacOsProxyEndpoint {
     let mut ep = MacOsProxyEndpoint::default();
     for line in output.lines() {
@@ -361,8 +343,6 @@ pub fn parse_macos_proxy_query(output: &str) -> MacOsProxyEndpoint {
     ep
 }
 
-/// Format bypass domains for `networksetup -setproxybypassdomains`, adding `*.local`
-/// and deduplicating entries.
 pub fn format_macos_bypass_domains(bypass: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |item: String| {
@@ -380,8 +360,6 @@ pub fn format_macos_bypass_domains(bypass: &[String]) -> Vec<String> {
     out
 }
 
-/// Build the `networksetup` commands to enable HTTP, HTTPS, SOCKS5, and bypass domains
-/// on a specific macOS Network Service.
 pub fn build_macos_enable_commands(service: &str, cfg: &SystemProxyConfig) -> Vec<SysProxyCommand> {
     let http_port = cfg.http_port.to_string();
     let socks_port = cfg.socks_port.to_string();
@@ -408,7 +386,6 @@ pub fn build_macos_enable_commands(service: &str, cfg: &SystemProxyConfig) -> Ve
     cmds
 }
 
-/// Build exact `networksetup` restore commands from a pre-change [`MacOsProxySnapshot`].
 pub fn build_macos_restore_commands(snap: &MacOsProxySnapshot) -> Vec<SysProxyCommand> {
     let mut cmds = Vec::new();
     let svc = snap.service.as_str();
@@ -450,9 +427,6 @@ pub fn build_macos_restore_commands(snap: &MacOsProxySnapshot) -> Vec<SysProxyCo
     cmds
 }
 
-/// Detect the active primary macOS Network Service name (e.g. `"Wi-Fi"`, `"Ethernet"`,
-/// `"USB 10/100/1000 LAN"`) by correlating the default egress BSD device (`en0`) with
-/// `networksetup -listallhardwareports`.
 pub fn detect_macos_active_service() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
@@ -486,7 +460,6 @@ pub fn detect_macos_active_service() -> Result<String> {
     }
 }
 
-/// Read the current macOS system proxy configuration for `service`.
 pub fn read_macos_system_proxy(service: &str) -> Result<MacOsProxySnapshot> {
     #[cfg(target_os = "macos")]
     {
@@ -530,8 +503,6 @@ pub fn read_macos_system_proxy(service: &str) -> Result<MacOsProxySnapshot> {
     }
 }
 
-/// Snapshot of Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-/// proxy values captured before modifying the system proxy so RAII restore is exact.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowsProxySnapshot {
     pub proxy_enable: Option<u32>,
@@ -539,10 +510,6 @@ pub struct WindowsProxySnapshot {
     pub proxy_override: Option<String>,
 }
 
-/// Format the Windows `ProxyServer` registry value for `cfg`.
-///
-/// When HTTP and SOCKS share the same mixed port, returns `"host:port"`.
-/// When they differ, returns `"http=host:http_port;https=host:http_port;socks=host:socks_port"`.
 pub fn format_windows_proxy_server(cfg: &SystemProxyConfig) -> String {
     if cfg.http_port == cfg.socks_port {
         format!("{}:{}", cfg.host, cfg.http_port)
@@ -554,8 +521,6 @@ pub fn format_windows_proxy_server(cfg: &SystemProxyConfig) -> String {
     }
 }
 
-/// Format a bypass list into Windows WinINet `ProxyOverride` semicolon-delimited syntax,
-/// expanding common RFC1918 CIDRs into WinINet wildcard patterns and appending `<local>`.
 pub fn format_windows_proxy_override(bypass: &[String]) -> String {
     let mut entries: Vec<String> = Vec::new();
     let mut push_unique = |item: String| {
@@ -585,8 +550,6 @@ pub fn format_windows_proxy_override(bypass: &[String]) -> String {
     entries.join(";")
 }
 
-/// Abstraction over Windows Registry + WinINet operations so snapshot/apply/restore
-/// state transitions can be unit-tested on any OS.
 trait WindowsProxyStore: Send + Sync {
     #[cfg(any(windows, test))]
     fn read_snapshot(&self) -> Result<WindowsProxySnapshot>;
@@ -594,7 +557,6 @@ trait WindowsProxyStore: Send + Sync {
     fn broadcast_refresh(&self) -> Result<()>;
 }
 
-/// Read the current Windows Internet Settings proxy configuration from the registry.
 pub fn read_windows_system_proxy() -> Result<WindowsProxySnapshot> {
     #[cfg(windows)]
     {
@@ -627,7 +589,7 @@ impl NativeWindowsProxyStore {
 
         let subkey_w = Self::to_wide_nul(Self::SUBKEY);
         let mut hkey: HKEY = std::ptr::null_mut();
-        // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `hkey` is a valid out-pointer.
+
         #[allow(unsafe_code)]
         let rc =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, sam, &raw mut hkey) };
@@ -651,7 +613,7 @@ impl NativeWindowsProxyStore {
         let mut val_type: REG_VALUE_TYPE = 0;
         let mut val: u32 = 0;
         let mut size: u32 = 4;
-        // SAFETY: `val` is 4 bytes and `size` matches its capacity.
+
         #[allow(unsafe_code)]
         let rc = unsafe {
             RegQueryValueExW(
@@ -689,7 +651,7 @@ impl NativeWindowsProxyStore {
         let name_w = Self::to_wide_nul(name);
         let mut val_type: REG_VALUE_TYPE = 0;
         let mut byte_len: u32 = 0;
-        // SAFETY: Querying required byte length with null data pointer.
+
         #[allow(unsafe_code)]
         let rc = unsafe {
             RegQueryValueExW(
@@ -717,7 +679,7 @@ impl NativeWindowsProxyStore {
         }
 
         let mut buf = vec![0_u8; byte_len as usize];
-        // SAFETY: `buf` has `byte_len` writable bytes.
+
         #[allow(unsafe_code)]
         let rc = unsafe {
             RegQueryValueExW(
@@ -755,7 +717,7 @@ impl NativeWindowsProxyStore {
         match value {
             Some(v) => {
                 let bytes = v.to_ne_bytes();
-                // SAFETY: `bytes` is a 4-byte aligned buffer for `REG_DWORD`.
+
                 #[allow(unsafe_code)]
                 let rc = unsafe {
                     RegSetValueExW(hkey, name_w.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4)
@@ -767,7 +729,6 @@ impl NativeWindowsProxyStore {
                 }
             }
             None => {
-                // SAFETY: `name_w` is a valid NUL-terminated UTF-16 string.
                 #[allow(unsafe_code)]
                 let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
                 if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
@@ -795,7 +756,7 @@ impl NativeWindowsProxyStore {
                 let byte_len = u32::try_from(wide.len() * 2).map_err(|_| {
                     ZurvanError::Other(format!("registry value '{name}' exceeds u32 length"))
                 })?;
-                // SAFETY: `wide` is NUL-terminated UTF-16 readable for `byte_len` bytes.
+
                 #[allow(unsafe_code)]
                 let rc = unsafe {
                     RegSetValueExW(
@@ -814,7 +775,6 @@ impl NativeWindowsProxyStore {
                 }
             }
             None => {
-                // SAFETY: `name_w` is a valid NUL-terminated UTF-16 string.
                 #[allow(unsafe_code)]
                 let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
                 if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
@@ -841,7 +801,7 @@ impl WindowsProxyStore for NativeWindowsProxyStore {
                 proxy_override: Self::read_sz(hkey, "ProxyOverride")?,
             })
         })();
-        // SAFETY: `hkey` was opened by `RegOpenKeyExW` and is closed exactly once.
+
         #[allow(unsafe_code)]
         unsafe {
             let _ = RegCloseKey(hkey);
@@ -859,7 +819,7 @@ impl WindowsProxyStore for NativeWindowsProxyStore {
             Self::set_or_delete_sz(hkey, "ProxyOverride", snap.proxy_override.as_deref())?;
             Ok(())
         })();
-        // SAFETY: `hkey` was opened by `RegOpenKeyExW` and is closed exactly once.
+
         #[allow(unsafe_code)]
         unsafe {
             let _ = RegCloseKey(hkey);
@@ -872,8 +832,6 @@ impl WindowsProxyStore for NativeWindowsProxyStore {
             INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
         };
 
-        // SAFETY: Passing NULL HINTERNET + NULL buffer + 0 length is the documented WinINet
-        // invocation for broadcasting system-wide proxy setting changes.
         #[allow(unsafe_code)]
         unsafe {
             let _ = InternetSetOptionW(
@@ -893,7 +851,6 @@ impl WindowsProxyStore for NativeWindowsProxyStore {
     }
 }
 
-/// Callback executing a [`SysProxyCommand`].
 pub type SysProxyExecutor = Arc<dyn Fn(&SysProxyCommand) -> Result<()> + Send + Sync>;
 
 struct WindowsRestoreState {
@@ -901,7 +858,6 @@ struct WindowsRestoreState {
     previous: WindowsProxySnapshot,
 }
 
-/// RAII guard that enables the OS system proxy and guarantees restoration on drop.
 pub struct SystemProxyGuard {
     backend: SystemProxyBackend,
     disable_cmds: Mutex<Vec<SysProxyCommand>>,
@@ -918,7 +874,6 @@ impl std::fmt::Debug for SystemProxyGuard {
 }
 
 impl SystemProxyGuard {
-    /// Enable the system proxy using the host's detected desktop backend.
     pub fn enable(cfg: &SystemProxyConfig) -> Result<Self> {
         let backend = SystemProxyBackend::detect();
         if backend == SystemProxyBackend::Unsupported {
@@ -1015,7 +970,6 @@ impl SystemProxyGuard {
         })
     }
 
-    /// Enable the system proxy using a custom backend and command executor (for testing).
     pub fn enable_with(
         backend: SystemProxyBackend,
         cfg: &SystemProxyConfig,
@@ -1040,12 +994,10 @@ impl SystemProxyGuard {
         })
     }
 
-    /// Active desktop backend.
     pub const fn backend(&self) -> SystemProxyBackend {
         self.backend
     }
 
-    /// Restore the OS system proxy immediately (idempotent).
     pub fn restore_now(&self) {
         if let Ok(mut win_slot) = self.windows_restore.lock()
             && let Some(state) = win_slot.take()
@@ -1184,7 +1136,6 @@ mod tests {
             assert_eq!(store.refreshes.load(Ordering::Relaxed), 1);
         }
 
-        // Drop restores exact initial state (including deleting ProxyServer = None) and broadcasts refresh.
         assert_eq!(store.current(), initial);
         assert_eq!(store.refreshes.load(Ordering::Relaxed), 2);
     }

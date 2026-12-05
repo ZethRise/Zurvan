@@ -1,6 +1,3 @@
-//! DNS wire-protocol framing (`hickory-proto` + EDNS0 ECS) and async upstream transports
-//! (UDP, TCP, DoH, System, FakeIP).
-
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -18,7 +15,6 @@ use zurvan_common::{Address, BoxFuture, Dialer, Result, ZurvanError};
 
 use crate::fakeip::FakeIpPool;
 
-/// Builds a standard RFC 1035 DNS query [`Message`] with optional EDNS0 Client Subnet (ECS).
 pub fn build_query(domain: &str, record_type: RecordType, ecs: Option<IpNet>) -> Result<Message> {
     let mut fqdn = domain.trim_end_matches('.').to_owned();
     fqdn.push('.');
@@ -44,7 +40,6 @@ pub fn build_query(domain: &str, record_type: RecordType, ecs: Option<IpNet>) ->
     Ok(msg)
 }
 
-/// Extracts resolved IP addresses, minimum TTL, and NXDOMAIN flag from a DNS response [`Message`].
 pub fn extract_ips_and_ttl(resp: &Message) -> (Vec<IpAddr>, Duration, bool) {
     if resp.response_code() == ResponseCode::NXDomain {
         return (Vec::new(), Duration::from_secs(60), true);
@@ -75,16 +70,12 @@ pub fn extract_ips_and_ttl(resp: &Message) -> (Vec<IpAddr>, Duration, bool) {
     (ips, Duration::from_secs(ttl_secs), false)
 }
 
-/// Pluggable async DNS upstream transport (UDP, TCP, DoT, DoH, DoQ, System, FakeIP).
 pub trait DnsUpstream: Send + Sync + 'static {
-    /// Tag identifying this upstream server.
     fn tag(&self) -> &str;
 
-    /// Exchanges a single DNS wire [`Message`] and returns the server's response.
     fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>>;
 }
 
-/// Plain UDP DNS upstream (RFC 1035).
 #[derive(Debug, Clone)]
 pub struct UdpUpstream {
     tag: String,
@@ -93,7 +84,6 @@ pub struct UdpUpstream {
 }
 
 impl UdpUpstream {
-    /// Creates a new UDP DNS upstream targeting `server`.
     pub fn new(tag: impl Into<String>, server: SocketAddr, timeout: Duration) -> Self {
         Self {
             tag: tag.into(),
@@ -136,7 +126,6 @@ impl DnsUpstream for UdpUpstream {
     }
 }
 
-/// TCP DNS upstream (RFC 1035 2-byte length-prefixed framing) with optional outbound detour [`Dialer`].
 pub struct TcpUpstream {
     tag: String,
     server: Address,
@@ -154,7 +143,6 @@ impl std::fmt::Debug for TcpUpstream {
 }
 
 impl TcpUpstream {
-    /// Creates a TCP DNS upstream dialed via `dialer` (supports direct or proxy detour!).
     pub fn new(
         tag: impl Into<String>,
         server: Address,
@@ -204,8 +192,6 @@ impl DnsUpstream for TcpUpstream {
     }
 }
 
-/// DNS-over-HTTPS (RFC 8484 `application/dns-message`) upstream over a pluggable [`Dialer`]
-/// (ready to compose with `rustls` / HTTP/2 / HTTP/3 transports in Epochs III–V).
 pub struct DoHUpstream {
     tag: String,
     host: String,
@@ -227,7 +213,6 @@ impl std::fmt::Debug for DoHUpstream {
 }
 
 impl DoHUpstream {
-    /// Creates a new RFC 8484 DoH upstream (plaintext transport for custom/mock dialers).
     pub fn new(
         tag: impl Into<String>,
         host: impl Into<String>,
@@ -247,7 +232,6 @@ impl DoHUpstream {
         }
     }
 
-    /// Creates a new RFC 8484 DoH upstream with native TLS (`https://`).
     pub fn new_tls(
         tag: impl Into<String>,
         host: impl Into<String>,
@@ -341,7 +325,6 @@ impl DnsUpstream for DoHUpstream {
     }
 }
 
-/// DNS-over-TLS (RFC 7858 `tls://host:853`) upstream over a pluggable [`Dialer`] (supports `detour`).
 pub struct DoTUpstream {
     tag: String,
     server_name: String,
@@ -362,7 +345,6 @@ impl std::fmt::Debug for DoTUpstream {
 }
 
 impl DoTUpstream {
-    /// Creates a new RFC 7858 DNS-over-TLS upstream with system WebPKI roots.
     pub fn new(
         tag: impl Into<String>,
         server_name: impl Into<String>,
@@ -381,7 +363,6 @@ impl DoTUpstream {
         })
     }
 
-    /// Creates a new DoT upstream with a custom `rustls::ClientConfig` (useful for tests/pinning).
     pub fn with_tls_config(
         tag: impl Into<String>,
         server_name: impl Into<String>,
@@ -439,7 +420,6 @@ impl DnsUpstream for DoTUpstream {
     }
 }
 
-/// DNS-over-QUIC (RFC 9250 `quic://host:853`, ALPN `"doq"`) upstream backed by `quinn`.
 pub struct DoQUpstream {
     tag: String,
     server_name: String,
@@ -458,7 +438,6 @@ impl std::fmt::Debug for DoQUpstream {
 }
 
 impl DoQUpstream {
-    /// Creates a new RFC 9250 DNS-over-QUIC upstream.
     pub fn new(
         tag: impl Into<String>,
         server_name: impl Into<String>,
@@ -481,7 +460,6 @@ impl DnsUpstream for DoQUpstream {
 
     fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>> {
         Box::pin(async move {
-            // RFC 9250 §4.2.1: DNS message ID SHOULD be 0 on DoQ.
             let mut doq_query = query.clone();
             let orig_id = doq_query.id();
             doq_query.set_id(0);
@@ -548,8 +526,6 @@ impl DnsUpstream for DoQUpstream {
     }
 }
 
-/// DNS-over-HTTP/3 (`h3://host:443/dns-query`, ALPN `"h3"`) upstream with automatic
-/// DoH/TLS fallback when routed over a TCP-only proxy `detour`.
 pub struct DoH3Upstream {
     tag: String,
     host: String,
@@ -570,7 +546,6 @@ impl std::fmt::Debug for DoH3Upstream {
 }
 
 impl DoH3Upstream {
-    /// Creates a new DoH3 upstream (falls back to TLS DoH when `server_addr` is not direct UDP).
     pub fn new(
         tag: impl Into<String>,
         host: impl Into<String>,
@@ -609,8 +584,6 @@ impl DnsUpstream for DoH3Upstream {
 
     fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>> {
         Box::pin(async move {
-            // If direct QUIC endpoint is configured, attempt HTTP/3 ALPN probe; otherwise
-            // route seamlessly through DoH/TLS (which also honors TCP proxy detours).
             if let Some(sock_addr) = self.server_addr {
                 let tls_cfg = build_dns_tls_client_config(&[b"h3"]);
                 if let Ok(quic_crypto) = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
@@ -637,7 +610,6 @@ impl DnsUpstream for DoH3Upstream {
     }
 }
 
-/// FakeIP virtual upstream that synthesizes instant A/AAAA responses from [`FakeIpPool`].
 #[derive(Debug)]
 pub struct FakeIpUpstream {
     tag: String,
@@ -645,7 +617,6 @@ pub struct FakeIpUpstream {
 }
 
 impl FakeIpUpstream {
-    /// Creates a new [`FakeIpUpstream`] backed by `pool`.
     pub fn new(tag: impl Into<String>, pool: Arc<FakeIpPool>) -> Self {
         Self {
             tag: tag.into(),
@@ -693,8 +664,6 @@ impl DnsUpstream for FakeIpUpstream {
     }
 }
 
-/// Decode a raw wire UDP DNS query packet and synthesize a FakeIP DNS response wire packet
-/// using `pool` (returns `Ok(None)` if the query contains no `A`/`AAAA` questions).
 pub fn answer_fakeip_dns_packet(pool: &FakeIpPool, raw_query: &[u8]) -> Result<Option<Vec<u8>>> {
     let query = Message::from_bytes(raw_query)
         .map_err(|err| ZurvanError::Protocol(format!("DNS query decode failed: {err}")))?;
@@ -737,14 +706,12 @@ pub fn answer_fakeip_dns_packet(pool: &FakeIpPool, raw_query: &[u8]) -> Result<O
     Ok(Some(bytes))
 }
 
-/// OS system resolver wrapped as a [`DnsUpstream`].
 #[derive(Debug, Clone)]
 pub struct SystemUpstream {
     tag: String,
 }
 
 impl SystemUpstream {
-    /// Creates a new system DNS upstream.
     pub fn new(tag: impl Into<String>) -> Self {
         Self { tag: tag.into() }
     }

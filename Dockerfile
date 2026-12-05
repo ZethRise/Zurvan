@@ -1,4 +1,3 @@
-# Multi-stage minimal Docker image for Zurvan v0.1.0
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY . .

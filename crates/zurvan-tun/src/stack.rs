@@ -1,6 +1,3 @@
-//! Userspace L3→L4 packet-to-stream translation engine with bounded flow tables
-//! and aggressive stale TCP/UDP state pruning.
-
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -20,44 +17,38 @@ use crate::packet::{
     build_tcp_packet, build_udp_packet, parse_ip_packet, tcp_flags,
 };
 
-/// Maximum buffered out-of-order TCP segments per flow (bounds memory under packet loss).
 const MAX_OOO_SEGMENTS: usize = 64;
-/// Maximum unacknowledged egress segments buffered for fast/RTO retransmit per flow.
+
 const MAX_UNACKED_SEGMENTS: usize = 64;
-/// Default TCP retransmission timeout (RTO) for unacked server->client segments.
+
 const DEFAULT_TCP_RTO: Duration = Duration::from_millis(200);
 
-/// RFC 793 wrapping sequence comparison: `a < b` in modulo 2^32 arithmetic.
 #[inline]
 const fn seq_lt(a: u32, b: u32) -> bool {
     a.wrapping_sub(b).cast_signed() < 0
 }
 
-/// RFC 793 wrapping sequence comparison: `a <= b` in modulo 2^32 arithmetic.
 #[inline]
 const fn seq_le(a: u32, b: u32) -> bool {
     a.wrapping_sub(b).cast_signed() <= 0
 }
 
-/// 4-tuple identifying a TCP or UDP flow inside the TUN stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlowKey {
     pub src: SocketAddr,
     pub dst: SocketAddr,
 }
 
-/// Tuning parameters for [`TunNetStack`].
 #[derive(Debug, Clone, Copy)]
 pub struct TunStackConfig {
-    /// Maximum concurrent TCP flows (protects against SYN floods / port scans).
     pub max_tcp_flows: usize,
-    /// Maximum concurrent UDP sessions.
+
     pub max_udp_flows: usize,
-    /// Idle timeout before a TCP flow is pruned.
+
     pub tcp_idle_timeout: Duration,
-    /// Idle timeout before a UDP flow is pruned.
+
     pub udp_idle_timeout: Duration,
-    /// Maximum TCP segment payload size (MSS).
+
     pub tcp_mss: usize,
 }
 
@@ -98,7 +89,6 @@ struct UdpFlowState {
     last_active: Instant,
 }
 
-/// Async bidirectional TCP stream synthesized from L3 TUN packets.
 #[derive(Debug)]
 pub struct TunTcpStream {
     key: FlowKey,
@@ -114,12 +104,10 @@ pub struct TunTcpStream {
 }
 
 impl TunTcpStream {
-    /// Original client source socket address.
     pub const fn peer_addr(&self) -> SocketAddr {
         self.key.src
     }
 
-    /// Original destination socket address requested by the client.
     pub const fn target_addr(&self) -> SocketAddr {
         self.key.dst
     }
@@ -238,7 +226,6 @@ impl AsyncWrite for TunTcpStream {
 
 impl ProxyStream for TunTcpStream {}
 
-/// Async UDP session synthesized from L3 TUN datagrams.
 #[derive(Debug)]
 pub struct TunUdpSession {
     key: FlowKey,
@@ -248,22 +235,18 @@ pub struct TunUdpSession {
 }
 
 impl TunUdpSession {
-    /// Original client source socket address.
     pub const fn peer_addr(&self) -> SocketAddr {
         self.key.src
     }
 
-    /// Original destination socket address.
     pub const fn target_addr(&self) -> SocketAddr {
         self.key.dst
     }
 
-    /// Receive the next UDP payload from the client.
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.rx.recv().await
     }
 
-    /// Send a UDP payload back to the client (synthesizing the reverse IP+UDP packet).
     pub async fn send_reply(&self, payload: &[u8]) -> Result<()> {
         let pkt = build_udp_packet(self.key.dst, self.key.src, payload)?;
         self.egress_tx
@@ -279,7 +262,6 @@ impl Drop for TunUdpSession {
     }
 }
 
-/// Userspace L3→L4 TUN network stack with bounded flow tables and stale-flow reaping.
 #[derive(Debug)]
 pub struct TunNetStack {
     config: TunStackConfig,
@@ -290,7 +272,6 @@ pub struct TunNetStack {
     egress_tx: mpsc::Sender<Bytes>,
 }
 
-/// Channels owned by the consumer/router side of [`TunNetStack`].
 #[derive(Debug)]
 pub struct TunStackChannels {
     pub tcp_accept: mpsc::Receiver<TunTcpStream>,
@@ -299,7 +280,6 @@ pub struct TunStackChannels {
 }
 
 impl TunNetStack {
-    /// Create a new userspace TUN stack and its consumer channels.
     pub fn new(config: TunStackConfig) -> (Self, TunStackChannels) {
         let (new_tcp_tx, tcp_accept) = mpsc::channel(1024);
         let (new_udp_tx, udp_accept) = mpsc::channel(1024);
@@ -321,17 +301,14 @@ impl TunNetStack {
         )
     }
 
-    /// Number of currently tracked TCP flows.
     pub fn active_tcp_flows(&self) -> usize {
         self.tcp_flows.len()
     }
 
-    /// Number of currently tracked UDP flows.
     pub fn active_udp_flows(&self) -> usize {
         self.udp_flows.len()
     }
 
-    /// Ingest a raw L3 packet from the TUN device.
     pub fn ingest_packet(&self, raw: &[u8]) -> Result<()> {
         match parse_ip_packet(raw)? {
             ParsedPacket::Tcp(seg) => self.handle_tcp(seg),
@@ -425,7 +402,6 @@ impl TunNetStack {
         if let Some(mut entry) = self.tcp_flows.get_mut(&key) {
             entry.last_active = now;
 
-            // Process peer ACK for server->client retransmission queue & fast-retransmit.
             if (seg.flags & tcp_flags::ACK) != 0 {
                 let mut retransmit_pkt: Option<Bytes> = None;
                 let unacked_ref = Arc::clone(&entry.unacked);
@@ -463,14 +439,13 @@ impl TunNetStack {
                     let _ = entry
                         .to_app_tx
                         .try_send(Bytes::copy_from_slice(seg.payload));
-                    // Drain any buffered out-of-order segments that are now contiguous.
+
                     while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
                         expected = expected.wrapping_add(next_chunk.len() as u32);
                         let _ = entry.to_app_tx.try_send(next_chunk);
                     }
                     entry.client_ack.store(expected, Ordering::Release);
                 } else if seq_lt(expected, seg.seq) {
-                    // Out-of-order future segment: buffer up to MAX_OOO_SEGMENTS and send dup ACK.
                     if entry.ooo_segments.len() < MAX_OOO_SEGMENTS {
                         entry
                             .ooo_segments
@@ -478,7 +453,6 @@ impl TunNetStack {
                             .or_insert_with(|| Bytes::copy_from_slice(seg.payload));
                     }
                 } else {
-                    // Retransmitted or partially overlapping past segment.
                     let seg_end = seg.seq.wrapping_add(seg.payload.len() as u32);
                     if seq_lt(expected, seg_end) {
                         let skip = expected.wrapping_sub(seg.seq) as usize;
@@ -570,8 +544,6 @@ impl TunNetStack {
         Ok(())
     }
 
-    /// Retransmit any unacknowledged server->client TCP segments older than `rto`.
-    /// Returns the number of retransmitted segments.
     pub fn retransmit_expired(&self, now: Instant, rto: Duration) -> usize {
         let mut count = 0_usize;
         for entry in self.tcp_flows.iter() {
@@ -587,9 +559,6 @@ impl TunNetStack {
         count
     }
 
-    /// Prune all TCP and UDP flows that have been idle longer than their configured timeouts,
-    /// and retransmit any timed-out unacked TCP segments.
-    /// Returns `(pruned_tcp, pruned_udp)`.
     pub fn prune_stale_flows(&self, now: Instant) -> (usize, usize) {
         let _ = self.retransmit_expired(now, DEFAULT_TCP_RTO);
         let tcp_before = self.tcp_flows.len();

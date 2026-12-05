@@ -1,6 +1,3 @@
-//! VLESS v0 wire protocol, Protobuf `Addons`, `mlkem768x25519plus` post-quantum encryption,
-//! `xtls-rprx-vision` anti-TLS-in-TLS flow, and live [`VlessOutbound`].
-
 pub mod codec;
 pub mod encryption;
 pub mod inbound;

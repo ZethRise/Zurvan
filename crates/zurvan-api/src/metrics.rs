@@ -1,12 +1,9 @@
-//! Lock-free Prometheus metrics registry and Linux RSS / open-FD introspection.
-
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use zurvan_common::ConnectionTracker;
 
-/// Lock-free atomic metrics registry exported in Prometheus text exposition format.
 #[derive(Debug, Default)]
 pub struct MetricsRegistry {
     pub bytes_up_total: AtomicU64,
@@ -24,12 +21,10 @@ pub struct MetricsRegistry {
 }
 
 impl MetricsRegistry {
-    /// Create a zeroed metrics registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record a completed handshake latency into the histogram buckets.
     pub fn observe_handshake(&self, duration: Duration) {
         let ms = duration.as_millis();
         if ms <= 5 {
@@ -47,7 +42,6 @@ impl MetricsRegistry {
         self.handshake_inf.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Render all Zurvan metrics in Prometheus text exposition format (`0.0.4`).
     #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(&self, tracker: &ConnectionTracker) -> String {
         let snap = tracker.snapshot();
@@ -197,7 +191,6 @@ impl MetricsRegistry {
     }
 }
 
-/// Probe current process `(rss_bytes, open_fds)` on Linux via `/proc/self`.
 pub fn probe_process_resources() -> (u64, usize) {
     let rss_bytes = std::fs::read_to_string("/proc/self/statm")
         .ok()

@@ -1,5 +1,3 @@
-//! Clash/Mihomo-compatible REST & WebSocket server plus Management API & Prometheus `/metrics`.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +14,6 @@ use zurvan_common::{Result, ZurvanError};
 use crate::management::{ControlPlane, DynamicUser};
 use crate::metrics::probe_process_resources;
 
-/// Lightweight HTTP/1.1 + WebSocket control-plane server.
 #[derive(Debug)]
 pub struct ApiServer {
     listener: TcpListener,
@@ -25,7 +22,6 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
-    /// Bind the API server to `addr`.
     pub async fn bind(addr: SocketAddr, cp: Arc<ControlPlane>) -> Result<Self> {
         let listener = TcpListener::bind(addr).await.map_err(ZurvanError::Io)?;
         let local_addr = listener.local_addr().map_err(ZurvanError::Io)?;
@@ -36,12 +32,10 @@ impl ApiServer {
         })
     }
 
-    /// Return the actual bound socket address.
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    /// Run the accept loop until `cancel` is triggered.
     pub async fn serve(self, cancel: CancellationToken) {
         loop {
             tokio::select! {
@@ -78,7 +72,6 @@ async fn handle_connection(
     let method = parts.next().unwrap_or("");
     let path_and_query = parts.next().unwrap_or("/");
 
-    // Detect WebSocket upgrade requests for live `/ws/traffic` or `/ws/connections` feeds.
     let is_ws = head
         .lines()
         .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
@@ -109,7 +102,6 @@ async fn handle_connection(
         .split('&')
         .any(|kv| kv == "reset=true" || kv == "reset=1");
 
-    // `/health` and `/metrics` are readable; all mutating/management routes require auth token if set.
     if path != "/health" && !cp.authorize(auth_header) {
         return write_http_response(
             &mut stream,

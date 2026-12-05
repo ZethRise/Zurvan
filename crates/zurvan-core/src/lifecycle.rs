@@ -1,6 +1,3 @@
-//! Zero-downtime `arc-swap` hot reload, transactional listener diffing, live inbound/outbound
-//! session orchestration, and graceful shutdown.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -53,7 +50,6 @@ use crate::ping::DEFAULT_PING_URL;
 use crate::tproxy_inbound::{TproxyInbound, TransparentMode};
 use crate::tun_inbound::TunInbound;
 
-/// Canonical bind identity of an inbound listener used for transactional diffing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListenerSpec {
     pub tag: String,
@@ -61,8 +57,6 @@ pub struct ListenerSpec {
 }
 
 impl ListenerSpec {
-    /// Extract a [`ListenerSpec`] from an [`InboundConfig`] if it has a valid IP + port,
-    /// or a virtual `0.0.0.0:0` spec for interface-based `TUN` inbounds.
     pub fn from_inbound(inbound: &InboundConfig) -> Option<Self> {
         if matches!(inbound.settings, InboundSettings::Tun { .. }) {
             return Some(Self {
@@ -78,18 +72,15 @@ impl ListenerSpec {
     }
 }
 
-/// Result of diffing old and new listener sets during hot reload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerDiff {
-    /// Listeners kept bound without interruption.
     pub unchanged: Vec<ListenerSpec>,
-    /// Newly added listeners that must be bound before swapping the snapshot.
+
     pub added: Vec<ListenerSpec>,
-    /// Removed listeners whose accept loops will be gracefully drained after swap.
+
     pub removed: Vec<ListenerSpec>,
 }
 
-/// Compute the transactional diff between `current` and `desired` listeners.
 pub fn diff_listeners(current: &[ListenerSpec], desired: &[ListenerSpec]) -> ListenerDiff {
     let cur_set: BTreeSet<&ListenerSpec> = current.iter().collect();
     let new_set: BTreeSet<&ListenerSpec> = desired.iter().collect();
@@ -117,7 +108,6 @@ pub fn diff_listeners(current: &[ListenerSpec], desired: &[ListenerSpec]) -> Lis
     }
 }
 
-/// Immutable hot-swappable runtime snapshot read wait-free on every packet/connection.
 pub struct CoreSnapshot {
     pub generation: u64,
     pub config: Config,
@@ -145,16 +135,13 @@ struct ActiveListener {
     handle: tokio::task::JoinHandle<()>,
 }
 
-/// OS signal events handled by the core lifecycle loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalEvent {
-    /// `SIGHUP`: trigger transactional zero-downtime hot reload.
     Reload,
-    /// `SIGTERM` / `SIGINT`: trigger graceful drain and shutdown.
+
     Shutdown,
 }
 
-/// Live session handler wired to the engine's wait-free `ArcSwap<CoreSnapshot>` and `ConnectionTracker`.
 struct LiveSessionHandler {
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     tracker: Arc<ConnectionTracker>,
@@ -172,7 +159,6 @@ impl SessionHandler for LiveSessionHandler {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
 
-            // 1. Reverse-lookup FakeIP destination to restore the real domain name.
             if let Host::Ip(ip) = meta.destination.host
                 && let Some(pool) = &snap.fakeip
                 && let Some(domain) = pool.lookup_domain(ip)
@@ -180,7 +166,6 @@ impl SessionHandler for LiveSessionHandler {
                 meta.destination.host = Host::Domain(domain.to_string());
             }
 
-            // 2. Live protocol sniffer (TLS SNI / HTTP Host / BitTorrent) when enabled on inbound.
             if let Some(&(sniff_enabled, override_dst)) =
                 snap.inbound_sniff.get(meta.inbound_tag.as_ref())
                 && sniff_enabled
@@ -198,7 +183,6 @@ impl SessionHandler for LiveSessionHandler {
                 }
             }
 
-            // 3. Optional Linux process-name / UID attribution when rules reference processes.
             let proc_info = if snap.has_process_rules {
                 lookup_process_by_socket(meta.source, meta.network)
             } else {
@@ -280,7 +264,6 @@ impl SessionHandler for LiveSessionHandler {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
 
-            // 1. Live Split-DNS / FakeIP port-53 hijack (prevents DNS leaks in TUN/UDP mode).
             if meta.destination.port == 53 && (snap.dns_engine.is_some() || snap.fakeip.is_some()) {
                 let mut dns_buf = vec![0_u8; 4096];
                 loop {
@@ -303,7 +286,6 @@ impl SessionHandler for LiveSessionHandler {
                 }
             }
 
-            // 2. Reverse-lookup FakeIP destination for UDP flows.
             if let Host::Ip(ip) = meta.destination.host
                 && let Some(pool) = &snap.fakeip
                 && let Some(domain) = pool.lookup_domain(ip)
@@ -364,8 +346,6 @@ impl SessionHandler for LiveSessionHandler {
     }
 }
 
-/// Unified Zurvan runtime engine supporting wait-free reads, zero-downtime transactional reloads,
-/// live inbound/outbound session relaying, and bounded-deadline graceful shutdown.
 pub struct ZurvanEngine {
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     generation: GenerationCounter,
@@ -388,10 +368,6 @@ impl std::fmt::Debug for ZurvanEngine {
 }
 
 impl ZurvanEngine {
-    /// Create a new engine from an initial validated [`Config`].
-    ///
-    /// Set `bind_sockets = true` to start live inbound listeners; set `false`
-    /// for control-plane-only or dry-run orchestration.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn start(
         config: Config,
@@ -475,17 +451,14 @@ impl ZurvanEngine {
         })
     }
 
-    /// Wait-free hot-path load of the current immutable runtime snapshot.
     pub fn snapshot(&self) -> Arc<CoreSnapshot> {
         self.snapshot.load_full()
     }
 
-    /// Connection tracker shared across all generations (active sessions survive reloads).
     pub fn tracker(&self) -> &Arc<ConnectionTracker> {
         &self.tracker
     }
 
-    /// Transactionally reload the engine with `new_config`.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn reload(&self, new_config: Config) -> Result<ListenerDiff> {
         validate_config(&new_config).map_err(|e| ZurvanError::Other(e.to_string()))?;
@@ -577,8 +550,6 @@ impl ZurvanEngine {
         Ok(diff)
     }
 
-    /// Gracefully shut down the engine and wait up to `drain_timeout` for listeners
-    /// (including TUN/TPROXY route teardown) and active sessions to finish.
     pub async fn shutdown(&self, drain_timeout: Duration) -> usize {
         self.root_cancel.cancel();
         let handles: Vec<tokio::task::JoinHandle<()>> =
@@ -596,7 +567,7 @@ impl ZurvanEngine {
             };
 
         let deadline = Instant::now() + drain_timeout;
-        // Wait for inbound listeners (so RouteGuard / TproxyGuard finish their ~3ms batch cleanup).
+
         for handle in handles {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -1024,20 +995,17 @@ fn build_vless_server_security(tls: Option<&TlsServerConfig>) -> Result<VlessSer
     }
 }
 
-/// Build an [`OutboundManager`] from `cfg` (including 2-pass `Selector`, `UrlTest`, `Fallback`,
-/// and `LoadBalance` outbound groups).
 pub fn build_outbounds_from_config(cfg: &Config) -> Result<Arc<OutboundManager>> {
     let (mgr, _groups) = build_outbounds_with_observatory(cfg)?;
     Ok(mgr)
 }
 
-/// Build an [`OutboundManager`] plus [`ObservatoryGroupSpec`] entries for all `urltest` groups.
 #[allow(clippy::too_many_lines)]
 pub fn build_outbounds_with_observatory(
     cfg: &Config,
 ) -> Result<(Arc<OutboundManager>, Vec<ObservatoryGroupSpec>)> {
     let mgr = Arc::new(OutboundManager::new(CircuitBreakerConfig::default()));
-    // Pass 1: register all leaf/remote outbounds.
+
     for ob in &cfg.outbounds {
         let built: Arc<dyn zurvan_common::Outbound> = match &ob.settings {
             OutboundSettings::Direct { .. } => {
@@ -1447,8 +1415,6 @@ pub fn build_outbounds_with_observatory(
         mgr.register_shared(built, ob.detour.clone());
     }
 
-    // Pass 2: register group outbounds (`UrlTest`, `Fallback`, `LoadBalance`, `Selector`)
-    // in dependency-friendly order (`UrlTest`/`Fallback`/`LoadBalance` before `Selector`).
     let mut obs_groups = Vec::new();
     for ob in &cfg.outbounds {
         match &ob.settings {
@@ -1583,7 +1549,6 @@ fn compile_rule_spec(
     }
 }
 
-/// Spawn periodic background refreshers for remote `rule_set` URLs (`url` + `path` + `update_interval_secs`).
 fn spawn_remote_ruleset_refreshers(cfg: &Config, cancel: &CancellationToken) {
     for rs in &cfg.route.rule_sets {
         let (Some(url), Some(path)) = (&rs.url, &rs.path) else {
@@ -1700,8 +1665,6 @@ fn address_from_host_port(host: &str, port: u16) -> zurvan_common::Address {
     }
 }
 
-/// Adapts an [`OutboundManager`] + `detour` outbound tag as a [`zurvan_common::Dialer`]
-/// so DNS queries (TCP / DoT / DoH / DoH3) can route through a proxy outbound with zero leaks.
 struct OutboundDnsDialer {
     outbounds: Arc<OutboundManager>,
     detour_tag: String,
@@ -1747,9 +1710,6 @@ impl zurvan_common::Dialer for OutboundDnsDialer {
     }
 }
 
-/// Build a live split-DNS [`DnsEngine`] from `[dns]` config (supports UDP, TCP, DoT (`tls://`),
-/// DoH (`https://`), DoQ (`quic://`), DoH3 (`h3://`), System, and FakeIP upstreams with
-/// per-server `detour` proxy routing, domain rules, and `moka` caching).
 #[allow(clippy::too_many_lines)]
 fn build_dns_engine_from_config(
     cfg: &Config,
@@ -1851,7 +1811,6 @@ fn build_dns_engine_from_config(
                 .or_else(|_| clean.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
                 .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
             if srv.detour.is_some() {
-                // Route detoured plain DNS over TCP through the proxy outbound for reliability.
                 Arc::new(TcpUpstream::new(
                     srv.tag.clone(),
                     zurvan_common::Address::from_socket_addr(sock),
@@ -1890,16 +1849,12 @@ fn build_dns_engine_from_config(
     builder.build().ok()
 }
 
-/// Configure Windows console output/input code pages to UTF-8 (`CP_UTF8` = 65001)
-/// so Unicode and emoji outbound names render cleanly in PowerShell and Windows Terminal.
-/// No-op on non-Windows platforms.
 pub fn init_console_utf8() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
         const CP_UTF8: u32 = 65001;
-        // SAFETY: `SetConsoleOutputCP` and `SetConsoleCP` are safe Win32 console API calls
-        // that take a plain code page integer and return a BOOL status.
+
         #[allow(unsafe_code)]
         unsafe {
             let _ = SetConsoleOutputCP(CP_UTF8);
@@ -1908,7 +1863,6 @@ pub fn init_console_utf8() {
     }
 }
 
-/// Wait for the next OS lifecycle signal (`SIGHUP` -> Reload, `SIGINT`/`SIGTERM` -> Shutdown).
 #[cfg(unix)]
 pub async fn wait_for_signal() -> Result<SignalEvent> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -1924,9 +1878,6 @@ pub async fn wait_for_signal() -> Result<SignalEvent> {
     }
 }
 
-/// Windows console signal waiter catching `CTRL_C_EVENT`, `CTRL_BREAK_EVENT`,
-/// `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, and `CTRL_SHUTDOWN_EVENT` via
-/// `SetConsoleCtrlHandler` so closing the terminal window still executes full RAII teardown.
 #[cfg(windows)]
 pub async fn wait_for_signal() -> Result<SignalEvent> {
     use std::sync::OnceLock;
@@ -1947,8 +1898,7 @@ pub async fn wait_for_signal() -> Result<SignalEvent> {
                 if let Some(notify) = WIN_SHUTDOWN_NOTIFY.get() {
                     notify.notify_waiters();
                 }
-                // Give the async runtime a brief window to execute RAII teardown on window close
-                // before Windows forcibly terminates the process (~5s OS budget for CTRL_CLOSE_EVENT).
+
                 if matches!(
                     ctrl_type,
                     CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
@@ -1963,7 +1913,6 @@ pub async fn wait_for_signal() -> Result<SignalEvent> {
 
     let notify = Arc::clone(WIN_SHUTDOWN_NOTIFY.get_or_init(|| Arc::new(Notify::new())));
     HANDLER_REGISTERED.get_or_init(|| {
-        // SAFETY: `console_ctrl_handler` is a valid `extern "system"` callback with static lifetime.
         #[allow(unsafe_code)]
         unsafe {
             let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
@@ -1979,7 +1928,6 @@ pub async fn wait_for_signal() -> Result<SignalEvent> {
     }
 }
 
-/// Non-Unix, non-Windows fallback signal waiter (`Ctrl-C` -> Shutdown).
 #[cfg(not(any(unix, windows)))]
 pub async fn wait_for_signal() -> Result<SignalEvent> {
     tokio::signal::ctrl_c().await.map_err(ZurvanError::Io)?;

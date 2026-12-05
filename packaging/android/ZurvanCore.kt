@@ -4,12 +4,6 @@ import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 
-/**
- * Kotlin JNA binding for `libzurvan.so` (built with `cargo ndk --release --features mobile`).
- *
- * Add `net.java.dev.jna:jna:5.15.0@aar` to your Android `build.gradle.kts` and place
- * `libzurvan.so` in `app/src/main/jniLibs/<abi>/`.
- */
 object ZurvanCore {
     private interface NativeLib : Library {
         fun zurvan_start_live(configUtf8: String, bindSockets: Int): Int

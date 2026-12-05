@@ -1,9 +1,3 @@
-//! Tier 1 feature integration tests:
-//! 1. Live XHTTP (`stream-one` HTTP/2) client <-> server streaming with adaptive `X-Padding`.
-//! 2. Client-side TLS ClientHello Fragmentation + UDP Noise packet generation.
-//! 3. Live FakeIP DNS port-53 packet synthesis + reverse IP -> domain lookup.
-//! 4. Linux socket-to-process attribution (`PROCESS-NAME` / `UID`) + Router matching.
-
 use std::net::{IpAddr, Ipv4Addr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,7 +46,6 @@ async fn tls_fragment_spec_splits_client_hello_and_udp_noise_sends_decoys() {
     let (client_io, mut server_io) = tokio::io::duplex(4096);
     let mut frag = FragmentedStream::new(client_io, cfg);
 
-    // Single 100-byte write must be fragmented into a small first chunk (10..=20 bytes).
     let payload = vec![0x16_u8; 100];
     let n = frag.write(&payload).await.unwrap();
     assert!(
@@ -64,7 +57,6 @@ async fn tls_fragment_spec_splits_client_hello_and_udp_noise_sends_decoys() {
     server_io.read_exact(&mut got).await.unwrap();
     assert_eq!(got, &payload[..n]);
 
-    // UDP decoy noise packets
     let recv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = recv_sock.local_addr().unwrap();
     let send_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -80,7 +72,7 @@ async fn tls_fragment_spec_splits_client_hello_and_udp_noise_sends_decoys() {
 #[test]
 fn fakeip_dns_packet_synthesizes_and_reverse_maps_domain() {
     let pool = FakeIpPool::new(FakeIpPoolConfig::default());
-    // Minimal wire DNS query for `youtube.com` IN A (ID = 0x1234, RD=1, QDCOUNT=1).
+
     let mut raw_query = vec![
         0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
@@ -89,14 +81,13 @@ fn fakeip_dns_packet_synthesizes_and_reverse_maps_domain() {
     raw_query.push(3);
     raw_query.extend_from_slice(b"com");
     raw_query.push(0);
-    raw_query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    raw_query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
 
     let raw_reply = answer_fakeip_dns_packet(&pool, &raw_query)
         .unwrap()
         .expect("A query should produce FakeIP reply");
     assert!(raw_reply.len() > raw_query.len());
 
-    // Look up the assigned FakeIPv4 and confirm reverse mapping returns `youtube.com`.
     let assigned = pool.assign_v4("youtube.com");
     assert!(pool.contains(IpAddr::V4(assigned)));
     assert_eq!(

@@ -1,14 +1,7 @@
-//! Browser TLS (JA3 / JA4) & HTTP/2 (Akamai) fingerprint impersonation engine.
-//!
-//! Ships curated, versioned browser profiles (`chrome_latest`, `firefox_latest`, `safari_ios`,
-//! `safari_macos`, `edge`, `android_okhttp`, `randomized`) with exact `ClientHello` synthesis,
-//! GREASE, extension permutation, `X25519MLKEM768`, ALPS, cert compression, and paired H2 settings.
-
 use md5::{Digest as _, Md5};
 use rand::seq::SliceRandom as _;
 use sha2::Sha256;
 
-/// Supported browser fingerprint impersonation profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrowserProfile {
     ChromeLatest,
@@ -21,7 +14,6 @@ pub enum BrowserProfile {
 }
 
 impl BrowserProfile {
-    /// Parses a profile identifier string (e.g., `"chrome"`, `"firefox"`, `"safari_ios"`).
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "chrome" | "chrome_latest" => Some(Self::ChromeLatest),
@@ -35,7 +27,6 @@ impl BrowserProfile {
         }
     }
 
-    /// Returns the curated [`TlsFingerprintSpec`] and paired [`Http2Fingerprint`] for this profile.
     pub fn spec(self) -> TlsFingerprintSpec {
         match self {
             Self::ChromeLatest | Self::Edge => chrome_spec(self),
@@ -47,19 +38,16 @@ impl BrowserProfile {
     }
 }
 
-/// Paired HTTP/2 fingerprint parameters (`SETTINGS`, `WINDOW_UPDATE`, pseudo-header order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Http2Fingerprint {
-    /// Initial `SETTINGS` frame `(id, value)` pairs in exact wire order.
     pub settings: Vec<(u16, u32)>,
-    /// Connection-level `WINDOW_UPDATE` increment sent immediately after preface.
+
     pub window_update: u32,
-    /// Exact pseudo-header ordering for `h2` requests.
+
     pub pseudo_header_order: [&'static str; 4],
 }
 
 impl Http2Fingerprint {
-    /// Formats the canonical Akamai HTTP/2 fingerprint (`SETTINGS|WINDOW_UPDATE|PRIORITIES|PSEUDO`).
     pub fn akamai_fingerprint(&self) -> String {
         let settings_str = self
             .settings
@@ -83,7 +71,6 @@ impl Http2Fingerprint {
     }
 }
 
-/// Complete TLS 1.3 `ClientHello` + HTTP/2 fingerprint specification.
 #[derive(Debug, Clone)]
 pub struct TlsFingerprintSpec {
     pub profile: BrowserProfile,
@@ -99,15 +86,11 @@ pub struct TlsFingerprintSpec {
     pub h2: Http2Fingerprint,
 }
 
-/// Returns `true` if `val` is an RFC 8701 GREASE codepoint (`0x?A?A` where high == low byte).
 #[inline]
 pub const fn is_grease(val: u16) -> bool {
     (val & 0x0F0F) == 0x0A0A && (val >> 8) == (val & 0x00FF)
 }
 
-/// Synthesizes a byte-accurate browser-fingerprinted TLS 1.3 `ClientHello` record.
-///
-/// Used both for fingerprint verification and directly by Phase 14's REALITY client.
 pub fn build_fingerprinted_client_hello(
     spec: &TlsFingerprintSpec,
     sni: &str,
@@ -125,14 +108,12 @@ pub fn build_fingerprinted_client_hello(
     let grease_group = pick_grease(&mut rng);
     let grease_ver = pick_grease(&mut rng);
 
-    // 1. Cipher suites
     let mut ciphers = Vec::with_capacity(spec.cipher_suites.len() + 1);
     if spec.grease {
         ciphers.push(grease_cipher);
     }
     ciphers.extend_from_slice(&spec.cipher_suites);
 
-    // 2. Build individual extensions
     let mut ext_order = spec.extensions.clone();
     if spec.permute_extensions {
         ext_order.shuffle(&mut rng);
@@ -152,7 +133,7 @@ pub fn build_fingerprinted_client_hello(
                 spec.grease,
                 grease_group,
             ),
-            0x000B => push_ext(&mut exts, 0x000B, &[0x01, 0x00]), // ec_point_formats: uncompressed
+            0x000B => push_ext(&mut exts, 0x000B, &[0x01, 0x00]),
             0x000D => push_u16_list_ext(&mut exts, 0x000D, &spec.signature_algorithms),
             0x0010 => push_alpn_ext(&mut exts, &spec.alpn),
             0x001B if !spec.cert_compression.is_empty() => {
@@ -164,7 +145,6 @@ pub fn build_fingerprinted_client_hello(
                 push_ext(&mut exts, 0x001B, &payload);
             }
             0x002B => {
-                // supported_versions: TLS 1.3 (0x0304), TLS 1.2 (0x0303)
                 let mut payload = Vec::with_capacity(7);
                 let len = if spec.grease { 6_u8 } else { 4_u8 };
                 payload.push(len);
@@ -174,7 +154,7 @@ pub fn build_fingerprinted_client_hello(
                 payload.extend_from_slice(&[0x03, 0x04, 0x03, 0x03]);
                 push_ext(&mut exts, 0x002B, &payload);
             }
-            0x002D => push_ext(&mut exts, 0x002D, &[0x01, 0x01]), // psk_key_exchange_modes: psk_dhe_ke
+            0x002D => push_ext(&mut exts, 0x002D, &[0x01, 0x01]),
             0x0033 => push_key_share_ext(&mut exts, x25519_pub, spec.grease, grease_group),
             0x44CD => {
                 if let Some(proto) = spec.alps_alpn {
@@ -185,8 +165,7 @@ pub fn build_fingerprinted_client_hello(
                     push_ext(&mut exts, 0x44CD, &payload);
                 }
             }
-            // Empty / standard marker extensions (extended_master_secret, renegotiation_info,
-            // session_ticket, status_request, signed_certificate_timestamp, etc.)
+
             0x0005 => push_ext(&mut exts, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00]),
             0xFF01 => push_ext(&mut exts, 0xFF01, &[0x00]),
             other => push_ext(&mut exts, other, &[]),
@@ -197,27 +176,25 @@ pub fn build_fingerprinted_client_hello(
         push_ext(&mut exts, grease_ext2, &[0x00]);
     }
 
-    // 3. Assemble ClientHello body
     let mut body = Vec::with_capacity(64 + ciphers.len() * 2 + exts.len());
-    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+    body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(random);
-    body.push(32); // Session ID length
+    body.push(32);
     body.extend_from_slice(session_id);
     body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
     for c in ciphers {
         body.extend_from_slice(&c.to_be_bytes());
     }
-    body.extend_from_slice(&[0x01, 0x00]); // Compression: null
+    body.extend_from_slice(&[0x01, 0x00]);
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
 
-    // 4. Wrap in Handshake (0x01) + TLS Record (0x16 0x03 0x01)
     let hs_len = body.len();
     let rec_len = 4 + hs_len;
     let mut record = Vec::with_capacity(5 + rec_len);
     record.extend_from_slice(&[0x16, 0x03, 0x01]);
     record.extend_from_slice(&(rec_len as u16).to_be_bytes());
-    record.push(0x01); // ClientHello
+    record.push(0x01);
     record.push(((hs_len >> 16) & 0xFF) as u8);
     record.push(((hs_len >> 8) & 0xFF) as u8);
     record.push((hs_len & 0xFF) as u8);
@@ -225,7 +202,6 @@ pub fn build_fingerprinted_client_hello(
     record
 }
 
-/// Parsed fields from a TLS ClientHello wire record used for JA3/JA4 computation.
 #[derive(Debug, Clone)]
 struct ParsedClientHello {
     legacy_version: u16,
@@ -239,7 +215,6 @@ struct ParsedClientHello {
     highest_tls_version: u16,
 }
 
-/// Computes the JA3 fingerprint `(raw_ja3_string, md5_hex)` from a raw TLS ClientHello record.
 pub fn compute_ja3(record: &[u8]) -> Option<(String, String)> {
     let ch = parse_client_hello_for_fingerprint(record)?;
     let ciphers = join_u16_dec(&ch.ciphers);
@@ -258,7 +233,6 @@ pub fn compute_ja3(record: &[u8]) -> Option<(String, String)> {
     Some((raw, hex))
 }
 
-/// Computes the FoxIO JA4 fingerprint (`t13d..._..._...`) from a raw TLS ClientHello record.
 pub fn compute_ja4(record: &[u8]) -> Option<String> {
     let ch = parse_client_hello_for_fingerprint(record)?;
     let ver = match ch.highest_tls_version {
@@ -279,7 +253,6 @@ pub fn compute_ja4(record: &[u8]) -> Option<String> {
         _ => "00".to_owned(),
     };
 
-    // JA4_b: sorted cipher suites in lowercase 4-hex CSV, SHA-256 truncated to 12 hex chars.
     let mut sorted_ciphers = ch.ciphers.clone();
     sorted_ciphers.sort_unstable();
     let cipher_csv = sorted_ciphers
@@ -289,7 +262,6 @@ pub fn compute_ja4(record: &[u8]) -> Option<String> {
         .join(",");
     let ja4_b = sha256_prefix_12(&cipher_csv);
 
-    // JA4_c: sorted extensions (excluding SNI 0x0000 and ALPN 0x0010) + "_" + sig_algs in original order.
     let mut sorted_exts: Vec<u16> = ch
         .extensions
         .iter()
@@ -442,7 +414,7 @@ fn chrome_spec(profile: BrowserProfile) -> TlsFingerprintSpec {
             0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8, 0xC013, 0xC014,
             0x009C, 0x009D, 0x002F, 0x0035,
         ],
-        supported_groups: vec![0x11EC, 0x001D, 0x0017, 0x0018], // X25519MLKEM768, X25519, P-256, P-384
+        supported_groups: vec![0x11EC, 0x001D, 0x0017, 0x0018],
         signature_algorithms: vec![
             0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
         ],
@@ -453,7 +425,7 @@ fn chrome_spec(profile: BrowserProfile) -> TlsFingerprintSpec {
         alpn: vec!["h2", "http/1.1"],
         grease: true,
         permute_extensions: true,
-        cert_compression: vec![0x0002], // Brotli
+        cert_compression: vec![0x0002],
         alps_alpn: Some("h2"),
         h2: Http2Fingerprint {
             settings: vec![(1, 65_536), (2, 0), (4, 6_291_456), (6, 262_144)],
@@ -509,7 +481,7 @@ fn safari_spec(profile: BrowserProfile) -> TlsFingerprintSpec {
         alpn: vec!["h2", "http/1.1"],
         grease: true,
         permute_extensions: false,
-        cert_compression: vec![0x0001], // Zlib
+        cert_compression: vec![0x0001],
         alps_alpn: None,
         h2: Http2Fingerprint {
             settings: vec![(2, 0), (4, 4_194_304), (3, 100)],
@@ -614,7 +586,7 @@ fn push_key_share_ext(out: &mut Vec<u8>, x25519_pub: &[u8; 32], grease: bool, gr
         entries.extend_from_slice(&1_u16.to_be_bytes());
         entries.push(0x00);
     }
-    entries.extend_from_slice(&0x001D_u16.to_be_bytes()); // X25519
+    entries.extend_from_slice(&0x001D_u16.to_be_bytes());
     entries.extend_from_slice(&32_u16.to_be_bytes());
     entries.extend_from_slice(x25519_pub);
 

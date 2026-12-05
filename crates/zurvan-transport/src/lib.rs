@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-//! Anti-censorship and CDN transports: leak-free XHTTP (SplitHTTP), WebSocket (0-RTT),
-//! HTTPUpgrade, gRPC (`gun`/H2), and stream multiplexing (`Mux`).
 
 pub mod grpc;
 pub mod httpupgrade;
@@ -44,14 +42,13 @@ mod tests {
 
     #[tokio::test]
     async fn xhttp_reorder_buffer_bounds_and_churn_reaping_prevent_leaks() {
-        // 1. Out-of-order reassembly + hard window cap
         let mut reorder = XhttpReorderBuffer::new(2, 1024);
         assert_eq!(
             reorder.push(1, Bytes::from_static(b"world")).unwrap().len(),
             0
         );
         assert_eq!(reorder.push(2, Bytes::from_static(b"!")).unwrap().len(), 0);
-        // Third out-of-order packet exceeds max_packets=2 and MUST be rejected.
+
         assert!(reorder.push(3, Bytes::from_static(b"overflow")).is_err());
 
         let ready = reorder.push(0, Bytes::from_static(b"hello ")).unwrap();
@@ -65,7 +62,6 @@ mod tests {
         );
         assert_eq!(reorder.buffered_bytes(), 0);
 
-        // 2. Session churn reaping returns registry to exact 0
         let registry = XhttpSessionRegistry::new(XhttpConfig::default());
         let root = CancellationToken::new();
         for i in 0..500_u32 {
@@ -75,14 +71,12 @@ mod tests {
         assert_eq!(registry.reap_idle(), 500);
         assert!(registry.is_empty());
 
-        // 3. Adaptive padding produces non-empty ASCII strings within bounds
         let pad = AdaptivePaddingProfile::default().generate_header_value();
         assert!((32..=2048).contains(&pad.len()));
     }
 
     #[tokio::test]
     async fn httpupgrade_and_ws_0rtt_and_grpc_and_mux_roundtrip() {
-        // 1. HTTPUpgrade
         {
             let (c_io, s_io) = tokio::io::duplex(16 * 1024);
             let cfg = HttpUpgradeConfig {
@@ -99,7 +93,6 @@ mod tests {
             assert_eq!(&buf, b"httpupgrade-ok");
         }
 
-        // 2. WebSocket with 0-RTT Early Data
         {
             let (c_io, s_io) = tokio::io::duplex(32 * 1024);
             let cfg = WsConfig {
@@ -120,7 +113,6 @@ mod tests {
             assert_eq!(&buf, b"0rtt-head:body");
         }
 
-        // 3. gRPC `gun` over HTTP/2 (`h2`)
         {
             let (c_io, s_io) = tokio::io::duplex(64 * 1024);
             let srv = tokio::spawn(async move { GrpcH2Stream::accept_one(s_io).await.unwrap() });
@@ -136,7 +128,6 @@ mod tests {
             assert_eq!(&buf, b"hello-grpc-h2");
         }
 
-        // 4. Stream Multiplexing (`MuxSession`) with padding
         {
             let (c_io, s_io) = tokio::io::duplex(64 * 1024);
             let cancel = CancellationToken::new();
@@ -211,12 +202,12 @@ mod tests {
             stream.write_all(&buf).await.unwrap();
             let dg = conn.read_datagram().await.unwrap();
             conn.send_datagram(dg).unwrap();
-            // Keep connection alive briefly for post-migration read
+
             let mut buf2 = [0_u8; 8];
             stream.read_exact(&mut buf2).await.unwrap();
             stream.write_all(&buf2).await.unwrap();
             stream.shutdown().await.unwrap();
-            // Wait for client FIN before dropping server endpoint.
+
             let mut eof = [0_u8; 1];
             let _ = stream.read(&mut eof).await;
         });
@@ -233,12 +224,10 @@ mod tests {
         bi.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"quic-brutal-data");
 
-        // QUIC unreliable datagram roundtrip
         conn.send_datagram(Bytes::from_static(b"dgram-ok")).unwrap();
         let dg_resp = conn.read_datagram().await.unwrap();
         assert_eq!(dg_resp, Bytes::from_static(b"dgram-ok"));
 
-        // Live QUIC connection migration (rebind to a brand new local UDP port!)
         migrate_quic_endpoint(&cli_ep, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .unwrap();
         bi.write_all(b"migrated").await.unwrap();
@@ -248,7 +237,6 @@ mod tests {
         bi.shutdown().await.unwrap();
         srv_task.await.unwrap();
 
-        // FinalMask TCP fragmentation + UDP noise & BLAKE3-XOR mask roundtrip
         let (c_frag, mut s_frag) = tokio::io::duplex(4096);
         let mut frag_writer = FragmentedStream::new(c_frag, TcpFragmentConfig::default());
         frag_writer

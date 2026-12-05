@@ -1,5 +1,3 @@
-//! RFC 9001 QUIC Initial packet decryption (QUIC v1 & v2) to extract TLS ClientHello SNI & ALPN.
-
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes_gcm::{AeadInPlace, Aes128Gcm, Nonce};
@@ -21,15 +19,13 @@ const QUIC_V2_SALT: [u8; 20] = [
     0xf9, 0xbd, 0x2e, 0xd9,
 ];
 
-/// Decrypts an RFC 9001 QUIC Initial packet (v1 or v2) and extracts TLS ClientHello SNI & ALPN.
 pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
-    // Minimum long-header Initial packet size
     if packet.len() < 40 {
         return None;
     }
 
     let first = packet[0];
-    // Long header bit (0x80) and fixed bit (0x40) must both be set.
+
     if (first & 0xC0) != 0xC0 {
         return None;
     }
@@ -69,7 +65,6 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
     }
     pos += scid_len;
 
-    // Token length (varint) + token bytes
     let (token_len, consumed) = decode_varint(&packet[pos..])?;
     pos += consumed;
     let token_len = usize::try_from(token_len).ok()?;
@@ -78,7 +73,6 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
     }
     pos += token_len;
 
-    // Length (varint) covering packet number + encrypted payload + 16-byte GCM tag
     let (pkt_len, consumed) = decode_varint(&packet[pos..])?;
     pos += consumed;
     let pkt_len = usize::try_from(pkt_len).ok()?;
@@ -87,10 +81,8 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
         return None;
     }
 
-    // Derive RFC 9001 client initial keys
     let (key, iv, hp_key) = derive_client_initial_keys(salt, dcid, key_label, iv_label, hp_label)?;
 
-    // Header protection sample is 16 bytes starting at pn_offset + 4
     let sample_start = pn_offset + 4;
     if sample_start + 16 > packet.len() {
         return None;
@@ -105,7 +97,6 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
         return None;
     }
 
-    // Reconstruct unmasked header (AAD) and packet number on the stack.
     let mut header = Vec::with_capacity(pn_offset + pn_len);
     header.extend_from_slice(&packet[..pn_offset + pn_len]);
     header[0] = unmasked_first;
@@ -116,7 +107,6 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
         pn = (pn << 8) | u64::from(header[pn_offset + i]);
     }
 
-    // Construct 12-byte AEAD nonce = iv XOR (zero-padded 64-bit packet number)
     let mut nonce_bytes = iv;
     let pn_be = pn.to_be_bytes();
     for i in 0..8 {
@@ -131,7 +121,6 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
     aead.decrypt_in_place(Nonce::from_slice(&nonce_bytes), &header, &mut plaintext)
         .ok()?;
 
-    // Extract CRYPTO frames (frame type 0x06) and pass reassembled ClientHello to TLS sniffer.
     let crypto_data = extract_crypto_stream(&plaintext)?;
     let tls = parse_client_hello_handshake(&crypto_data)?;
     Some(OwnedTlsSniff {
@@ -140,33 +129,30 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
     })
 }
 
-/// Helper used by tests and benchmarks to build a valid encrypted RFC 9001 QUIC v1 Initial packet
-/// carrying `client_hello` in a CRYPTO frame.
 pub fn build_test_quic_v1_initial_packet(dcid: &[u8], client_hello: &[u8]) -> Option<Vec<u8>> {
     let (key, iv, hp_key) =
         derive_client_initial_keys(&QUIC_V1_SALT, dcid, b"quic key", b"quic iv", b"quic hp")?;
 
-    // Build CRYPTO frame (type 0x06, offset 0, len, data) + PADDING to >= 32 bytes.
     let mut plaintext = Vec::with_capacity(client_hello.len() + 32);
-    plaintext.push(0x06); // CRYPTO
-    plaintext.push(0x00); // offset = 0
+    plaintext.push(0x06);
+    plaintext.push(0x00);
     encode_varint(client_hello.len() as u64, &mut plaintext);
     plaintext.extend_from_slice(client_hello);
     while plaintext.len() < 32 {
-        plaintext.push(0x00); // PADDING
+        plaintext.push(0x00);
     }
 
     let pn_len = 2_usize;
     let pn: u64 = 1;
-    let pkt_len = pn_len + plaintext.len() + 16; // pn + payload + tag
+    let pkt_len = pn_len + plaintext.len() + 16;
 
     let mut header = Vec::with_capacity(64);
-    header.push(0xC0 | u8::try_from(pn_len - 1).ok()?); // Long + Fixed + Initial + pn_len
+    header.push(0xC0 | u8::try_from(pn_len - 1).ok()?);
     header.extend_from_slice(&QUIC_V1.to_be_bytes());
     header.push(u8::try_from(dcid.len()).ok()?);
     header.extend_from_slice(dcid);
-    header.push(0); // scid_len = 0
-    header.push(0); // token_len = 0
+    header.push(0);
+    header.push(0);
     encode_varint(pkt_len as u64, &mut header);
     let pn_offset = header.len();
     header.extend_from_slice(&(pn as u16).to_be_bytes());
@@ -184,7 +170,6 @@ pub fn build_test_quic_v1_initial_packet(dcid: &[u8], client_hello: &[u8]) -> Op
     let mut packet = header;
     packet.extend_from_slice(&plaintext);
 
-    // Apply header protection
     let sample_start = pn_offset + 4;
     let mut mask = GenericArray::clone_from_slice(&packet[sample_start..sample_start + 16]);
     let hp_cipher = Aes128::new_from_slice(&hp_key).ok()?;
@@ -220,14 +205,14 @@ fn derive_client_initial_keys(
 }
 
 fn hkdf_expand_label(hkdf: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Option<()> {
-    let full_label_len = 6 + label.len(); // "tls13 " + label
+    let full_label_len = 6 + label.len();
     let mut info = [0_u8; 64];
     let out_len = u16::try_from(out.len()).ok()?;
     info[0..2].copy_from_slice(&out_len.to_be_bytes());
     info[2] = u8::try_from(full_label_len).ok()?;
     info[3..9].copy_from_slice(b"tls13 ");
     info[9..9 + label.len()].copy_from_slice(label);
-    info[9 + label.len()] = 0; // empty context
+    info[9 + label.len()] = 0;
     let info_len = 10 + label.len();
     hkdf.expand(&info[..info_len], out).ok()
 }
@@ -241,7 +226,7 @@ fn extract_crypto_stream(frames: &[u8]) -> Option<Vec<u8>> {
         let frame_type = frames[pos];
         pos += 1;
         match frame_type {
-            0x00 | 0x01 => {} // PADDING / PING
+            0x00 | 0x01 => {}
             0x06 => {
                 let (offset, c1) = decode_varint(&frames[pos..])?;
                 pos += c1;

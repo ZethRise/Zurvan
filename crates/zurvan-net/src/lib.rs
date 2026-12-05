@@ -1,8 +1,3 @@
-//! Low-level socket factory, platform socket options, and pluggable async I/O backend boundary.
-//!
-//! Inherits workspace `deny(unsafe_code)` with narrowly scoped, documented `unsafe` syscall
-//! wrappers isolated to [`platform`] and socket descriptor handoff in [`factory`].
-
 pub mod backend;
 pub mod factory;
 pub mod happy_eyeballs;
@@ -62,17 +57,14 @@ mod tests {
             .unwrap();
         let bound_addr = l1.local_addr().unwrap();
 
-        // Bind a second SO_REUSEPORT listener on the exact same port.
         let l2 = factory.bind_tokio(bound_addr).unwrap();
         assert_eq!(l2.local_addr().unwrap(), bound_addr);
 
-        // Verify kernel socket options were actually applied.
         let sock_ref = SockRef::from(&l1);
         assert!(sock_ref.recv_buffer_size().unwrap() >= 128 * 1024);
         assert!(sock_ref.send_buffer_size().unwrap() >= 128 * 1024);
         assert!(sock_ref.tcp_nodelay().unwrap());
 
-        // Accept connections across the SO_REUSEPORT listener pair.
         let accept_task = tokio::spawn(async move {
             tokio::select! {
                 res = l1.accept() => res.unwrap(),
@@ -110,7 +102,6 @@ mod tests {
         let Ok(listener) = TcpListenerFactory::new(dual_opts)
             .bind_tokio(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
         else {
-            // Skip cleanly on hosts where IPv6 is disabled in the kernel.
             return;
         };
 
@@ -118,7 +109,6 @@ mod tests {
         assert!(!sock_ref.only_v6().unwrap());
         let port = listener.local_addr().unwrap().port();
 
-        // Connect over IPv4 loopback to the dual-stack IPv6 listener.
         let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let dialer = TcpDialer::default();
         let accept_fut = listener.accept();
@@ -141,7 +131,6 @@ mod tests {
         let backend = TokioIoBackend::new();
         assert_eq!(backend.kind(), IoBackendKind::TokioReadiness);
 
-        // TCP via IoBackend trait boundary
         let listener = backend
             .bind_tcp(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -163,7 +152,6 @@ mod tests {
         srv.read_exact(&mut tcp_buf).await.unwrap();
         assert_eq!(&tcp_buf, b"hello-backend");
 
-        // UDP via IoBackend trait boundary with custom buffers + reuse_port
         let udp_opts = UdpSocketOptions {
             reuse_port: true,
             recv_buffer_size: Some(128 * 1024),
@@ -203,7 +191,6 @@ mod tests {
         let v4_addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
 
-        // Interleave IPv6 first, then IPv4.
         let ordered = order_addresses(
             &[
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -227,7 +214,6 @@ mod tests {
         let start = Instant::now();
         let stream = race_connect_with(targets, DEFAULT_ATTEMPT_DELAY, |target| async move {
             if target.is_ipv6() {
-                // Simulate silent IPv6 SYN blackhole (stalls indefinitely).
                 std::future::pending::<zurvan_common::Result<tokio::net::TcpStream>>().await
             } else {
                 TcpDialer::default().connect(target).await

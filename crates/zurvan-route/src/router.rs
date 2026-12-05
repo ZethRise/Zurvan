@@ -1,6 +1,3 @@
-//! High-speed routing engine combining `prefix-trie`, reversed-label [`DomainTrie`],
-//! `aho-corasick`, regex fallback, port/metadata matchers, and zero-copy `.zrs` rule-sets.
-
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -13,7 +10,6 @@ use zurvan_common::{Network, Result, ZurvanError};
 use crate::domain_trie::DomainTrie;
 use crate::zrs::MmapRuleSet;
 
-/// Input metadata evaluated by [`Router::route`].
 #[derive(Debug, Clone)]
 pub struct RouteContext<'a> {
     pub inbound_tag: &'a str,
@@ -54,7 +50,6 @@ impl Default for RouteContext<'_> {
 static WIFI_INFO: std::sync::OnceLock<std::sync::RwLock<(Option<String>, Option<String>)>> =
     std::sync::OnceLock::new();
 
-/// Update the active host Wi-Fi `(ssid, bssid)` used for `wifi_ssid` / `wifi_bssid` routing rules.
 pub fn set_wifi_info(ssid: Option<String>, bssid: Option<String>) {
     let lock = WIFI_INFO.get_or_init(|| std::sync::RwLock::new((None, None)));
     if let Ok(mut guard) = lock.write() {
@@ -62,7 +57,6 @@ pub fn set_wifi_info(ssid: Option<String>, bssid: Option<String>) {
     }
 }
 
-/// Read the currently reported host Wi-Fi `(ssid, bssid)`.
 pub fn current_wifi_info() -> (Option<String>, Option<String>) {
     WIFI_INFO
         .get()
@@ -70,19 +64,16 @@ pub fn current_wifi_info() -> (Option<String>, Option<String>) {
         .unwrap_or((None, None))
 }
 
-/// Terminal action produced by [`Router::route`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteActionKind {
-    /// Forward traffic to [`RouteDecision::outbound`].
     #[default]
     Route,
-    /// Immediately reject the connection (TCP RST / error).
+
     Reject,
-    /// Silently drop the connection.
+
     RejectDrop,
 }
 
-/// Result of routing a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteDecision {
     pub outbound: Arc<str>,
@@ -90,7 +81,6 @@ pub struct RouteDecision {
     pub action: RouteActionKind,
 }
 
-/// Declarative rule specification compiled into a high-speed [`CompiledRule`].
 #[derive(Debug, Default)]
 pub struct RuleSpec {
     pub name: Option<String>,
@@ -117,7 +107,6 @@ pub struct RuleSpec {
     pub rule_sets: Vec<Arc<MmapRuleSet>>,
 }
 
-/// Compiled, immutable routing rule optimized for sub-microsecond matching.
 pub struct CompiledRule {
     name: Option<Arc<str>>,
     outbound: Arc<str>,
@@ -154,7 +143,6 @@ impl std::fmt::Debug for CompiledRule {
 }
 
 impl CompiledRule {
-    /// Compiles a [`RuleSpec`] into fast tries and automata.
     pub fn compile(spec: RuleSpec) -> Result<Self> {
         let domain_trie = if spec.domains.is_empty() && spec.domain_suffixes.is_empty() {
             None
@@ -247,8 +235,6 @@ impl CompiledRule {
         })
     }
 
-    /// Evaluates whether `ctx` satisfies all configured conditions of this rule (AND across fields,
-    /// OR within each field).
     #[inline]
     pub fn matches(&self, ctx: &RouteContext<'_>) -> bool {
         if !self.inbounds.is_empty() && !self.inbounds.iter().any(|t| t == ctx.inbound_tag) {
@@ -424,7 +410,6 @@ impl CompiledRule {
     }
 }
 
-/// High-speed compiled routing engine supporting nested `sub_rules` and rule actions.
 #[derive(Debug)]
 pub struct Router {
     rules: Vec<CompiledRule>,
@@ -433,12 +418,10 @@ pub struct Router {
 }
 
 impl Router {
-    /// Compiles `specs` into an immutable [`Router`] with `final_outbound` fallback.
     pub fn new(specs: Vec<RuleSpec>, final_outbound: impl Into<Arc<str>>) -> Result<Self> {
         Self::with_sub_rules(specs, std::collections::BTreeMap::new(), final_outbound)
     }
 
-    /// Compiles top-level `specs` and named nested `sub_rule_specs` into an immutable [`Router`].
     pub fn with_sub_rules(
         specs: Vec<RuleSpec>,
         sub_rule_specs: std::collections::BTreeMap<String, Vec<RuleSpec>>,
@@ -463,7 +446,6 @@ impl Router {
         })
     }
 
-    /// Evaluates `ctx` against all rules (and any matched `sub_rule` blocks) in order.
     #[inline]
     pub fn route(&self, ctx: &RouteContext<'_>) -> RouteDecision {
         if let Some(decision) = self.eval_rules(&self.rules, ctx, 0) {

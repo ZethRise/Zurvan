@@ -1,5 +1,3 @@
-//! Unified async DNS routing, caching, ECS, and FakeIP engine.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -14,7 +12,6 @@ use crate::fakeip::FakeIpPool;
 use crate::hosts::HostsTable;
 use crate::upstream::{DnsUpstream, build_query, extract_ips_and_ttl};
 
-/// DNS routing rule mapping domains or domain suffixes to a specific upstream server tag.
 #[derive(Debug, Clone)]
 pub struct DnsRouteRule {
     pub exact_domains: Vec<String>,
@@ -24,7 +21,6 @@ pub struct DnsRouteRule {
 }
 
 impl DnsRouteRule {
-    /// Returns `true` if `normalized_domain` matches this rule.
     pub fn matches(&self, normalized_domain: &str) -> bool {
         if self
             .exact_domains
@@ -48,8 +44,6 @@ impl DnsRouteRule {
     }
 }
 
-/// Unified async DNS engine integrating `/etc/hosts`, rule-based upstream routing,
-/// EDNS0 Client Subnet (ECS), `moka` TTL/negative/stale-while-revalidate caching, and FakeIP.
 pub struct DnsEngine {
     upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
     rules: Vec<DnsRouteRule>,
@@ -71,7 +65,6 @@ impl std::fmt::Debug for DnsEngine {
     }
 }
 
-/// Builder for [`DnsEngine`].
 pub struct DnsEngineBuilder {
     upstreams: HashMap<String, Arc<dyn DnsUpstream>>,
     rules: Vec<DnsRouteRule>,
@@ -99,7 +92,6 @@ impl Default for DnsEngineBuilder {
 }
 
 impl DnsEngineBuilder {
-    /// Creates a new [`DnsEngineBuilder`].
     pub fn new() -> Self {
         Self {
             upstreams: HashMap::new(),
@@ -113,7 +105,6 @@ impl DnsEngineBuilder {
         }
     }
 
-    /// Registers a named DNS upstream server.
     #[must_use]
     pub fn add_upstream(mut self, upstream: Arc<dyn DnsUpstream>) -> Self {
         let tag = upstream.tag().to_owned();
@@ -124,56 +115,48 @@ impl DnsEngineBuilder {
         self
     }
 
-    /// Appends a DNS routing rule.
     #[must_use]
     pub fn add_rule(mut self, rule: DnsRouteRule) -> Self {
         self.rules.push(rule);
         self
     }
 
-    /// Sets the fallback upstream tag when no routing rule matches.
     #[must_use]
     pub fn final_server(mut self, tag: impl Into<String>) -> Self {
         self.final_server = Some(tag.into());
         self
     }
 
-    /// Sets the dual-stack query strategy.
     #[must_use]
     pub const fn strategy(mut self, strategy: DomainStrategy) -> Self {
         self.strategy = strategy;
         self
     }
 
-    /// Configures EDNS0 Client Subnet (ECS) sent to upstreams.
     #[must_use]
     pub const fn client_subnet(mut self, ecs: IpNet) -> Self {
         self.ecs = Some(ecs);
         self
     }
 
-    /// Sets the static `/etc/hosts` table.
     #[must_use]
     pub fn hosts(mut self, hosts: HostsTable) -> Self {
         self.hosts = hosts;
         self
     }
 
-    /// Sets cache parameters.
     #[must_use]
     pub const fn cache_config(mut self, config: DnsCacheConfig) -> Self {
         self.cache_config = config;
         self
     }
 
-    /// Attaches a [`FakeIpPool`] for reverse-lookup inspection.
     #[must_use]
     pub fn fakeip_pool(mut self, pool: Arc<FakeIpPool>) -> Self {
         self.fakeip = Some(pool);
         self
     }
 
-    /// Builds the [`DnsEngine`].
     pub fn build(self) -> Result<Arc<DnsEngine>> {
         let Some(final_server) = self.final_server else {
             return Err(ZurvanError::Other(
@@ -199,21 +182,17 @@ impl DnsEngineBuilder {
 }
 
 impl DnsEngine {
-    /// Returns the attached [`FakeIpPool`], if configured.
     pub fn fakeip_pool(&self) -> Option<&Arc<FakeIpPool>> {
         self.fakeip.as_ref()
     }
 
-    /// Returns DNS cache telemetry statistics.
     pub fn cache_stats(&self) -> DnsCacheStats {
         self.cache.stats()
     }
 
-    /// Resolves `domain` according to hosts, DNS routing rules, cache, and configured upstreams.
     pub async fn resolve_domain(self: &Arc<Self>, domain: &str) -> Result<Vec<IpAddr>> {
         let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
 
-        // 1. Check /etc/hosts first.
         if let Some(static_ips) = self.hosts.lookup(&normalized) {
             let ordered = order_addresses(static_ips, self.strategy);
             if !ordered.is_empty() {
@@ -221,7 +200,6 @@ impl DnsEngine {
             }
         }
 
-        // 2. Match DNS routing rules to select upstream server (prevents split-brain DNS leaks).
         let (server_tag, disable_cache) = self.select_server(&normalized);
         let Some(upstream) = self.upstreams.get(server_tag) else {
             return Err(ZurvanError::Other(format!(
@@ -234,14 +212,12 @@ impl DnsEngine {
             server_tag: server_tag.to_owned(),
         };
 
-        // 3. Check moka cache (supports fresh hits, negative caching, and stale-while-revalidate).
         if !disable_cache {
             match self.cache.get(&cache_key).await {
                 CacheLookup::Fresh(entry) => {
                     return Self::finish_cached(entry.ips, entry.negative, &normalized);
                 }
                 CacheLookup::Stale(entry) => {
-                    // Trigger asynchronous background refresh without blocking caller.
                     let bg_self = Arc::clone(self);
                     let bg_domain = normalized.clone();
                     let bg_upstream = Arc::clone(upstream);
@@ -334,8 +310,6 @@ impl DnsEngine {
         Ok(ordered)
     }
 
-    /// Answers a raw RFC 1035 DNS wire query packet using this engine's split-DNS rules,
-    /// `/etc/hosts`, `moka` cache, and configured upstreams (UDP / TCP / DoH / FakeIP / System).
     pub async fn answer_raw_packet(self: &Arc<Self>, raw_query: &[u8]) -> Result<Vec<u8>> {
         use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
         use hickory_proto::rr::rdata::{A, AAAA};
@@ -387,7 +361,6 @@ impl DnsEngine {
     }
 }
 
-/// Wrapper implementing [`zurvan_net::DnsResolver`] for `Arc<DnsEngine>`.
 #[derive(Debug, Clone)]
 pub struct SharedDnsResolver(pub Arc<DnsEngine>);
 

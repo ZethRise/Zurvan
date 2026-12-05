@@ -1,6 +1,3 @@
-//! Phase 36: Automated Interoperability Test Matrix verifying ecosystem config import,
-//! share URI roundtrips, and multi-protocol wire compatibility across Zurvan.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +16,6 @@ use zurvan_proto::wireguard::{
 
 #[tokio::test]
 async fn interop_matrix_xray_singbox_share_uris_and_protocol_codecs() {
-    // 1. Real-world Xray-core v26 (3X-UI / Marzban style) -> canonical Zurvan -> live engine boot
     let xray_cfg = r#"{
   "inbounds": [
     { "tag": "socks-in", "port": 10808, "listen": "127.0.0.1", "protocol": "socks", "sniffing": { "enabled": true } }
@@ -59,7 +55,6 @@ async fn interop_matrix_xray_singbox_share_uris_and_protocol_codecs() {
         .await
         .unwrap();
 
-    // 2. sing-box client config -> canonical Zurvan -> hot reload into same engine
     let sb_cfg = r#"{
   "inbounds": [
     { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890, "sniff": true }
@@ -76,7 +71,6 @@ async fn interop_matrix_xray_singbox_share_uris_and_protocol_codecs() {
     assert_eq!(engine.snapshot().generation, 2);
     assert_eq!(engine.shutdown(Duration::from_millis(50)).await, 0);
 
-    // 3. Share URI matrix across all 6 schemes
     let schemes = [
         "vless://550e8400-e29b-41d4-a716-446655440000@a.example:443?security=reality&sni=a.example&pbk=PK&sid=01#vless",
         "hy2://pass@b.example:443?sni=b.example&obfs=salamander&obfs-password=op#hy2",
@@ -91,7 +85,6 @@ async fn interop_matrix_xray_singbox_share_uris_and_protocol_codecs() {
         assert_eq!(parse_share_uri(&re).unwrap().tag, ob.tag);
     }
 
-    // 4. Wire-format codec sanity across VLESS, Hysteria 2, TUIC v5, WARP/AmneziaWG
     let addons = VlessAddons {
         flow: "xtls-rprx-vision".to_owned(),
         seed: vec![1, 2, 3, 4],

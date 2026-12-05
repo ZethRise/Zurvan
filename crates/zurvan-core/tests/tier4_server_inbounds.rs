@@ -1,9 +1,3 @@
-//! Tier 4 server-side integration tests:
-//! 1. Live Shadowsocks Classic AEAD (`aes-256-gcm`) & SS-2022 (`2022-blake3-aes-256-gcm`)
-//!    `ShadowsocksOutbound` -> `ShadowsocksInbound` -> TCP echo end-to-end.
-//! 2. Server-side TLS 1.3 PEM cert/key loading on `VlessInbound`, `TrojanInbound`,
-//!    `AnyTlsInbound`, `Hysteria2Inbound` (QUIC), and `TuicInbound` (QUIC) via `ZurvanEngine`.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -83,7 +77,6 @@ final = "direct"
         "test",
     );
 
-    // 1. Classic Shadowsocks AEAD roundtrip
     let ob_classic = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
         tag: "ss-classic".to_owned(),
         server: "127.0.0.1".to_owned(),
@@ -99,7 +92,6 @@ final = "direct"
     s1.read_exact(&mut r1).await.unwrap();
     assert_eq!(&r1, b"hello-ss-classic");
 
-    // 2. Shadowsocks-2022 (SIP022) roundtrip
     let ob_2022 = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
         tag: "ss-2022".to_owned(),
         server: "127.0.0.1".to_owned(),

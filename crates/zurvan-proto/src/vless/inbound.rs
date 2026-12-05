@@ -1,6 +1,3 @@
-//! Live VLESS v0 server inbound supporting raw TCP, TLS 1.3, REALITY (with transparent probe
-//! fallback), and `xtls-rprx-vision`.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -16,7 +13,6 @@ use crate::vless::codec::{
 };
 use crate::vless::vision::{FLOW_XTLS_RPRX_VISION, VisionStream};
 
-/// Server-side transport security for [`VlessInbound`].
 pub enum VlessServerSecurity {
     None,
     Tls(Arc<TlsServer>),
@@ -33,7 +29,6 @@ impl std::fmt::Debug for VlessServerSecurity {
     }
 }
 
-/// Live VLESS v0 server inbound listener.
 pub struct VlessInbound {
     tag: String,
     listen: SocketAddr,
@@ -54,7 +49,6 @@ impl std::fmt::Debug for VlessInbound {
 }
 
 impl VlessInbound {
-    /// Create a new VLESS server inbound listener.
     pub fn new(
         tag: impl Into<String>,
         listen: SocketAddr,

@@ -1,6 +1,3 @@
-//! HTTP/1.1 proxy inbound supporting `CONNECT` tunneling, plain HTTP forwarding,
-//! `Proxy-Authorization: Basic`, and RFC 9110 hop-by-hop header stripping.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -15,10 +12,8 @@ use zurvan_net::{TcpListenerFactory, TcpListenerOptions};
 
 use crate::inbound::{AuthStore, PrefixedStream, SessionHandler};
 
-/// Maximum HTTP proxy request header block size (16 KiB anti-DoS bound).
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
-/// HTTP/1.1 proxy inbound listener implementing [`zurvan_common::Inbound`].
 pub struct HttpInbound {
     tag: String,
     listen: SocketAddr,
@@ -38,7 +33,6 @@ impl std::fmt::Debug for HttpInbound {
 }
 
 impl HttpInbound {
-    /// Creates a new HTTP proxy inbound listener.
     pub fn new(
         tag: impl Into<String>,
         listen: SocketAddr,
@@ -54,7 +48,6 @@ impl HttpInbound {
         }
     }
 
-    /// Overrides the TCP listener tuning options.
     #[must_use]
     pub fn with_listener_options(mut self, options: TcpListenerOptions) -> Self {
         self.listener_options = options;
@@ -102,7 +95,6 @@ impl Inbound for HttpInbound {
     }
 }
 
-/// Serves a single HTTP/1.1 proxy connection (`CONNECT` or plain HTTP forwarding).
 pub async fn serve_http_stream(
     mut stream: BoxedStream,
     peer_addr: SocketAddr,

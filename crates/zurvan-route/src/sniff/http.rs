@@ -1,5 +1,3 @@
-//! Zero-allocation HTTP/1.x, BitTorrent, and DNS protocol sniffers.
-
 const HTTP_METHODS: [&[u8]; 9] = [
     b"GET ",
     b"POST ",
@@ -12,7 +10,6 @@ const HTTP_METHODS: [&[u8]; 9] = [
     b"TRACE ",
 ];
 
-/// Zero-allocation HTTP/1.x `Host` header sniffer.
 pub fn sniff_http_host(buf: &[u8]) -> Option<&str> {
     if !HTTP_METHODS.iter().any(|m| buf.starts_with(m)) {
         return None;
@@ -27,7 +24,7 @@ pub fn sniff_http_host(buf: &[u8]) -> Option<&str> {
             && name.trim().eq_ignore_ascii_case("host")
         {
             let host_val = val.trim();
-            // Strip optional :port (handling IPv6 bracketed literals safely).
+
             let clean = if let Some(rest) = host_val.strip_prefix('[') {
                 rest.split(']').next().unwrap_or(host_val)
             } else {
@@ -41,12 +38,10 @@ pub fn sniff_http_host(buf: &[u8]) -> Option<&str> {
     None
 }
 
-/// Detects BitTorrent peer wire protocol handshake (`\x13BitTorrent protocol`).
 pub fn is_bittorrent(buf: &[u8]) -> bool {
     buf.len() >= 20 && buf[0] == 19 && &buf[1..20] == b"BitTorrent protocol"
 }
 
-/// Detects a standard UDP DNS query header (QR=0, OPCODE=0, QDCOUNT >= 1, ANCOUNT=0).
 pub fn is_dns_udp_query(buf: &[u8]) -> bool {
     if buf.len() < 17 {
         return false;
@@ -59,7 +54,6 @@ pub fn is_dns_udp_query(buf: &[u8]) -> bool {
     !qr && opcode == 0 && (1..=4).contains(&qdcount) && ancount == 0
 }
 
-/// Detects a 2-byte length-prefixed TCP DNS query.
 pub fn is_dns_tcp_query(buf: &[u8]) -> bool {
     if buf.len() < 19 {
         return false;

@@ -1,17 +1,3 @@
-#Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-    Install, manage, or remove Zurvan as a background Windows SYSTEM service/task (NSSM-free).
-
-.DESCRIPTION
-    Registers Zurvan to start automatically at boot as NT AUTHORITY\SYSTEM with highest privileges,
-    enabling unattended always-on Wintun TUN or local proxy gateway mode without third-party wrappers.
-
-.EXAMPLE
-    .\install-windows-service.ps1 -Action Install -ConfigPath "C:\ProgramData\Zurvan\config.toml"
-    .\install-windows-service.ps1 -Action Status
-    .\install-windows-service.ps1 -Action Uninstall
-#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]

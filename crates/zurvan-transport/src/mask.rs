@@ -1,6 +1,3 @@
-//! FinalMask — composable socket-level wire obfuscation & traffic shaping pipeline operating
-//! directly below TLS/QUIC/protocol layers.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -12,18 +9,16 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{ProxyStream, Result};
 use zurvan_crypto::blake3_derive_key;
 
-/// TCP ClientHello fragmentation policy defeating stateless SNI Deep Packet Inspection.
 #[derive(Debug, Clone, Copy)]
 pub struct TcpFragmentConfig {
-    /// Minimum bytes per fragmented segment (e.g., 16).
     pub min_len: usize,
-    /// Maximum bytes per fragmented segment (e.g., 64).
+
     pub max_len: usize,
-    /// Minimum inter-segment jitter delay.
+
     pub min_delay: Duration,
-    /// Maximum inter-segment jitter delay.
+
     pub max_delay: Duration,
-    /// Only fragment the first `max_initial_bytes` written on the connection (e.g., ClientHello).
+
     pub max_initial_bytes: usize,
 }
 
@@ -40,8 +35,6 @@ impl Default for TcpFragmentConfig {
 }
 
 impl TcpFragmentConfig {
-    /// Parse a compact CLI/config spec like `"10-40:5-15"` (`min_len-max_len:min_ms-max_ms`)
-    /// or `"10-40"` (default 1–5 ms delay).
     pub fn parse_spec(spec: &str) -> Result<Self> {
         let trimmed = spec.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
@@ -86,8 +79,6 @@ fn parse_u64_range(part: &str) -> Result<(u64, u64)> {
 static DEFAULT_TCP_FRAGMENT: std::sync::OnceLock<std::sync::Mutex<Option<TcpFragmentConfig>>> =
     std::sync::OnceLock::new();
 
-/// Configure a process-wide default [`TcpFragmentConfig`] applied to outbound TLS/REALITY
-/// ClientHello handshakes to defeat SNI-based DPI.
 pub fn set_default_tcp_fragment(cfg: Option<TcpFragmentConfig>) {
     let cell = DEFAULT_TCP_FRAGMENT.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
@@ -95,13 +86,11 @@ pub fn set_default_tcp_fragment(cfg: Option<TcpFragmentConfig>) {
     }
 }
 
-/// Read the active process-wide [`TcpFragmentConfig`], if enabled.
 pub fn default_tcp_fragment() -> Option<TcpFragmentConfig> {
     let cell = DEFAULT_TCP_FRAGMENT.get_or_init(|| std::sync::Mutex::new(None));
     cell.lock().ok().and_then(|g| *g)
 }
 
-/// Send `count` randomized UDP decoy/noise packets to `target` before a QUIC/WG handshake.
 pub async fn send_udp_noise(
     socket: &tokio::net::UdpSocket,
     target: std::net::SocketAddr,
@@ -116,7 +105,6 @@ pub async fn send_udp_noise(
     Ok(())
 }
 
-/// Splits `payload` into jittered TCP segments and writes them sequentially to `stream`.
 pub async fn write_fragmented_tcp<W: AsyncWrite + Unpin>(
     stream: &mut W,
     payload: &[u8],
@@ -155,8 +143,6 @@ pub async fn write_fragmented_tcp<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Composable stream wrapper applying TCP ClientHello fragmentation to the initial writes
-/// before passing all subsequent traffic directly through with zero overhead.
 #[derive(Debug)]
 pub struct FragmentedStream<S> {
     inner: S,
@@ -165,7 +151,6 @@ pub struct FragmentedStream<S> {
 }
 
 impl<S> FragmentedStream<S> {
-    /// Wraps `inner` with TCP fragmentation on the opening `config.max_initial_bytes`.
     pub const fn new(inner: S, config: TcpFragmentConfig) -> Self {
         Self {
             inner,
@@ -229,8 +214,6 @@ impl<S: ProxyStream> ProxyStream for FragmentedStream<S> {
     }
 }
 
-/// Composable UDP wire mask supporting pre-handshake noise injection and deterministic
-/// salted BLAKE3-XOR obfuscation.
 #[derive(Debug, Clone)]
 pub struct UdpWireMask {
     key: [u8; 32],
@@ -240,7 +223,6 @@ pub struct UdpWireMask {
 }
 
 impl UdpWireMask {
-    /// Creates a new [`UdpWireMask`] keyed from `secret`.
     pub fn new(
         secret: &[u8],
         noise_count: usize,
@@ -255,7 +237,6 @@ impl UdpWireMask {
         }
     }
 
-    /// Generates `noise_count` random pre-handshake UDP decoy packets.
     pub fn generate_noise_packets(&self) -> Vec<Vec<u8>> {
         let mut rng = rand::thread_rng();
         let mut out = Vec::with_capacity(self.noise_count);
@@ -268,8 +249,6 @@ impl UdpWireMask {
         out
     }
 
-    /// Obfuscates a UDP datagram by prepending an 8-byte random salt and XORing the body with a
-    /// BLAKE3-derived keystream.
     pub fn mask_packet(&self, plaintext: &[u8]) -> Vec<u8> {
         let mut salt = [0_u8; 8];
         rand::thread_rng().fill_bytes(&mut salt);
@@ -280,7 +259,6 @@ impl UdpWireMask {
         out
     }
 
-    /// Reverses [`Self::mask_packet`], returning `None` if the packet is shorter than 8 bytes.
     pub fn unmask_packet(&self, wire: &[u8]) -> Option<Vec<u8>> {
         if wire.len() < 8 {
             return None;

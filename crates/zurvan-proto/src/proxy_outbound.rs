@@ -1,6 +1,3 @@
-//! SOCKS5 outbound (RFC 1928/1929), HTTP CONNECT outbound (RFC 9110), and static
-//! port-forwarding Tunnel inbound (`dokodemo-door` / `type = "tunnel"`).
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +15,6 @@ use zurvan_common::{
 
 use crate::inbound::SessionHandler;
 
-/// Configuration for [`Socks5Outbound`].
 #[derive(Debug, Clone)]
 pub struct Socks5OutboundConfig {
     pub tag: String,
@@ -29,14 +25,12 @@ pub struct Socks5OutboundConfig {
     pub connect_timeout: Duration,
 }
 
-/// Live SOCKS5 client outbound (RFC 1928 + RFC 1929 username/password auth).
 #[derive(Debug)]
 pub struct Socks5Outbound {
     config: Socks5OutboundConfig,
 }
 
 impl Socks5Outbound {
-    /// Create a new [`Socks5Outbound`].
     pub const fn new(config: Socks5OutboundConfig) -> Self {
         Self { config }
     }
@@ -97,7 +91,6 @@ impl Socks5Outbound {
             }
         }
 
-        // Send CONNECT request
         let mut req = Vec::with_capacity(32);
         req.extend_from_slice(&[0x05, 0x01, 0x00]);
         match &meta.destination.host {
@@ -122,7 +115,6 @@ impl Socks5Outbound {
         req.extend_from_slice(&meta.destination.port.to_be_bytes());
         tcp.write_all(&req).await.map_err(ZurvanError::Io)?;
 
-        // Read CONNECT reply header
         let mut hdr = [0_u8; 4];
         tcp.read_exact(&mut hdr).await.map_err(ZurvanError::Io)?;
         if hdr[0] != 0x05 || hdr[1] != 0x00 {
@@ -175,7 +167,6 @@ impl Outbound for Socks5Outbound {
     }
 }
 
-/// Configuration for [`HttpOutbound`].
 #[derive(Debug, Clone)]
 pub struct HttpOutboundConfig {
     pub tag: String,
@@ -187,14 +178,12 @@ pub struct HttpOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-/// Live HTTP/HTTPS `CONNECT` proxy outbound.
 #[derive(Debug)]
 pub struct HttpOutbound {
     config: HttpOutboundConfig,
 }
 
 impl HttpOutbound {
-    /// Create a new [`HttpOutbound`].
     pub const fn new(config: HttpOutboundConfig) -> Self {
         Self { config }
     }
@@ -235,7 +224,6 @@ impl HttpOutbound {
             .map_err(ZurvanError::Io)?;
         stream.flush().await.map_err(ZurvanError::Io)?;
 
-        // Read until `\r\n\r\n`
         let mut resp = Vec::with_capacity(256);
         let mut byte = [0_u8; 1];
         while resp.len() < 4096 {
@@ -283,10 +271,6 @@ impl Outbound for HttpOutbound {
     }
 }
 
-/// Static TCP port-forwarding tunnel inbound (`dokodemo-door` / `type = "tunnel"`).
-///
-/// Accepts raw TCP connections on `bind_addr` and dispatches them through Zurvan's router
-/// toward a fixed `target` destination (`host:port`).
 pub struct TunnelInbound {
     tag: String,
     bind_addr: SocketAddr,
@@ -305,7 +289,6 @@ impl std::fmt::Debug for TunnelInbound {
 }
 
 impl TunnelInbound {
-    /// Create a new static port-forwarding [`TunnelInbound`].
     pub fn new(
         tag: String,
         bind_addr: SocketAddr,

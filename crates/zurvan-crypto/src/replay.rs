@@ -1,14 +1,8 @@
-//! Sharded time-window replay filter preventing Shadowsocks 2022, VLESS, and REALITY replay attacks.
-
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-/// Bounded, rotating 2-generation replay filter.
-///
-/// Any nonce/salt/SessionId seen within `[window, 2*window]` is rejected with zero lock contention
-/// on the read/insert fast path, while memory is strictly bounded by `max_entries_per_gen`.
 #[derive(Debug)]
 pub struct ReplayFilter {
     window: Duration,
@@ -24,7 +18,6 @@ struct FilterGenerations {
 }
 
 impl ReplayFilter {
-    /// Creates a new [`ReplayFilter`] with the given retention `window` and per-generation cap.
     pub fn new(window: Duration, max_entries_per_gen: usize) -> Self {
         Self {
             window,
@@ -37,9 +30,6 @@ impl ReplayFilter {
         }
     }
 
-    /// Checks whether `token` is fresh and records it.
-    ///
-    /// Returns `true` if `token` has NOT been seen before (accepted), or `false` if it is a replay.
     pub fn check_and_insert(&self, token: &[u8]) -> bool {
         let digest = blake3::hash(token);
         let mut key = [0_u8; 16];
@@ -57,14 +47,12 @@ impl ReplayFilter {
         guard.current.insert(key, ()).is_none()
     }
 
-    /// Returns total entries currently stored across both generations.
     pub fn len(&self) -> usize {
         self.state
             .read()
             .map_or(0, |g| g.current.len() + g.previous.len())
     }
 
-    /// Returns `true` if no tokens are recorded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

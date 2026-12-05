@@ -1,8 +1,3 @@
-//! Deterministic adversarial fuzz smoke harness exercising wire parsers across
-//! `zurvan-proto`, `zurvan-route`, `zurvan-tun`, and `zurvan-config`.
-//!
-//! Guarantees zero panics, zero OOMs, and zero infinite loops on arbitrary malformed input.
-
 use zurvan_config::parse_share_uri;
 use zurvan_proto::hysteria2::SalamanderObfuscator;
 use zurvan_proto::tuic::verify_tuic_auth;
@@ -48,28 +43,22 @@ fn fuzz_all_wire_parsers_never_panic_on_adversarial_inputs() {
             buf[1] = 0x03;
             buf[2] = 0x01;
         } else if i % 7 == 0 && !buf.is_empty() {
-            buf[0] = 0x45; // IPv4 header start
+            buf[0] = 0x45;
         } else if i % 11 == 0 && !buf.is_empty() {
-            buf[0] = 0x60; // IPv6 header start
+            buf[0] = 0x60;
         }
 
-        // 1. VLESS Protobuf Addons parser
         let _ = VlessAddons::decode(&buf);
 
-        // 2. Hysteria 2 Salamander deobfuscator
         let _ = sal.deobfuscate(&buf);
 
-        // 3. TUIC v5 auth frame verifier
         let _ = verify_tuic_auth(&buf, &expected_uuid, &expected_tok);
 
-        // 4. TCP & UDP protocol sniffers (TLS, HTTP, QUIC, BitTorrent, DNS)
         let _ = sniff_tcp(&buf);
         let _ = sniff_udp(&buf);
 
-        // 5. TUN L3/L4 IPv4/IPv6 + TCP/UDP packet parser
         let _ = parse_ip_packet(&buf);
 
-        // 6. Share URI parser on arbitrary UTF-8 lossy strings
         let lossy = String::from_utf8_lossy(&buf);
         let _ = parse_share_uri(&lossy);
     }

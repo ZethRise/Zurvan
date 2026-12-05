@@ -69,7 +69,7 @@ fn bench_sniffer(c: &mut Criterion) {
 
 fn bench_zrs_and_router(c: &mut Criterion) {
     let mut compiler = RuleSetCompiler::new();
-    // 50,000 non-adjacent /24 IPv4 CIDRs + 50,000 suffix domains
+
     for i in 0..50_000_u32 {
         let a = 11 + ((i >> 14) & 0x3F) as u8;
         let b = ((i >> 6) & 0xFF) as u8;

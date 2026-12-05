@@ -1,5 +1,3 @@
-//! Anti-DoS defenses (per-IP connection caps, handshake rate limiting) and hardened OS sandboxing.
-
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -8,14 +6,12 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-/// Anti-DoS policy governing per-IP connection caps and pre-auth handshake rates.
 #[derive(Debug, Clone, Copy)]
 pub struct AntiDosConfig {
-    /// Maximum simultaneous active connections per source IP.
     pub max_conns_per_ip: u32,
-    /// Maximum handshakes allowed per IP per `rate_window`.
+
     pub max_handshakes_per_window: u32,
-    /// Sliding window for handshake rate limiting.
+
     pub rate_window: Duration,
 }
 
@@ -36,14 +32,12 @@ struct IpBucket {
     handshakes_in_window: u32,
 }
 
-/// Lock-free / sharded per-IP anti-DoS guard with RAII connection permits.
 #[derive(Debug)]
 pub struct AntiDosGuard {
     config: AntiDosConfig,
     buckets: Arc<DashMap<IpAddr, IpBucket>>,
 }
 
-/// RAII permit decrementing the per-IP active connection count on drop.
 #[derive(Debug)]
 pub struct IpConnPermit {
     ip: IpAddr,
@@ -59,7 +53,6 @@ impl Drop for IpConnPermit {
 }
 
 impl AntiDosGuard {
-    /// Create a new anti-DoS guard with the given limits.
     pub fn new(config: AntiDosConfig) -> Self {
         Self {
             config,
@@ -67,8 +60,6 @@ impl AntiDosGuard {
         }
     }
 
-    /// Check handshake rate limit and acquire a per-IP active connection permit.
-    /// Returns `None` if the IP exceeded either the rate limit or active connection cap.
     pub fn try_accept(&self, ip: IpAddr, now: Instant) -> Option<IpConnPermit> {
         let mut entry = self.buckets.entry(ip).or_insert_with(|| IpBucket {
             active_conns: AtomicU32::new(0),
@@ -98,7 +89,6 @@ impl AntiDosGuard {
         })
     }
 
-    /// Reap idle IP buckets that have 0 active connections and expired rate windows.
     pub fn reap_idle(&self, now: Instant) -> usize {
         let before = self.buckets.len();
         self.buckets.retain(|_, b| {
@@ -108,13 +98,11 @@ impl AntiDosGuard {
         before.saturating_sub(self.buckets.len())
     }
 
-    /// Number of currently tracked IP buckets.
     pub fn tracked_ips(&self) -> usize {
         self.buckets.len()
     }
 }
 
-/// Hardened Linux `systemd` sandboxing configuration.
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     pub binary_path: String,
@@ -136,7 +124,6 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Generate a hardened `systemd` unit file with minimal ambient capabilities and seccomp filtering.
 pub fn generate_systemd_unit(cfg: &SandboxConfig) -> String {
     let mut caps = Vec::new();
     if cfg.need_bind_service {

@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-//! Unified async DNS engine, `moka` TTL/negative/SWR cache, `/etc/hosts`, EDNS0 ECS, and FakeIP.
 
 pub mod cache;
 pub mod engine;
@@ -105,25 +104,21 @@ mod tests {
             .build()
             .unwrap();
 
-        // /etc/hosts resolves without touching any upstream.
         let internal = engine.resolve_domain("my.internal").await.unwrap();
         assert_eq!(internal, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         assert_eq!(local_dns.count(), 0);
         assert_eq!(doh_dns.count(), 0);
 
-        // Matched suffix routes exclusively to `local` (zero leak to `doh`).
         let corp = engine.resolve_domain("api.corp.local").await.unwrap();
         assert_eq!(corp, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
         assert_eq!(local_dns.count(), 1);
         assert_eq!(doh_dns.count(), 0);
 
-        // Second lookup is served from moka cache (still 1 upstream query).
         let corp_cached = engine.resolve_domain("api.corp.local").await.unwrap();
         assert_eq!(corp_cached, corp);
         assert_eq!(local_dns.count(), 1);
         assert!(engine.cache_stats().hits >= 1);
 
-        // Unmatched domain routes exclusively to `doh` (zero leak to `local`).
         let ext = engine.resolve_domain("example.org").await.unwrap();
         assert_eq!(ext, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
         assert_eq!(local_dns.count(), 1);
@@ -150,7 +145,6 @@ mod tests {
             Some("d42000.example.test")
         );
 
-        // Persistence round-trip on a small pool
         let small = FakeIpPool::new(FakeIpPoolConfig::default());
         let a = small.assign_v4("alpha.example");
         let b = small.assign_v6("beta.example").unwrap();

@@ -1,6 +1,3 @@
-//! Runtime SIMD / hardware cryptographic acceleration detection (`AES-NI`, `AVX2`, `ARMv8-Crypto`).
-
-/// Detected CPU cryptographic hardware acceleration features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardwareCryptoCaps {
     pub arch: &'static str,
@@ -12,7 +9,6 @@ pub struct HardwareCryptoCaps {
 }
 
 impl HardwareCryptoCaps {
-    /// Probes runtime CPU features for hardware-accelerated cryptography.
     pub fn detect() -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {

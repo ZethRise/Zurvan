@@ -1,5 +1,3 @@
-//! RFC 8305 Happy Eyeballs v2 dual-stack TCP dialer and pluggable DNS resolver trait.
-
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -15,32 +13,26 @@ use crate::backend::{IoBackend, TokioIoBackend};
 use crate::factory::TcpDialer;
 use crate::options::{TcpDialerOptions, UdpSocketOptions};
 
-/// Default RFC 8305 Connection Attempt Delay (250 ms).
 pub const DEFAULT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
-/// Dual-stack IP family preference strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DomainStrategy {
-    /// Interleave IPv6 first, then IPv4 (RFC 8305 default).
     #[default]
     PreferIpv6,
-    /// Interleave IPv4 first, then IPv6.
+
     PreferIpv4,
-    /// Only consider IPv4 addresses.
+
     Ipv4Only,
-    /// Only consider IPv6 addresses.
+
     Ipv6Only,
-    /// Preserve resolver-returned order without interleaving.
+
     AsIs,
 }
 
-/// Pluggable async hostname resolver used by [`HappyEyeballsDialer`].
 pub trait DnsResolver: Send + Sync + 'static {
-    /// Resolves `host` into candidate IP addresses.
     fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<Vec<IpAddr>>>;
 }
 
-/// Default OS-backed resolver delegating to `tokio::net::lookup_host`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemResolver;
 
@@ -62,16 +54,14 @@ impl DnsResolver for SystemResolver {
     }
 }
 
-/// Configuration for [`HappyEyeballsDialer`].
 #[derive(Debug, Clone)]
 pub struct HappyEyeballsConfig {
-    /// Delay before racing the next address family (RFC 8305 default: 250 ms).
     pub attempt_delay: Duration,
-    /// Dual-stack ordering / filtering strategy.
+
     pub strategy: DomainStrategy,
-    /// Underlying TCP socket tuning options.
+
     pub tcp_options: TcpDialerOptions,
-    /// Underlying UDP socket tuning options.
+
     pub udp_options: UdpSocketOptions,
 }
 
@@ -86,7 +76,6 @@ impl Default for HappyEyeballsConfig {
     }
 }
 
-/// Sorts, filters, and interleaves candidate IP addresses according to RFC 8305 Section 4.
 pub fn order_addresses(candidates: &[IpAddr], strategy: DomainStrategy) -> Vec<IpAddr> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -126,8 +115,6 @@ fn interleave(primary: &[IpAddr], secondary: &[IpAddr]) -> Vec<IpAddr> {
     out
 }
 
-/// Races staggered connection attempts across `targets` with `attempt_delay`,
-/// returning the first successful connection and immediately aborting all losing attempts.
 pub async fn race_connect_with<T, F, Fut>(
     targets: Vec<SocketAddr>,
     attempt_delay: Duration,
@@ -148,7 +135,6 @@ where
     let mut next_idx = 0_usize;
     let mut last_err: Option<ZurvanError> = None;
 
-    // Launch first candidate immediately.
     let first = targets[next_idx];
     next_idx += 1;
     let c = connect_fn.clone();
@@ -169,7 +155,7 @@ where
                         }
                         Some(Ok(Err(err))) => {
                             last_err = Some(err);
-                            // Immediate failure triggers next candidate right away (RFC 8305).
+
                             let addr = targets[next_idx];
                             next_idx += 1;
                             let c = connect_fn.clone();
@@ -217,7 +203,6 @@ where
     }
 }
 
-/// RFC 8305 Happy Eyeballs v2 dialer supporting dual-stack racing and custom DNS resolvers.
 pub struct HappyEyeballsDialer {
     config: HappyEyeballsConfig,
     resolver: Arc<dyn DnsResolver>,
@@ -234,12 +219,10 @@ impl std::fmt::Debug for HappyEyeballsDialer {
 }
 
 impl HappyEyeballsDialer {
-    /// Creates a new dialer using the OS system resolver.
     pub fn new(config: HappyEyeballsConfig) -> Self {
         Self::with_resolver(config, Arc::new(SystemResolver))
     }
 
-    /// Creates a new dialer backed by a custom [`DnsResolver`] (e.g., `zurvan-dns`).
     pub fn with_resolver(config: HappyEyeballsConfig, resolver: Arc<dyn DnsResolver>) -> Self {
         let tcp_dialer = Arc::new(TcpDialer::new(config.tcp_options.clone()));
         Self {
@@ -250,7 +233,6 @@ impl HappyEyeballsDialer {
         }
     }
 
-    /// Resolves and connects a TCP stream to `addr` using Happy Eyeballs v2.
     pub async fn connect_tcp(&self, addr: &Address) -> Result<TcpStream> {
         let targets: Vec<SocketAddr> = match &addr.host {
             Host::Ip(ip) => vec![SocketAddr::new(*ip, addr.port)],
@@ -282,7 +264,6 @@ impl HappyEyeballsDialer {
         .await
     }
 
-    /// Resolves an [`Address`] into its highest-priority [`SocketAddr`].
     pub async fn resolve_first(&self, addr: &Address) -> Result<SocketAddr> {
         match &addr.host {
             Host::Ip(ip) => Ok(SocketAddr::new(*ip, addr.port)),

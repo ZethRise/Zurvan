@@ -1,9 +1,3 @@
-//! Live Shadowsocks TCP client outbound supporting BOTH:
-//! - **Shadowsocks 2022 (SIP022):** `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`,
-//!   `2022-blake3-chacha20-poly1305`
-//! - **Classic Shadowsocks AEAD (SIP004/SIP007):** `aes-128-gcm`, `aes-256-gcm`,
-//!   `chacha20-ietf-poly1305`
-
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -24,9 +18,8 @@ use zurvan_crypto::{AeadAlgorithm, AeadCipher};
 
 use crate::ss2022::{Ss2022Cipher, decode_psk, derive_session_subkey};
 
-const MAX_SS_PAYLOAD_CHUNK: usize = 0x3FFF; // 16383 bytes per SIP004 / SIP022
+const MAX_SS_PAYLOAD_CHUNK: usize = 0x3FFF;
 
-/// Supported Shadowsocks encryption method (Classic AEAD + SIP022 2022).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowsocksMethod {
     Aes128Gcm,
@@ -38,7 +31,6 @@ pub enum ShadowsocksMethod {
 }
 
 impl ShadowsocksMethod {
-    /// Parse a Shadowsocks cipher name from config or `ss://` URI.
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "aes-128-gcm" => Ok(Self::Aes128Gcm),
@@ -53,7 +45,6 @@ impl ShadowsocksMethod {
         }
     }
 
-    /// Whether this cipher uses SIP022 (Shadowsocks 2022) framing.
     pub const fn is_2022(self) -> bool {
         matches!(
             self,
@@ -61,7 +52,6 @@ impl ShadowsocksMethod {
         )
     }
 
-    /// Key and salt length in bytes.
     pub const fn key_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::Ss2022Aes128Gcm => 16,
@@ -92,7 +82,6 @@ impl ShadowsocksMethod {
     }
 }
 
-/// Classic Shadowsocks `EVP_BytesToKey` (MD5) key derivation from password.
 pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     let mut key = Vec::with_capacity(key_len + 16);
     let mut prev: Option<[u8; 16]> = None;
@@ -110,7 +99,6 @@ pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     key
 }
 
-/// Classic Shadowsocks HKDF-SHA1 per-session subkey derivation (`info = "ss-subkey"`).
 pub fn derive_classic_subkey(master_key: &[u8], salt: &[u8], key_len: usize) -> Result<Vec<u8>> {
     let hk = Hkdf::<Sha1>::new(Some(salt), master_key);
     let mut out = vec![0_u8; key_len];
@@ -119,7 +107,6 @@ pub fn derive_classic_subkey(master_key: &[u8], salt: &[u8], key_len: usize) -> 
     Ok(out)
 }
 
-/// Encode a SOCKS5-style target address (`[ATYP][addr][port_be]`).
 pub fn encode_ss_address(dest: &Address) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(64);
     match &dest.host {
@@ -143,7 +130,6 @@ pub fn encode_ss_address(dest: &Address) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Decode a SOCKS5-style target address (`[ATYP][addr][port_be]`) returning `(Address, bytes_consumed)`.
 pub fn decode_ss_address(buf: &[u8]) -> Result<(Address, usize)> {
     if buf.is_empty() {
         return Err(ZurvanError::Protocol("truncated SS address".to_owned()));
@@ -242,7 +228,6 @@ impl SsAeadState {
     }
 }
 
-/// Configuration for a live [`ShadowsocksOutbound`].
 #[derive(Debug, Clone)]
 pub struct ShadowsocksOutboundConfig {
     pub tag: String,
@@ -253,7 +238,6 @@ pub struct ShadowsocksOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-/// Live Shadowsocks outbound supporting both SS-2022 (SIP022) and Classic AEAD (SIP004).
 #[derive(Debug)]
 pub struct ShadowsocksOutbound {
     config: ShadowsocksOutboundConfig,
@@ -262,7 +246,6 @@ pub struct ShadowsocksOutbound {
 }
 
 impl ShadowsocksOutbound {
-    /// Construct and validate a [`ShadowsocksOutbound`].
     pub fn new(config: ShadowsocksOutboundConfig) -> Result<Self> {
         let method = ShadowsocksMethod::parse(&config.method)?;
         let master_key = if let Some(c2022) = method.as_ss2022() {
@@ -403,7 +386,6 @@ enum SsReadPhase {
     ChunkBody { buf: Vec<u8>, pos: usize },
 }
 
-/// Encrypted Shadowsocks TCP stream (Classic AEAD + SIP022 2022) with lazy server salt reading.
 #[derive(Debug)]
 pub struct ShadowsocksTcpStream<S> {
     inner: S,
@@ -419,7 +401,6 @@ pub struct ShadowsocksTcpStream<S> {
 }
 
 impl<S: ProxyStream> ShadowsocksTcpStream<S> {
-    /// Perform the Shadowsocks client TCP stream setup (writing salt + address header).
     pub async fn connect(
         mut stream: S,
         method: ShadowsocksMethod,
@@ -442,9 +423,6 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
         init_wire.extend_from_slice(&req_salt);
 
         if method.is_2022() {
-            // SIP022 TCP client request:
-            // fixed header (11B): [type=0][timestamp(8B BE)][var_hdr_len(2B BE)]
-            // variable header: [ATYP+addr+port][padding_len(2B BE)][padding]
             let pad_len: usize = 16;
             let mut var_hdr = Vec::with_capacity(addr_bytes.len() + 2 + pad_len);
             var_hdr.extend_from_slice(&addr_bytes);
@@ -458,7 +436,7 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
                 .unwrap_or_default()
                 .as_secs();
             let mut fixed_hdr = [0_u8; 11];
-            fixed_hdr[0] = 0x00; // client request
+            fixed_hdr[0] = 0x00;
             fixed_hdr[1..9].copy_from_slice(&ts.to_be_bytes());
             fixed_hdr[9..11].copy_from_slice(&(var_hdr.len() as u16).to_be_bytes());
 
@@ -467,7 +445,6 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             init_wire.extend_from_slice(&fixed_ct);
             init_wire.extend_from_slice(&var_ct);
         } else {
-            // Classic SIP004 AEAD: [salt][AEAD(len)][AEAD(ATYP+addr+port)]
             let len_ct = write_aead.seal(&(addr_bytes.len() as u16).to_be_bytes())?;
             let addr_ct = write_aead.seal(&addr_bytes)?;
             init_wire.extend_from_slice(&len_ct);
@@ -494,8 +471,6 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
         })
     }
 
-    /// Perform the Shadowsocks server-side TCP stream accept (Classic AEAD + SIP022 2022),
-    /// returning `(target_address, decrypted_stream)`.
     pub async fn accept(
         mut stream: S,
         method: ShadowsocksMethod,
@@ -540,7 +515,6 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             let var_hdr = read_aead.open(&var_ct)?;
             let (addr, _consumed) = decode_ss_address(&var_hdr)?;
 
-            // SIP022 server response fixed header: [type=1][ts(8B)][client_salt][init_len=0(2B)]
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -644,7 +618,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for ShadowsocksTcpStream<S> {
                                     }
                                 }
                                 if this.method.is_2022() {
-                                    // SIP022 response fixed header: 1 (type) + 8 (ts) + salt_len + 2 (init_len) + 16 (tag)
                                     let resp_hdr_len = 1 + 8 + key_len + 2 + 16;
                                     this.read_phase = SsReadPhase::RespFixed2022 {
                                         buf: vec![0_u8; resp_hdr_len],

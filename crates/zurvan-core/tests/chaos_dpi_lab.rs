@@ -1,11 +1,3 @@
-//! Phase 37: Adversarial DPI & Chaos Verification Lab.
-//!
-//! Verifies:
-//! - Browser TLS/H2 fingerprint parity & diversity (JA3, JA4, Akamai H2).
-//! - High Shannon entropy of Salamander/AEAD wire camouflage (> 7.5 bits/byte).
-//! - Non-uniform XHTTP adaptive padding distribution defeating fixed-range DPI heuristics.
-//! - TCP ClientHello fragmentation preserving upper-layer TLS SNI parsing.
-
 use std::time::Duration;
 
 use zurvan_crypto::{AeadAlgorithm, AeadCipher};
@@ -36,7 +28,6 @@ async fn dpi_lab_verifies_fingerprints_entropy_xhttp_padding_and_fragmentation()
     let sid = [0x22_u8; 32];
     let xpub = [0x33_u8; 32];
 
-    // 1. Browser profile JA3 / JA4 / Akamai H2 diversity
     let chrome = BrowserProfile::ChromeLatest.spec();
     let firefox = BrowserProfile::FirefoxLatest.spec();
     let safari = BrowserProfile::SafariIos.spec();
@@ -55,7 +46,6 @@ async fn dpi_lab_verifies_fingerprints_entropy_xhttp_padding_and_fragmentation()
         firefox.h2.akamai_fingerprint()
     );
 
-    // 2. AEAD + Salamander wire camouflage Shannon entropy check (> 7.8 bits/byte)
     let mut sealed = vec![0_u8; 4096];
     let cipher = AeadCipher::new(AeadAlgorithm::ChaCha20Poly1305, &[0x42_u8; 32]).unwrap();
     cipher
@@ -69,7 +59,6 @@ async fn dpi_lab_verifies_fingerprints_entropy_xhttp_padding_and_fragmentation()
         "expected high ciphertext entropy (> 7.8 bits/byte), got {entropy:.3}"
     );
 
-    // 3. XHTTP adaptive padding produces non-degenerate varied lengths
     let pad_profile = AdaptivePaddingProfile::default();
     let samples: Vec<usize> = (0..64).map(|_| pad_profile.sample_len()).collect();
     let min_pad = samples.iter().copied().min().unwrap_or(0);
@@ -79,7 +68,6 @@ async fn dpi_lab_verifies_fingerprints_entropy_xhttp_padding_and_fragmentation()
         "expected varied XHTTP padding distribution, got min={min_pad} max={max_pad}"
     );
 
-    // 4. FinalMask TCP ClientHello fragmentation preserves TLS record integrity
     let mut frag_out = Vec::new();
     let frag_cfg = TcpFragmentConfig {
         min_len: 16,

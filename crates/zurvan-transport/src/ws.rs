@@ -1,6 +1,3 @@
-//! WebSocket transport (`tokio-tungstenite`) with 0-RTT Early Data (`Sec-WebSocket-Protocol`),
-//! custom headers, and `ProxyStream` adapter.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -18,7 +15,6 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 
-/// WebSocket transport configuration.
 #[derive(Debug, Clone)]
 pub struct WsConfig {
     pub path: String,
@@ -40,7 +36,6 @@ impl Default for WsConfig {
     }
 }
 
-/// Bidirectional [`ProxyStream`] adapter over a `tokio-tungstenite` [`WebSocketStream`].
 #[derive(Debug)]
 pub struct WsStream<S> {
     inner: WebSocketStream<S>,
@@ -49,8 +44,6 @@ pub struct WsStream<S> {
 }
 
 impl<S: ProxyStream> WsStream<S> {
-    /// Performs a client-side WebSocket handshake, optionally embedding 0-RTT `early_data`
-    /// in `Sec-WebSocket-Protocol` (base64url without padding).
     pub async fn connect(stream: S, config: &WsConfig, early_data: &[u8]) -> Result<Self> {
         let uri = format!("ws://{}{}", config.host, config.path);
         let mut builder = Request::builder()
@@ -89,8 +82,6 @@ impl<S: ProxyStream> WsStream<S> {
         })
     }
 
-    /// Performs a server-side WebSocket handshake, extracting any 0-RTT Early Data from
-    /// `Sec-WebSocket-Protocol` so it is yielded first on `AsyncRead`.
     pub async fn accept(stream: S, config: &WsConfig) -> Result<Self> {
         let mut extracted_early = Bytes::new();
         let header_name = config.early_data_header.clone();

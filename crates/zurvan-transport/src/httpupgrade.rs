@@ -1,5 +1,3 @@
-//! Minimalist HTTPUpgrade (HTTP 101 Switching Protocols) client & server transport.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -10,7 +8,6 @@ use zurvan_common::{ProxyStream, Result, ZurvanError};
 
 const MAX_UPGRADE_HEAD: usize = 8 * 1024;
 
-/// Configuration for [`httpupgrade_connect`] and [`httpupgrade_accept`].
 #[derive(Debug, Clone)]
 pub struct HttpUpgradeConfig {
     pub path: String,
@@ -30,7 +27,6 @@ impl Default for HttpUpgradeConfig {
     }
 }
 
-/// Raw bidirectional stream returned after a successful HTTP 101 Upgrade handshake.
 #[derive(Debug)]
 pub struct HttpUpgradeStream<S> {
     prefix: Bytes,
@@ -81,7 +77,6 @@ impl<S: ProxyStream> ProxyStream for HttpUpgradeStream<S> {
     }
 }
 
-/// Client-side HTTPUpgrade handshake (`GET <path> HTTP/1.1` -> `101 Switching Protocols`).
 pub async fn httpupgrade_connect<S: ProxyStream>(
     mut stream: S,
     config: &HttpUpgradeConfig,
@@ -116,7 +111,6 @@ pub async fn httpupgrade_connect<S: ProxyStream>(
     })
 }
 
-/// Server-side HTTPUpgrade handshake validating path and `Upgrade` header.
 pub async fn httpupgrade_accept<S: ProxyStream>(
     mut stream: S,
     expected_path: &str,

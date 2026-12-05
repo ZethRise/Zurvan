@@ -1,6 +1,3 @@
-//! Ecosystem compatibility importers translating `sing-box` JSON and `Xray-core` JSON
-//! configurations into canonical Zurvan [`Config`] documents with migration warnings.
-
 use serde_json::Value;
 
 use crate::error::{ConfigError, ValidationIssue};
@@ -10,7 +7,6 @@ use crate::schema::{
 };
 use crate::secret::SecretString;
 
-/// Source format selector for compatibility conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompatSource {
     Auto,
@@ -19,7 +15,6 @@ pub enum CompatSource {
     ClashYaml,
 }
 
-/// Result of importing a third-party configuration into Zurvan's canonical schema.
 #[derive(Debug, Clone)]
 pub struct ConversionResult {
     pub config: Config,
@@ -34,7 +29,6 @@ fn compat_err(msg: impl Into<String>) -> ConfigError {
     }])
 }
 
-/// Convert an Xray-core or sing-box JSON configuration into canonical Zurvan [`Config`].
 pub fn convert_compat_json(
     input: &str,
     source: CompatSource,
@@ -58,8 +52,6 @@ pub fn convert_compat_json(
     }
 }
 
-/// Import a Clash / Mihomo YAML profile (`mixed-port`, `proxies:`, `proxy-groups:`, `rules:`)
-/// into a canonical Zurvan [`Config`].
 #[allow(clippy::too_many_lines)]
 pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> {
     let root: Value = serde_yaml::from_str(input).map_err(|e| ConfigError::Parse {
@@ -245,7 +237,6 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
         }
     }
 
-    // Ensure built-in DIRECT and REJECT outbounds exist for Clash rules.
     if !cfg.outbounds.iter().any(|o| o.tag == "DIRECT") {
         cfg.outbounds.push(OutboundConfig {
             tag: "DIRECT".to_owned(),
@@ -380,7 +371,6 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
 }
 
 fn detect_source(root: &Value) -> CompatSource {
-    // Xray uses `routing`, `inbounds[].protocol`, `outbounds[].protocol`.
     if root.get("routing").is_some() {
         return CompatSource::XrayCore;
     }

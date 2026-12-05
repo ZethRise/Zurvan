@@ -1,9 +1,3 @@
-//! Tier 2 feature integration tests:
-//! 1. Live 2-pass Outbound Groups (`urltest`, `selector`, `fallback`, `load-balance`) + `Observatory`.
-//! 2. Rule Actions (`reject` / `reject-drop`), nested `sub_rules`, and live `.zrs` mmap rule-set loading.
-//! 3. Remote Subscription fetcher (`fetch_subscription_outbounds` + `build_subscription_config`)
-//!    and GeoData updater (`fetch_and_compile_geodata`) over local HTTP (including 302 redirect & chunked encoding).
-
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +19,6 @@ use zurvan_route::{
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn outbound_groups_observatory_rule_actions_sub_rules_and_zrs_load() {
-    // 1. Compile a real `.zrs` rule-set file on disk
     let tmp = tempfile::tempdir().unwrap();
     let zrs_path = tmp.path().join("geo-test.zrs");
     let mut compiler = RuleSetCompiler::new();
@@ -33,8 +26,6 @@ async fn outbound_groups_observatory_rule_actions_sub_rules_and_zrs_load() {
     let data = compiler.finish();
     compile_to_zrs_file(&data, &zrs_path).unwrap();
 
-    // 2. Full TOML config with UrlTest, Selector, Fallback, LoadBalance, .zrs rule_set,
-    //    reject action, and nested sub_rules.
     let toml_cfg = format!(
         r#"
 [[inbounds]]
@@ -109,7 +100,6 @@ outbound = "lb"
     assert!(mgr.get("lb").is_some());
     assert_eq!(obs_groups.len(), 1);
 
-    // Observatory runs a live probe cycle against a local HTTP 204 endpoint via `direct`.
     let http204 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http204_addr = http204.local_addr().unwrap();
     tokio::spawn(async move {
@@ -131,12 +121,10 @@ outbound = "lb"
             .is_some_and(|st| st.alive && st.rtt_ms.is_some())
     );
 
-    // Verify Engine loads .zrs rule_set, reject action, and sub_rules properly.
     let tracker = ConnectionTracker::new(TrackerConfig::default());
     let engine = ZurvanEngine::start(cfg, tracker, false).await.unwrap();
     let router = &engine.snapshot().router;
 
-    // 1. Reject action
     let d_ad = router.route(&RouteContext {
         inbound_tag: "mixed-in",
         network: Network::Tcp,
@@ -151,7 +139,6 @@ outbound = "lb"
     });
     assert_eq!(d_ad.action, RouteActionKind::Reject);
 
-    // 2. Loaded .zrs rule-set match (domain + IP)
     let d_zrs_dom = router.route(&RouteContext {
         inbound_tag: "mixed-in",
         network: Network::Tcp,
@@ -180,7 +167,6 @@ outbound = "lb"
     });
     assert_eq!(d_zrs_ip.outbound.as_ref(), "direct");
 
-    // 3. Nested sub_rule match
     let d_sub = router.route(&RouteContext {
         inbound_tag: "mixed-in",
         network: Network::Tcp,
@@ -239,7 +225,6 @@ async fn subscription_fetcher_and_geodata_updater_work_over_http_with_redirect_a
         }
     });
 
-    // 1. Fetch subscription through 302 redirect + chunked transfer encoding
     let sub_url = format!("http://{addr}/sub-old");
     let nodes = fetch_subscription_outbounds(&sub_url, Duration::from_secs(3))
         .await
@@ -248,7 +233,6 @@ async fn subscription_fetcher_and_geodata_updater_work_over_http_with_redirect_a
     let cfg = build_subscription_config(nodes, "127.0.0.1", 1080);
     zurvan_config::validate_config(&cfg).unwrap();
 
-    // 2. Fetch and compile remote GeoData into a valid mmap `.zrs` archive
     let tmp = tempfile::tempdir().unwrap();
     let out_zrs = tmp.path().join("remote-geo.zrs");
     let geo_url = format!("http://{addr}/geo.list");

@@ -1,6 +1,3 @@
-//! Server-side CDN transport termination (WebSocket, HTTPUpgrade, XHTTP, and gRPC)
-//! for hosting Zurvan VLESS / Trojan / VMess inbounds behind Cloudflare, Nginx, or Caddy.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -10,7 +7,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{BoxedStream, ProxyStream, Result, ZurvanError};
 use zurvan_transport::{WsConfig, WsStream};
 
-/// Server-side transport framing applied after optional TLS termination.
 #[derive(Debug, Clone, Default)]
 pub enum ServerTransport {
     #[default]
@@ -29,7 +25,6 @@ pub enum ServerTransport {
     },
 }
 
-/// Stream wrapper prepending any buffered early-data bytes before reading from `inner`.
 struct PrefixedStream {
     prefix: BytesMut,
     inner: BoxedStream,
@@ -71,7 +66,6 @@ impl AsyncWrite for PrefixedStream {
 
 impl ProxyStream for PrefixedStream {}
 
-/// HTTP/2 bidirectional server stream adapter for XHTTP and gRPC server termination.
 struct H2ServerProxyStream {
     recv: h2::RecvStream,
     send: h2::SendStream<Bytes>,
@@ -95,7 +89,6 @@ impl AsyncRead for H2ServerProxyStream {
             Poll::Ready(Some(Ok(mut data))) => {
                 let _ = self.recv.flow_control().release_capacity(data.len());
                 if self.grpc_framing && data.len() >= 5 {
-                    // Strip 5-byte gRPC message prefix (1B compressed flag + 4B big-endian length).
                     data.advance(5);
                 }
                 let take = data.len().min(buf.remaining());
@@ -148,8 +141,6 @@ impl AsyncWrite for H2ServerProxyStream {
 
 impl ProxyStream for H2ServerProxyStream {}
 
-/// Accept a server-side CDN transport (`Raw`, `WebSocket`, `HttpUpgrade`, `Xhttp`, `Grpc`)
-/// over an already-accepted TCP/TLS stream.
 pub async fn accept_server_transport(
     mut stream: BoxedStream,
     transport: &ServerTransport,
@@ -254,7 +245,6 @@ async fn accept_h2_transport(
         .map_err(|e| ZurvanError::Protocol(format!("H2 send_response failed: {e}")))?;
     let recv = req.into_body();
 
-    // Drive the H2 connection driver in the background until the stream ends.
     tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
     });

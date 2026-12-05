@@ -6,9 +6,7 @@
 .vscode/
 Cargo.lock
 
-# Local planning notes
 PLAN.md
 AGENTS.md
 
-# Local-only logo build tools (keep generated assets tracked)
 logo/tools/

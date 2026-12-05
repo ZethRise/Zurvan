@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-//! Proxy protocol implementations for Zurvan (Direct, Block, SOCKS5, HTTP CONNECT, Mixed, and
-//! upcoming Epoch IV–V protocols).
 
 pub mod anytls;
 pub mod hysteria2;
@@ -112,18 +110,16 @@ mod tests {
         );
         assert!(block.dial_tcp(&meta).await.is_err());
 
-        // Minimal 12-byte DNS query header (ID=0x1234, RD=1, QDCOUNT=1)
         let query = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
         let resp = build_nxdomain_response(&query).unwrap();
         assert_eq!(resp[0..2], [0x12, 0x34]);
-        assert_eq!(resp[2] & 0x80, 0x80); // QR=1
-        assert_eq!(resp[3] & 0x0F, 3); // NXDOMAIN
+        assert_eq!(resp[2] & 0x80, 0x80);
+        assert_eq!(resp[3] & 0x0F, 3);
     }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn mixed_inbound_handles_socks5_connect_udp_associate_and_http_connect_plain() {
-        // Start a loopback TCP echo server.
         let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -142,7 +138,6 @@ mod tests {
             }
         });
 
-        // Start a loopback UDP echo server.
         let udp_echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let udp_echo_addr = udp_echo.local_addr().unwrap();
         let udp_echo_task = Arc::clone(&udp_echo);
@@ -156,7 +151,6 @@ mod tests {
             }
         });
 
-        // Pick an ephemeral port for MixedInbound with username/password auth.
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mixed_addr = probe.local_addr().unwrap();
         drop(probe);
@@ -174,7 +168,6 @@ mod tests {
         let server_task = tokio::spawn(async move { mixed_run.start(cancel_run).await });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
-        // 1) SOCKS5 CONNECT with RFC 1929 auth
         {
             let mut cli = TcpStream::connect(mixed_addr).await.unwrap();
             cli.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
@@ -182,7 +175,6 @@ mod tests {
             cli.read_exact(&mut sel).await.unwrap();
             assert_eq!(sel, [0x05, 0x02]);
 
-            // Username/password subnegotiation
             cli.write_all(&[
                 0x01, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'3', b'c', b'r', b'3', b't',
             ])
@@ -192,7 +184,6 @@ mod tests {
             cli.read_exact(&mut auth_rep).await.unwrap();
             assert_eq!(auth_rep, [0x01, 0x00]);
 
-            // CONNECT 127.0.0.1:<echo_port>
             let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
             req.extend_from_slice(&echo_addr.port().to_be_bytes());
             cli.write_all(&req).await.unwrap();
@@ -206,7 +197,6 @@ mod tests {
             assert_eq!(&got, b"hello-socks5");
         }
 
-        // 2) SOCKS5 UDP ASSOCIATE
         {
             let mut ctrl = TcpStream::connect(mixed_addr).await.unwrap();
             ctrl.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
@@ -244,7 +234,6 @@ mod tests {
             assert_eq!(payload, b"udp-ok");
         }
 
-        // 3) HTTP CONNECT with Basic Proxy-Authorization
         {
             let mut cli = TcpStream::connect(mixed_addr).await.unwrap();
             let token = BASE64.encode("alice:s3cr3t");
@@ -267,7 +256,6 @@ mod tests {
             assert_eq!(&got, b"hello-http-connect");
         }
 
-        // 4) Plain HTTP forwarding strips Proxy-Authorization and rewrites absolute URI
         {
             let mut cli = TcpStream::connect(mixed_addr).await.unwrap();
             let token = BASE64.encode("alice:s3cr3t");
@@ -298,7 +286,6 @@ mod tests {
 
     #[tokio::test]
     async fn vless_v0_and_mlkem768x25519plus_and_vision_direct_mode() {
-        // 1. VLESS v0 wire codec + O(1) user table
         let mut users = VlessUserTable::new();
         let uuid = users
             .insert_uuid_str(
@@ -329,7 +316,6 @@ mod tests {
             .unwrap();
         let _ = read_vless_response(&mut c_io).await.unwrap();
 
-        // 2. VLESS native post-quantum encryption (`mlkem768x25519plus` + XorPub)
         let enc_server = Arc::new(VlessEncryptionServer::generate(WireAppearance::XorPub));
         let enc_client_cfg = enc_server.public_bundle();
         let (c_pq, s_pq) = tokio::io::duplex(64 * 1024);
@@ -343,7 +329,6 @@ mod tests {
         srv_enc.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"pq-vless-payload");
 
-        // 3. XTLS-Vision padding -> direct mode on inner TLS 1.3 ApplicationData (0x17 0x03 0x03)
         let (c_vis, s_vis) = tokio::io::duplex(64 * 1024);
         let mut vc = VisionStream::new(c_vis, uuid);
         let mut vs = VisionStream::new(s_vis, uuid);
@@ -363,7 +348,6 @@ mod tests {
         vs.read_exact(&mut r2).await.unwrap();
         assert_eq!(r2, fake_app_data);
 
-        // Subsequent writes flow directly without Vision padding!
         vc.write_all(b"direct-raw").await.unwrap();
         let mut r3 = [0_u8; 10];
         vs.read_exact(&mut r3).await.unwrap();
@@ -372,7 +356,6 @@ mod tests {
 
     #[tokio::test]
     async fn anytls_trojan_fallback_and_ss2022_replay_rejection() {
-        // 1. AnyTLS auth + early-write record splitting & waste padding
         let (mut c_any, mut s_any) = tokio::io::duplex(32 * 1024);
         let scheme = AnyTlsPaddingScheme {
             stop_after_packets: 4,
@@ -398,7 +381,6 @@ mod tests {
         assert_eq!(f1.data, b"01234567");
         assert_eq!(f2.data, b"89abcdef");
 
-        // 2. Trojan auth + transparent HTTP fallback
         let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fb_addr = fb_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -450,7 +432,6 @@ mod tests {
             TrojanAcceptOutcome::FallbackCompleted { .. }
         ));
 
-        // 3. Shadowsocks 2022 (SIP022 TCP + UDP + replay rejection + SIP023 EIH)
         let psk = vec![0x77_u8; 32];
         let codec = Ss2022Codec::new(Ss2022Cipher::Aes256Gcm, psk.clone()).unwrap();
 
@@ -470,10 +451,9 @@ mod tests {
         assert_eq!((sid, pid), (42, 1));
         assert_eq!(udest, Address::from_domain("dns.google", 53));
         assert_eq!(upayload, b"query");
-        // Replaying the exact same UDP packet MUST be rejected!
+
         assert!(codec.decode_udp_packet(&udp_pkt).is_err());
 
-        // SIP023 Extensible Identity Header (EIH) multi-user lookup
         let mut eih_table = Ss2022IdentityTable::new();
         let user_psk = vec![0x99_u8; 32];
         eih_table.insert("carol", user_psk.clone());
@@ -492,7 +472,6 @@ mod tests {
     async fn hysteria2_tuic_v5_and_wireguard_amnezia_roundtrip() {
         use std::time::Duration;
 
-        // 1. Hysteria 2 TCP framing + UDP fragmentation/reassembly + Salamander + PortHopper
         let (mut c_hy, mut s_hy) = tokio::io::duplex(8192);
         write_hy2_tcp_request(&mut c_hy, "example.com:443", 32)
             .await
@@ -525,7 +504,6 @@ mod tests {
         assert!((20_000..=30_000).contains(&hopper.current_or_hop()));
         assert!((20_000..=30_000).contains(&hopper.force_hop()));
 
-        // 2. TUIC v5 Connect, Packet, Dissociate, Heartbeat, and NAT table reaping
         let conn_wire = encode_tuic_connect(&Address::from_domain("tuic.example", 443)).unwrap();
         let (conn_dest, _) = decode_tuic_connect(&conn_wire).unwrap();
         assert_eq!(conn_dest, Address::from_domain("tuic.example", 443));
@@ -549,7 +527,6 @@ mod tests {
         assert_eq!(nat.reap_idle(), 1);
         assert!(nat.is_empty());
 
-        // 3. WireGuard WARP reserved bytes + AmneziaWG obfuscation
         let awg = AmneziaWgObfuscator::new(AmneziaWgConfig {
             jc: 4,
             jmin: 32,

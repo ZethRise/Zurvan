@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Phase 37: Linux tc netem adversarial network chaos simulation script.
-# Requires root / CAP_NET_ADMIN. Applies loss, latency, jitter, reordering, and MTU clamping.
-# Usage: sudo ./scripts/chaos_netem.sh [apply|clear] [iface]
 
 set -euo pipefail
 

@@ -1,5 +1,3 @@
-//! XTLS REALITY protocol (Client, Server, transparent `dest` fallback, and target parity checker).
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,13 +23,10 @@ use crate::core::{
 };
 use crate::fingerprint::{BrowserProfile, build_fingerprinted_client_hello};
 
-/// REALITY protocol version embedded in the authenticated SessionId payload.
 pub const REALITY_PROTO_VERSION: [u8; 3] = [1, 8, 24];
 
-/// Maximum pre-auth ClientHello size accepted by [`RealityServer`].
 const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 
-/// Decrypted 16-byte REALITY authentication payload carried inside the 32-byte TLS `SessionId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RealityAuthPayload {
     pub version: [u8; 3],
@@ -39,7 +34,6 @@ pub struct RealityAuthPayload {
     pub short_id: [u8; 8],
 }
 
-/// Derives the 32-byte REALITY AES-256-GCM auth key from X25519 shared secret and `client_random[..20]`.
 pub fn derive_reality_auth_key(
     shared_secret: &SecretKey<32>,
     client_random: &[u8; 32],
@@ -54,7 +48,6 @@ pub fn derive_reality_auth_key(
     Ok(SecretKey::new(key))
 }
 
-/// Encrypts a 16-byte [`RealityAuthPayload`] into a 32-byte TLS `SessionId` (16B CT + 16B GCM tag).
 pub fn seal_session_id(
     auth_key: &SecretKey<32>,
     client_random: &[u8; 32],
@@ -78,7 +71,6 @@ pub fn seal_session_id(
     Ok(out)
 }
 
-/// Decrypts and authenticates a 32-byte TLS `SessionId` into a [`RealityAuthPayload`].
 pub fn open_session_id(
     auth_key: &SecretKey<32>,
     client_random: &[u8; 32],
@@ -109,7 +101,6 @@ pub fn open_session_id(
     })
 }
 
-/// Parses a hex-encoded `short_id` (up to 16 hex chars / 8 bytes) into a zero-padded `[u8; 8]`.
 pub fn parse_short_id_hex(hex: &str) -> Result<[u8; 8]> {
     let clean = hex.trim();
     if clean.len() > 16 || !clean.len().is_multiple_of(2) {
@@ -126,28 +117,24 @@ pub fn parse_short_id_hex(hex: &str) -> Result<[u8; 8]> {
     Ok(out)
 }
 
-/// Server-side XTLS REALITY configuration.
 #[derive(Debug, Clone)]
 pub struct RealityServerConfig {
-    /// Real camouflage origin server (`dest`) for transparent fallback of probes.
     pub dest: SocketAddr,
-    /// Allowed SNI hostnames (strictly rejecting empty or unlisted SNI).
+
     pub server_names: Vec<String>,
-    /// Server's static 32-byte X25519 private key.
+
     pub private_key: SecretKey<32>,
-    /// Whitelisted 8-byte `short_id` values.
+
     pub short_ids: Vec<[u8; 8]>,
-    /// Maximum allowed client clock skew in seconds (default 60s).
+
     pub max_time_diff_secs: u64,
-    /// Pre-authentication ClientHello read timeout.
+
     pub handshake_timeout: Duration,
 }
 
-/// Result of [`RealityServer::handle_connection`].
 pub enum RealityAcceptOutcome {
-    /// Authorized REALITY client completed TLS 1.3 handshake and is ready for upper-layer protocol.
     Authorized(BoxedStream),
-    /// Unauthorized / probing client was transparently proxied to `dest`.
+
     FallbackCompleted { bytes_up: u64, bytes_down: u64 },
 }
 
@@ -167,7 +154,6 @@ impl std::fmt::Debug for RealityAcceptOutcome {
     }
 }
 
-/// Probe-proof XTLS REALITY server with replay protection and transparent `dest` fallback.
 #[derive(Debug)]
 pub struct RealityServer {
     config: RealityServerConfig,
@@ -176,7 +162,6 @@ pub struct RealityServer {
 }
 
 impl RealityServer {
-    /// Creates a new [`RealityServer`].
     pub fn new(config: RealityServerConfig) -> Self {
         let keypair = X25519Keypair::from_secret_bytes(*config.private_key.as_bytes());
         let window = Duration::from_secs(config.max_time_diff_secs.max(60) * 2);
@@ -187,13 +172,10 @@ impl RealityServer {
         }
     }
 
-    /// Returns the server's 32-byte X25519 public key (shared with authorized clients).
     pub fn public_key(&self) -> &[u8; 32] {
         self.keypair.public_bytes()
     }
 
-    /// Inspects an incoming connection: authenticates REALITY clients or transparently falls back
-    /// any unauthorized/malformed/probing traffic verbatim to `dest`.
     pub async fn handle_connection(
         &self,
         mut stream: BoxedStream,
@@ -217,12 +199,10 @@ impl RealityServer {
         peek_buf.truncate(n);
 
         if let Some((auth_key, sni)) = self.try_authenticate_client_hello(&peek_buf) {
-            // Authorized REALITY client: mint an ephemeral cert for `sni` and bind it with HMAC-SHA512.
             let (cert_pem, key_pem) = generate_self_signed_pem(vec![sni.clone()])?;
             let cert_key = load_certified_key_from_pem(&cert_pem, &key_pem)?;
             let proof = hmac_sha512(auth_key.as_bytes(), &cert_pem)?;
 
-            // Send authenticated REALITY server banner: [cert_pem_len_u16][cert_pem][hmac_sha512_64B]
             let cert_len = u16::try_from(cert_pem.len())
                 .map_err(|_| ZurvanError::Protocol("ephemeral cert exceeds 64 KiB".to_owned()))?;
             let mut banner = Vec::with_capacity(2 + cert_pem.len() + 64);
@@ -232,15 +212,12 @@ impl RealityServer {
             stream.write_all(&banner).await?;
             stream.flush().await?;
 
-            // Upgrade immediately into a full PQC TLS 1.3 (`X25519MLKEM768`) session!
             let resolver = SniCertResolver::new(Some(cert_key), HashMap::new());
             let tls_server = TlsServer::new(resolver, TlsServerOptions::default())?;
             let tls_stream = tls_server.accept(stream).await?;
             return Ok(RealityAcceptOutcome::Authorized(Box::new(tls_stream)));
         }
 
-        // Unauthorized or active probe: transparently relay exact peeked bytes + bidirectional
-        // stream to the real `dest` target server without timing anomalies or premature RSTs.
         let mut dest_stream = TcpStream::connect(self.config.dest).await?;
         dest_stream.write_all(&peek_buf).await?;
         let counters = TrafficCounters::new();
@@ -260,7 +237,6 @@ impl RealityServer {
     }
 
     fn try_authenticate_client_hello(&self, record: &[u8]) -> Option<(SecretKey<32>, String)> {
-        // 1. Strict SNI whitelist validation (reject empty/malformed/unlisted SNI).
         let sniffed = sniff_tls_single_record(record)?;
         let sni = sniffed.sni?;
         if !self
@@ -272,19 +248,15 @@ impl RealityServer {
             return None;
         }
 
-        // 2. Extract ClientHello Random (32B), SessionId (32B), and X25519 key_share (32B).
         let fields = extract_reality_client_hello_fields(record)?;
 
-        // 3. Anti-replay check on SessionId BEFORE decryption.
         if !self.replay_filter.check_and_insert(&fields.session_id) {
             return None;
         }
 
-        // 4. Derive auth key via X25519(server_priv, client_eph_pub) + HKDF-SHA256.
         let shared = self.keypair.diffie_hellman(&fields.x25519_pub);
         let auth_key = derive_reality_auth_key(&shared, &fields.random).ok()?;
 
-        // 5. Decrypt and authenticate SessionId.
         let payload = open_session_id(
             &auth_key,
             &fields.random,
@@ -293,14 +265,12 @@ impl RealityServer {
         )
         .ok()?;
 
-        // 6. Verify timestamp skew window.
         let now = unix_now_secs();
         let diff = now.abs_diff(u64::from(payload.timestamp));
         if diff > self.config.max_time_diff_secs {
             return None;
         }
 
-        // 7. Verify short_id whitelist in constant time.
         let short_id_ok = self
             .config
             .short_ids
@@ -314,7 +284,6 @@ impl RealityServer {
     }
 }
 
-/// Client-side XTLS REALITY configuration.
 #[derive(Debug, Clone)]
 pub struct RealityClientConfig {
     pub server_name: String,
@@ -324,20 +293,16 @@ pub struct RealityClientConfig {
     pub handshake_timeout: Duration,
 }
 
-/// XTLS REALITY client constructing browser-fingerprinted ClientHello packets and verifying
-/// server HMAC-SHA512 certificate binding before upgrading to PQC TLS 1.3.
 #[derive(Debug, Clone)]
 pub struct RealityClient {
     config: RealityClientConfig,
 }
 
 impl RealityClient {
-    /// Creates a new [`RealityClient`].
     pub const fn new(config: RealityClientConfig) -> Self {
         Self { config }
     }
 
-    /// Performs the REALITY client handshake over `stream`.
     pub async fn connect<S: ProxyStream>(&self, mut stream: S) -> Result<BoxedStream> {
         let ephemeral = X25519Keypair::generate();
         let mut random = [0_u8; 32];
@@ -371,7 +336,6 @@ impl RealityClient {
             stream.write_all(&client_hello).await?;
             stream.flush().await?;
 
-            // Read authenticated server ephemeral cert + HMAC-SHA512 proof.
             let cert_len = usize::from(stream.read_u16().await?);
             if cert_len == 0 || cert_len > 16 * 1024 {
                 return Err(ZurvanError::Protocol(
@@ -391,7 +355,6 @@ impl RealityClient {
                 ));
             }
 
-            // Upgrade into full PQC TLS 1.3 trusting ONLY the HMAC-authenticated ephemeral cert!
             let tls_client = TlsClient::new(TlsClientOptions {
                 custom_ca_pem: Some(cert_pem),
                 ..TlsClientOptions::default()
@@ -409,7 +372,6 @@ impl RealityClient {
     }
 }
 
-/// Result of probing a candidate REALITY camouflage target (`zurvan reality-check`).
 #[derive(Debug, Clone)]
 pub struct RealityCheckReport {
     pub target: String,
@@ -420,8 +382,6 @@ pub struct RealityCheckReport {
     pub suitable: bool,
 }
 
-/// Probes `host:port` to verify it supports TLS 1.3, HTTP/2 ALPN, and X25519/PQC key exchange
-/// (required for a stealthy REALITY `dest` target).
 pub async fn check_reality_target(host: &str, port: u16) -> Result<RealityCheckReport> {
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
         .await
@@ -469,7 +429,7 @@ fn extract_reality_client_hello_fields(record: &[u8]) -> Option<RealityClientHel
         return None;
     }
     let body = &record[9..];
-    // legacy_version (2) + random (32) + sid_len (1) + sid (32)
+
     if body.len() < 67 || body[34] != 32 {
         return None;
     }
@@ -507,7 +467,6 @@ fn extract_reality_client_hello_fields(record: &[u8]) -> Option<RealityClientHel
         let data = &body[pos..pos + ext_len];
         pos += ext_len;
 
-        // key_share extension (0x0033)
         if ext_id == 0x0033 && data.len() >= 2 {
             let mut kp = 2_usize;
             while kp + 4 <= data.len() {

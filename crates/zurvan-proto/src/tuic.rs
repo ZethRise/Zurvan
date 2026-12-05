@@ -1,6 +1,3 @@
-//! TUIC v5 (0-RTT QUIC proxy): TLS-exporter UUID+password token auth, `native` datagram &
-//! `quic` uni-stream UDP relay modes, heartbeat, and strict per-UDP-session NAT reaping.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -10,10 +7,8 @@ use dashmap::DashMap;
 use zurvan_common::{Address, Host, Result, ZurvanError};
 use zurvan_crypto::constant_time_eq;
 
-/// TUIC v5 wire version byte.
 pub const TUIC_V5_VERSION: u8 = 0x05;
 
-/// TUIC v5 command types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TuicCommand {
@@ -25,7 +20,6 @@ pub enum TuicCommand {
 }
 
 impl TuicCommand {
-    /// Decodes a TUIC v5 command byte.
     pub fn from_byte(b: u8) -> Result<Self> {
         match b {
             0x00 => Ok(Self::Authenticate),
@@ -40,18 +34,14 @@ impl TuicCommand {
     }
 }
 
-/// TUIC v5 UDP relay transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TuicUdpRelayMode {
-    /// QUIC unreliable datagrams (lowest latency, ideal for gaming/VoIP).
     #[default]
     Native,
-    /// QUIC unidirectional streams (loss-recovered ordered delivery).
+
     Quic,
 }
 
-/// Derives the 32-byte TUIC v5 authentication token from a `quinn::Connection`'s TLS exporter
-/// (`export_keying_material(label = uuid_bytes, context = password_bytes)`).
 pub fn derive_tuic_exporter_token(
     conn: &quinn::Connection,
     uuid: &[u8; 16],
@@ -65,7 +55,6 @@ pub fn derive_tuic_exporter_token(
     Ok(token)
 }
 
-/// Encodes a TUIC v5 `Authenticate` command (`[0x05][0x00][uuid(16)][token(32)]`).
 pub fn encode_tuic_auth(uuid: &[u8; 16], token: &[u8; 32]) -> [u8; 50] {
     let mut out = [0_u8; 50];
     out[0] = TUIC_V5_VERSION;
@@ -75,7 +64,6 @@ pub fn encode_tuic_auth(uuid: &[u8; 16], token: &[u8; 32]) -> [u8; 50] {
     out
 }
 
-/// Decodes and verifies a TUIC v5 `Authenticate` frame in constant time.
 pub fn verify_tuic_auth(
     frame: &[u8],
     expected_uuid: &[u8; 16],
@@ -99,7 +87,6 @@ pub fn verify_tuic_auth(
     Ok(())
 }
 
-/// Encodes a TUIC v5 `Connect` command (`[0x05][0x01][addr]`).
 pub fn encode_tuic_connect(dest: &Address) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(32);
     out.push(TUIC_V5_VERSION);
@@ -108,7 +95,6 @@ pub fn encode_tuic_connect(dest: &Address) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decodes a TUIC v5 `Connect` command header.
 pub fn decode_tuic_connect(buf: &[u8]) -> Result<(Address, usize)> {
     if buf.len() < 3 || buf[0] != TUIC_V5_VERSION || buf[1] != TuicCommand::Connect as u8 {
         return Err(ZurvanError::Protocol(
@@ -119,7 +105,6 @@ pub fn decode_tuic_connect(buf: &[u8]) -> Result<(Address, usize)> {
     Ok((addr, 2 + consumed))
 }
 
-/// TUIC v5 `Packet` UDP relay datagram/stream unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuicPacket {
     pub assoc_id: u16,
@@ -130,7 +115,6 @@ pub struct TuicPacket {
     pub payload: Bytes,
 }
 
-/// Encodes a TUIC v5 `Packet` frame (`[0x05][0x02][assoc_id(2)][pkt_id(2)][frag_total][frag_id][size(2)][addr][payload]`).
 pub fn encode_tuic_packet(pkt: &TuicPacket) -> Result<Bytes> {
     let size = u16::try_from(pkt.payload.len())
         .map_err(|_| ZurvanError::Protocol("TUIC v5 packet payload exceeds 64 KiB".to_owned()))?;
@@ -150,7 +134,6 @@ pub fn encode_tuic_packet(pkt: &TuicPacket) -> Result<Bytes> {
     Ok(out.freeze())
 }
 
-/// Decodes a TUIC v5 `Packet` frame.
 pub fn decode_tuic_packet(buf: &[u8]) -> Result<TuicPacket> {
     if buf.len() < 11 || buf[0] != TUIC_V5_VERSION || buf[1] != TuicCommand::Packet as u8 {
         return Err(ZurvanError::Protocol(
@@ -179,18 +162,15 @@ pub fn decode_tuic_packet(buf: &[u8]) -> Result<TuicPacket> {
     })
 }
 
-/// Encodes a TUIC v5 `Dissociate` (`[0x05][0x03][assoc_id(2)]`) frame.
 pub const fn encode_tuic_dissociate(assoc_id: u16) -> [u8; 4] {
     let id = assoc_id.to_be_bytes();
     [TUIC_V5_VERSION, TuicCommand::Dissociate as u8, id[0], id[1]]
 }
 
-/// Encodes a TUIC v5 `Heartbeat` (`[0x05][0x04]`) frame.
 pub const fn encode_tuic_heartbeat() -> [u8; 2] {
     [TUIC_V5_VERSION, TuicCommand::Heartbeat as u8]
 }
 
-/// Strict per-UDP-session NAT table with idle timeout reaping to prevent memory growth during UDP floods.
 #[derive(Debug)]
 pub struct TuicUdpAssocTable {
     entries: DashMap<u16, AtomicU64>,
@@ -200,7 +180,6 @@ pub struct TuicUdpAssocTable {
 }
 
 impl TuicUdpAssocTable {
-    /// Creates a new bounded UDP association tracker.
     pub fn new(max_assocs: usize, idle_timeout: Duration) -> Self {
         Self {
             entries: DashMap::new(),
@@ -210,7 +189,6 @@ impl TuicUdpAssocTable {
         }
     }
 
-    /// Touches or registers `assoc_id`, enforcing `max_assocs`.
     pub fn touch(&self, assoc_id: u16) -> Result<()> {
         let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(entry) = self.entries.get(&assoc_id) {
@@ -226,12 +204,10 @@ impl TuicUdpAssocTable {
         Ok(())
     }
 
-    /// Explicitly removes an association upon receiving `Dissociate`.
     pub fn dissociate(&self, assoc_id: u16) -> bool {
         self.entries.remove(&assoc_id).is_some()
     }
 
-    /// Reaps all idle UDP associations past `idle_timeout`, returning the count removed.
     pub fn reap_idle(&self) -> usize {
         let now_ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         let limit_ms = u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -246,12 +222,10 @@ impl TuicUdpAssocTable {
         reaped
     }
 
-    /// Returns the count of active UDP associations.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if no UDP associations are active.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -263,7 +237,7 @@ fn encode_tuic_addr(addr: &Address, out: &mut Vec<u8>) -> Result<()> {
             let len = u8::try_from(domain.len()).map_err(|_| {
                 ZurvanError::InvalidAddress("TUIC domain exceeds 255 bytes".to_owned())
             })?;
-            out.push(0x00); // TUIC domain ATYP
+            out.push(0x00);
             out.push(len);
             out.extend_from_slice(domain.as_bytes());
         }
@@ -325,7 +299,6 @@ fn decode_tuic_addr(buf: &[u8]) -> Result<(Address, usize)> {
     Ok((Address { host, port }, pos + 2))
 }
 
-/// Configuration for a live [`TuicOutbound`] client over QUIC (TUIC v5).
 #[derive(Debug, Clone)]
 pub struct TuicOutboundConfig {
     pub tag: String,
@@ -338,14 +311,12 @@ pub struct TuicOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-/// Live TUIC v5 client outbound over `quinn` QUIC with TLS-exporter token auth.
 #[derive(Debug)]
 pub struct TuicOutbound {
     config: TuicOutboundConfig,
 }
 
 impl TuicOutbound {
-    /// Construct a [`TuicOutbound`].
     pub const fn new(config: TuicOutboundConfig) -> Self {
         Self { config }
     }
@@ -404,7 +375,6 @@ impl TuicOutbound {
             })?
             .map_err(|e| ZurvanError::Protocol(format!("TUIC QUIC handshake: {e}")))?;
 
-        // Send TUIC v5 Authenticate command on a unidirectional stream
         let token =
             derive_tuic_exporter_token(&conn, &self.config.uuid, self.config.password.as_bytes())?;
         let auth_frame = encode_tuic_auth(&self.config.uuid, &token);
@@ -418,7 +388,6 @@ impl TuicOutbound {
             .map_err(|e| ZurvanError::Protocol(format!("TUIC write auth: {e}")))?;
         let _ = auth_uni.finish();
 
-        // Open bidirectional stream for TCP Connect
         let (mut send, recv) = conn
             .open_bi()
             .await

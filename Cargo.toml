@@ -26,7 +26,6 @@ authors = ["Zurvan Contributors"]
 repository = "https://github.com/zurvan-proxy/zurvan"
 
 [workspace.dependencies]
-# Internal workspace crates
 zurvan-common = { path = "crates/zurvan-common" }
 zurvan-config = { path = "crates/zurvan-config" }
 zurvan-net = { path = "crates/zurvan-net" }
@@ -41,7 +40,6 @@ zurvan-core = { path = "crates/zurvan-core" }
 zurvan-api = { path = "crates/zurvan-api" }
 zurvan-ffi = { path = "crates/zurvan-ffi" }
 
-# Async runtime & I/O
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "codec", "net", "rt"] }
 bytes = "1"
@@ -55,12 +53,10 @@ socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 windows-sys = "0.61"
 
-# Concurrency & data structures
 arc-swap = "1"
 dashmap = "6"
 moka = { version = "0.12", features = ["future"] }
 
-# DNS, routing & zero-copy rule-sets
 hickory-proto = "0.25"
 prefix-trie = "0.7"
 aho-corasick = "1"
@@ -68,7 +64,6 @@ regex = "1"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 memmap2 = "0.9"
 
-# Crypto, PQC & TLS
 aes = "0.8"
 aes-gcm = "0.10"
 aws-lc-rs = "1"
@@ -90,7 +85,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 webpki-roots = "0.26"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 
-# Config, serialization & CLI
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -99,19 +93,15 @@ clap = { version = "4", features = ["derive", "env"] }
 ipnet = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# Security & error handling
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
 
-# Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
-# Global allocators
 mimalloc = { version = "0.1", default-features = false }
 tikv-jemallocator = "0.6"
 
-# Testing & benchmarking
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 tempfile = "3"
 

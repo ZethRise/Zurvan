@@ -1,8 +1,3 @@
-//! Native Linux `/dev/net/tun` async device implementation (`IFF_TUN | IFF_NO_PI`).
-//!
-//! Narrowly scoped `unsafe` is isolated to the `/dev/net/tun` `TUNSETIFF` `ioctl`,
-//! `read(2)`, and `write(2)` syscalls on an owned non-blocking file descriptor.
-
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -28,7 +23,6 @@ struct IfReq {
     _pad: [u8; 22],
 }
 
-/// Live Linux `/dev/net/tun` device backed by `tokio::io::unix::AsyncFd`.
 pub struct LinuxTunDevice {
     name: String,
     mtu: u16,
@@ -47,20 +41,18 @@ impl std::fmt::Debug for LinuxTunDevice {
 }
 
 impl LinuxTunDevice {
-    /// Open (or attach to) a Linux `/dev/net/tun` interface and configure its IP/MTU/UP state.
     #[allow(unsafe_code)]
     pub fn open(cfg: &TunConfig) -> Result<Self> {
         validate_tun_config(cfg)?;
 
         let (owned_fd, actual_name) = if let Some(raw_fd) = cfg.raw_fd {
-            // SAFETY: Caller hands over an already-opened TUN fd (e.g. Android VpnService).
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             set_nonblocking(fd.as_raw_fd())?;
             (fd, cfg.name.clone())
         } else {
             let path = CString::new("/dev/net/tun")
                 .map_err(|e| ZurvanError::Other(format!("invalid tun path: {e}")))?;
-            // SAFETY: Valid NUL-terminated path and standard open(2) flags.
+
             let raw = unsafe {
                 libc::open(
                     path.as_ptr(),
@@ -70,7 +62,7 @@ impl LinuxTunDevice {
             if raw < 0 {
                 return Err(ZurvanError::Io(io::Error::last_os_error()));
             }
-            // SAFETY: `raw` is a newly opened valid file descriptor owned by this struct.
+
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
             let mut ifr = IfReq {
@@ -82,7 +74,6 @@ impl LinuxTunDevice {
                 *dst = byte.cast_signed();
             }
 
-            // SAFETY: `fd` is a valid `/dev/net/tun` descriptor and `ifr` is properly initialized.
             let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) };
             if rc < 0 {
                 return Err(ZurvanError::Io(io::Error::last_os_error()));
@@ -102,8 +93,6 @@ impl LinuxTunDevice {
             configure_linux_interface(&actual_name, cfg)?;
         }
 
-        // SAFETY: `owned_fd` is a valid, non-blocking `/dev/net/tun` file descriptor exclusively
-        // owned by `AsyncFd` for its entire lifetime.
         let async_fd = unsafe { AsyncFd::register(owned_fd) }
             .map_err(|e| ZurvanError::Other(format!("failed to register TUN fd: {e}")))?;
         info!(
@@ -125,12 +114,11 @@ impl LinuxTunDevice {
 
 #[allow(unsafe_code)]
 fn set_nonblocking(fd: libc::c_int) -> Result<()> {
-    // SAFETY: `fd` is a valid open file descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(ZurvanError::Io(io::Error::last_os_error()));
     }
-    // SAFETY: `fd` is a valid open file descriptor.
+
     let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
     if rc < 0 {
         return Err(ZurvanError::Io(io::Error::last_os_error()));
@@ -181,7 +169,6 @@ fn configure_linux_interface(name: &str, cfg: &TunConfig) -> Result<()> {
 
 #[allow(unsafe_code)]
 fn read_nonblocking(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: `fd` is a valid open descriptor and `buf` is valid for `buf.len()` bytes.
     let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
     if n < 0 {
         Err(io::Error::last_os_error())
@@ -192,7 +179,6 @@ fn read_nonblocking(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<usize> {
 
 #[allow(unsafe_code)]
 fn write_nonblocking(fd: &OwnedFd, buf: &[u8]) -> io::Result<usize> {
-    // SAFETY: `fd` is a valid open descriptor and `buf` is valid for `buf.len()` bytes.
     let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
     if n < 0 {
         Err(io::Error::last_os_error())

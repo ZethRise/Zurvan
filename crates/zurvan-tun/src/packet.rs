@@ -1,20 +1,16 @@
-//! Zero-copy IPv4/IPv6 + TCP/UDP packet parser and serializer with RFC 1071 checksums.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::{BufMut, BytesMut};
 use zurvan_common::{Result, ZurvanError};
 
-/// IP protocol number for ICMPv4.
 pub const PROTO_ICMP: u8 = 1;
-/// IP protocol number for TCP.
+
 pub const PROTO_TCP: u8 = 6;
-/// IP protocol number for UDP.
+
 pub const PROTO_UDP: u8 = 17;
-/// IP protocol number for ICMPv6.
+
 pub const PROTO_ICMPV6: u8 = 58;
 
-/// TCP header flag bits.
 pub mod tcp_flags {
     pub const FIN: u8 = 0x01;
     pub const SYN: u8 = 0x02;
@@ -23,7 +19,6 @@ pub mod tcp_flags {
     pub const ACK: u8 = 0x10;
 }
 
-/// Parsed L3/L4 packet view borrowing directly from the raw TUN frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsedPacket<'a> {
     Tcp(TcpPacketView<'a>),
@@ -31,7 +26,6 @@ pub enum ParsedPacket<'a> {
     Icmp(IcmpPacketView<'a>),
 }
 
-/// Parsed ICMPv4 / ICMPv6 echo packet view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IcmpPacketView<'a> {
     pub src: IpAddr,
@@ -43,7 +37,6 @@ pub struct IcmpPacketView<'a> {
     pub payload: &'a [u8],
 }
 
-/// Parsed TCP segment view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpPacketView<'a> {
     pub src: SocketAddr,
@@ -55,7 +48,6 @@ pub struct TcpPacketView<'a> {
     pub payload: &'a [u8],
 }
 
-/// Parsed UDP datagram view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpPacketView<'a> {
     pub src: SocketAddr,
@@ -63,7 +55,6 @@ pub struct UdpPacketView<'a> {
     pub payload: &'a [u8],
 }
 
-/// Parse a raw L3 IPv4 or IPv6 packet into a TCP or UDP view.
 pub fn parse_ip_packet(raw: &[u8]) -> Result<ParsedPacket<'_>> {
     if raw.is_empty() {
         return Err(ZurvanError::Protocol("empty IP packet".into()));
@@ -182,7 +173,6 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
     }
 }
 
-/// Build an IPv4/IPv6 + TCP packet with valid L3 and L4 checksums.
 #[allow(clippy::too_many_arguments)]
 pub fn build_tcp_packet(
     src: SocketAddr,
@@ -199,11 +189,11 @@ pub fn build_tcp_packet(
     tcp.put_u16(dst.port());
     tcp.put_u32(seq);
     tcp.put_u32(ack);
-    tcp.put_u8(5 << 4); // 20-byte header
+    tcp.put_u8(5 << 4);
     tcp.put_u8(flags);
     tcp.put_u16(window);
-    tcp.put_u16(0); // checksum placeholder
-    tcp.put_u16(0); // urgent pointer
+    tcp.put_u16(0);
+    tcp.put_u16(0);
     tcp.put_slice(payload);
 
     let csum = transport_checksum(src.ip(), dst.ip(), PROTO_TCP, &tcp)?;
@@ -211,7 +201,6 @@ pub fn build_tcp_packet(
     wrap_ip_packet(src.ip(), dst.ip(), PROTO_TCP, &tcp)
 }
 
-/// Build an IPv4/IPv6 + UDP packet with valid L3 and L4 checksums.
 pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Result<BytesMut> {
     let udp_len = u16::try_from(8 + payload.len())
         .map_err(|_| ZurvanError::Protocol("UDP payload exceeds 65527 bytes".into()))?;
@@ -219,7 +208,7 @@ pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Res
     udp.put_u16(src.port());
     udp.put_u16(dst.port());
     udp.put_u16(udp_len);
-    udp.put_u16(0); // checksum placeholder
+    udp.put_u16(0);
     udp.put_slice(payload);
 
     let mut csum = transport_checksum(src.ip(), dst.ip(), PROTO_UDP, &udp)?;
@@ -230,7 +219,6 @@ pub fn build_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Res
     wrap_ip_packet(src.ip(), dst.ip(), PROTO_UDP, &udp)
 }
 
-/// Build an ICMPv4 Echo Reply (type 0) or ICMPv6 Echo Reply (type 129) packet with valid checksums.
 pub fn build_icmp_echo_reply(
     src: IpAddr,
     dst: IpAddr,
@@ -249,8 +237,8 @@ pub fn build_icmp_echo_reply(
         }
     };
     icmp.put_u8(reply_type);
-    icmp.put_u8(0); // code
-    icmp.put_u16(0); // checksum placeholder
+    icmp.put_u8(0);
+    icmp.put_u16(0);
     icmp.put_u16(id);
     icmp.put_u16(seq);
     icmp.put_slice(payload);
@@ -270,14 +258,14 @@ fn wrap_ip_packet(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<Byte
             let total_len = u16::try_from(20 + l4.len())
                 .map_err(|_| ZurvanError::Protocol("IPv4 packet exceeds 65535 bytes".into()))?;
             let mut pkt = BytesMut::with_capacity(usize::from(total_len));
-            pkt.put_u8(0x45); // v4, IHL=5
-            pkt.put_u8(0); // DSCP/ECN
+            pkt.put_u8(0x45);
+            pkt.put_u8(0);
             pkt.put_u16(total_len);
-            pkt.put_u16(0); // identification
-            pkt.put_u16(0x4000); // DF
-            pkt.put_u8(64); // TTL
+            pkt.put_u16(0);
+            pkt.put_u16(0x4000);
+            pkt.put_u8(64);
             pkt.put_u8(proto);
-            pkt.put_u16(0); // header checksum placeholder
+            pkt.put_u16(0);
             pkt.put_slice(&s.octets());
             pkt.put_slice(&d.octets());
             let hdr_csum = internet_checksum(&pkt[..20]);
@@ -289,10 +277,10 @@ fn wrap_ip_packet(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<Byte
             let payload_len = u16::try_from(l4.len())
                 .map_err(|_| ZurvanError::Protocol("IPv6 payload exceeds 65535 bytes".into()))?;
             let mut pkt = BytesMut::with_capacity(40 + l4.len());
-            pkt.put_u32(0x6000_0000); // v6, TC=0, flow=0
+            pkt.put_u32(0x6000_0000);
             pkt.put_u16(payload_len);
             pkt.put_u8(proto);
-            pkt.put_u8(64); // hop limit
+            pkt.put_u8(64);
             pkt.put_slice(&s.octets());
             pkt.put_slice(&d.octets());
             pkt.put_slice(l4);

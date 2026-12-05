@@ -1,6 +1,3 @@
-//! Hysteria 2 protocol: HTTP/3 auth & masquerading, TCP stream framing, QUIC datagram UDP
-//! fragmentation/reassembly, Salamander BLAKE3-XOR obfuscator, and automatic port hopping.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -13,12 +10,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zurvan_common::{Result, ZurvanError};
 use zurvan_crypto::{blake3_hash, constant_time_eq};
 
-/// Hysteria 2 TCP request frame type varint (`0x401`).
 pub const HY2_TCP_REQUEST_TYPE: u64 = 0x401;
-/// Hysteria 2 HTTP/3 authentication success status code (`233`).
+
 pub const HY2_AUTH_STATUS_OK: u16 = 233;
 
-/// Hysteria 2 HTTP/3 masquerading mode for unauthenticated active probes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hysteria2Masquerade {
     StringBody {
@@ -34,21 +29,18 @@ pub enum Hysteria2Masquerade {
     },
 }
 
-/// Salamander UDP packet obfuscator (8-byte random salt + BLAKE3(password || salt) XOR keystream).
 #[derive(Debug, Clone)]
 pub struct SalamanderObfuscator {
     password: Vec<u8>,
 }
 
 impl SalamanderObfuscator {
-    /// Creates a new [`SalamanderObfuscator`] from the shared `password`.
     pub fn new(password: impl Into<Vec<u8>>) -> Self {
         Self {
             password: password.into(),
         }
     }
 
-    /// Obfuscates a raw QUIC UDP datagram into a Salamander wire packet (`[salt(8)][xor_body]`).
     pub fn obfuscate(&self, plaintext: &[u8]) -> Vec<u8> {
         let mut salt = [0_u8; 8];
         rand::thread_rng().fill_bytes(&mut salt);
@@ -62,7 +54,6 @@ impl SalamanderObfuscator {
         out
     }
 
-    /// Reverses [`Self::obfuscate`], returning `None` if `wire` is shorter than the 8-byte salt.
     pub fn deobfuscate(&self, wire: &[u8]) -> Option<Vec<u8>> {
         if wire.len() < 8 {
             return None;
@@ -83,7 +74,6 @@ impl SalamanderObfuscator {
     }
 }
 
-/// Client-side automatic UDP port hopper across a configured inclusive port range.
 #[derive(Debug)]
 pub struct PortHopper {
     start_port: u16,
@@ -94,7 +84,6 @@ pub struct PortHopper {
 }
 
 impl PortHopper {
-    /// Creates a new [`PortHopper`] over `[start_port, end_port]` hopping every `interval`.
     pub fn new(start_port: u16, end_port: u16, interval: Duration) -> Self {
         let (lo, hi) = if start_port <= end_port {
             (start_port, end_port)
@@ -111,7 +100,6 @@ impl PortHopper {
         }
     }
 
-    /// Returns the active destination port, hopping to a fresh random port if `interval` elapsed.
     pub fn current_or_hop(&self) -> u16 {
         if let Ok(mut last) = self.last_hop.lock()
             && last.elapsed() >= self.interval
@@ -124,7 +112,6 @@ impl PortHopper {
         self.current_port.load(Ordering::Relaxed)
     }
 
-    /// Forces an immediate hop to a new port in the range.
     pub fn force_hop(&self) -> u16 {
         let next = rand::thread_rng().gen_range(self.start_port..=self.end_port);
         self.current_port.store(next, Ordering::Relaxed);
@@ -135,12 +122,10 @@ impl PortHopper {
     }
 }
 
-/// Validates Hysteria 2 HTTP/3 `Hysteria-Auth` header in constant time.
 pub fn verify_hy2_auth(offered: &str, expected_password: &str) -> bool {
     constant_time_eq(offered.as_bytes(), expected_password.as_bytes())
 }
 
-/// Encodes and writes a Hysteria 2 TCP request header (`varint(0x401) + addr + padding`).
 pub async fn write_hy2_tcp_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     address: &str,
@@ -158,7 +143,6 @@ pub async fn write_hy2_tcp_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads and decodes a Hysteria 2 TCP request header, returning the target `"host:port"` string.
 pub async fn read_hy2_tcp_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let req_type = read_quic_varint(reader).await?;
     if req_type != HY2_TCP_REQUEST_TYPE {
@@ -190,7 +174,6 @@ pub async fn read_hy2_tcp_request<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
         .map_err(|_| ZurvanError::InvalidAddress("non-UTF8 Hysteria 2 address".to_owned()))
 }
 
-/// Writes a Hysteria 2 TCP response (`status(1) + msg + padding`).
 pub async fn write_hy2_tcp_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     ok: bool,
@@ -200,12 +183,11 @@ pub async fn write_hy2_tcp_response<W: AsyncWrite + Unpin>(
     buf.push(u8::from(!ok));
     encode_quic_varint(message.len() as u64, &mut buf);
     buf.extend_from_slice(message.as_bytes());
-    encode_quic_varint(0, &mut buf); // 0 padding
+    encode_quic_varint(0, &mut buf);
     writer.write_all(&buf).await?;
     Ok(())
 }
 
-/// Reads a Hysteria 2 TCP response, returning `Ok(())` on status `0` or an error with server message.
 pub async fn read_hy2_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
     let status = reader.read_u8().await?;
     let msg_len = usize::try_from(read_quic_varint(reader).await?)
@@ -230,7 +212,6 @@ pub async fn read_hy2_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Resu
     }
 }
 
-/// Decoded Hysteria 2 QUIC datagram UDP fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hy2UdpFragment {
     pub session_id: u32,
@@ -241,7 +222,6 @@ pub struct Hy2UdpFragment {
     pub payload: Bytes,
 }
 
-/// Fragments a Hysteria 2 UDP payload into one or more QUIC datagrams bounded by `max_datagram_len`.
 pub fn fragment_hy2_udp(
     session_id: u32,
     packet_id: u16,
@@ -277,7 +257,6 @@ pub fn fragment_hy2_udp(
     Ok(out)
 }
 
-/// Decodes a single Hysteria 2 QUIC datagram fragment.
 pub fn decode_hy2_udp_fragment(raw: &[u8]) -> Result<Hy2UdpFragment> {
     if raw.len() < 9 {
         return Err(ZurvanError::Protocol(
@@ -313,7 +292,6 @@ pub fn decode_hy2_udp_fragment(raw: &[u8]) -> Result<Hy2UdpFragment> {
 
 type ReassemblySlot = (u8, String, BTreeMap<u8, Bytes>);
 
-/// Bounded Hysteria 2 UDP fragment reassembler preventing OOM under packet loss or floods.
 #[derive(Debug)]
 pub struct Hy2UdpReassembler {
     max_in_flight: usize,
@@ -321,7 +299,6 @@ pub struct Hy2UdpReassembler {
 }
 
 impl Hy2UdpReassembler {
-    /// Creates a new bounded reassembler capped at `max_in_flight` partial packets.
     pub fn new(max_in_flight: usize) -> Self {
         Self {
             max_in_flight: max_in_flight.max(16),
@@ -329,8 +306,6 @@ impl Hy2UdpReassembler {
         }
     }
 
-    /// Feeds a decoded [`Hy2UdpFragment`], returning `(address, complete_payload)` once all
-    /// fragments have arrived.
     pub fn push(&self, frag: Hy2UdpFragment) -> Option<(String, Bytes)> {
         if frag.frag_count <= 1 {
             return Some((frag.address, frag.payload));
@@ -403,7 +378,6 @@ async fn read_quic_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64> {
     Ok(val)
 }
 
-/// Configuration for a live [`Hysteria2Outbound`] client over QUIC + Brutal CC.
 #[derive(Debug, Clone)]
 pub struct Hysteria2OutboundConfig {
     pub tag: String,
@@ -416,14 +390,12 @@ pub struct Hysteria2OutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-/// Live Hysteria 2 client outbound backed by `quinn` QUIC + Brutal congestion control.
 #[derive(Debug)]
 pub struct Hysteria2Outbound {
     config: Hysteria2OutboundConfig,
 }
 
 impl Hysteria2Outbound {
-    /// Construct a [`Hysteria2Outbound`].
     pub const fn new(config: Hysteria2OutboundConfig) -> Self {
         Self { config }
     }

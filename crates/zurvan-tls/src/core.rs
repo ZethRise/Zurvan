@@ -1,6 +1,3 @@
-//! Core TLS 1.3 stack powered by `rustls` + `aws-lc-rs` with default hybrid post-quantum
-//! `X25519MLKEM768`, SNI multi-cert hot reload, mTLS, and Encrypted Client Hello (ECH).
-
 use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::Path;
@@ -20,8 +17,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 use zurvan_common::{BoxFuture, BoxedStream, ProxyStream, Result, Transport, ZurvanError};
 
-/// Returns a `rustls` [`CryptoProvider`] backed by `aws-lc-rs` with hybrid post-quantum
-/// `X25519MLKEM768` prioritized first, followed by classical ECDHE groups.
 pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc::default_provider();
     provider.kx_groups = vec![
@@ -33,9 +28,6 @@ pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-/// Returns a `rustls` [`CryptoProvider`] using classical ECDHE groups (`X25519` primary)
-/// so the initial TLS 1.3 `ClientHello` fits inside a single TCP MSS packet (~260 bytes)
-/// and never triggers a server-side `HelloRetryRequest` for `X25519MLKEM768`.
 pub fn compact_crypto_provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc::default_provider();
     provider.kx_groups = vec![
@@ -46,7 +38,6 @@ pub fn compact_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-/// Parses a PEM certificate chain and private key into a `rustls` [`CertifiedKey`].
 pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>> {
     let mut cert_reader = BufReader::new(cert_pem);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
@@ -71,7 +62,6 @@ pub fn load_certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Ar
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
 
-/// Loads a [`CertifiedKey`] from disk paths.
 pub fn load_certified_key_from_files(
     cert_path: impl AsRef<Path>,
     key_path: impl AsRef<Path>,
@@ -81,7 +71,6 @@ pub fn load_certified_key_from_files(
     load_certified_key_from_pem(&cert_pem, &key_pem)
 }
 
-/// Generates a self-signed certificate + private key PEM pair for `sans` (testing & ephemeral certs).
 pub fn generate_self_signed_pem(sans: Vec<String>) -> Result<(Vec<u8>, Vec<u8>)> {
     let certified = rcgen::generate_simple_self_signed(sans)
         .map_err(|err| ZurvanError::Protocol(format!("rcgen failed: {err}")))?;
@@ -91,7 +80,6 @@ pub fn generate_self_signed_pem(sans: Vec<String>) -> Result<(Vec<u8>, Vec<u8>)>
     ))
 }
 
-/// Extracts an RFC 9460 `ECHConfigList` payload (SvcParamKey `5`) from parsed DNS HTTPS/SVCB params.
 pub fn extract_ech_config_from_svcb_params(params: &[(u16, &[u8])]) -> Option<Vec<u8>> {
     const SVC_PARAM_ECH: u16 = 5;
     params
@@ -107,14 +95,12 @@ struct CertTable {
     wildcards: HashMap<String, Arc<CertifiedKey>>,
 }
 
-/// Wait-free, hot-reloadable SNI certificate resolver powered by `arc-swap`.
 #[derive(Debug)]
 pub struct SniCertResolver {
     table: ArcSwap<CertTable>,
 }
 
 impl SniCertResolver {
-    /// Creates a new resolver with a `default_cert` and optional SNI-specific certificates.
     pub fn new(
         default_cert: Option<Arc<CertifiedKey>>,
         sni_certs: HashMap<String, Arc<CertifiedKey>>,
@@ -125,7 +111,6 @@ impl SniCertResolver {
         })
     }
 
-    /// Atomically swaps all server certificates with zero dropped connections (ACME hot reload).
     pub fn hot_reload(
         &self,
         default_cert: Option<Arc<CertifiedKey>>,
@@ -175,11 +160,10 @@ impl ResolvesServerCert for SniCertResolver {
     }
 }
 
-/// Server-side TLS 1.3 configuration.
 #[derive(Debug, Clone)]
 pub struct TlsServerOptions {
     pub alpn: Vec<Vec<u8>>,
-    /// Optional PEM root CAs enabling mutual TLS (mTLS) client certificate verification.
+
     pub client_ca_pem: Option<Vec<u8>>,
 }
 
@@ -192,7 +176,6 @@ impl Default for TlsServerOptions {
     }
 }
 
-/// Production TLS 1.3 server wrapper with `X25519MLKEM768`, SNI hot-reload, ALPN, and optional mTLS.
 pub struct TlsServer {
     acceptor: TlsAcceptor,
     resolver: Arc<SniCertResolver>,
@@ -205,7 +188,6 @@ impl std::fmt::Debug for TlsServer {
 }
 
 impl TlsServer {
-    /// Builds a [`TlsServer`] using `resolver` and `options`.
     pub fn new(resolver: Arc<SniCertResolver>, options: TlsServerOptions) -> Result<Self> {
         let builder = ServerConfig::builder_with_provider(pq_crypto_provider())
             .with_safe_default_protocol_versions()
@@ -233,30 +215,25 @@ impl TlsServer {
         })
     }
 
-    /// Returns the hot-reloadable [`SniCertResolver`].
     pub fn cert_resolver(&self) -> &Arc<SniCertResolver> {
         &self.resolver
     }
 
-    /// Performs the server-side TLS 1.3 handshake over `stream`.
     pub async fn accept<S: ProxyStream>(&self, stream: S) -> Result<TlsServerStream<S>> {
         let tls = self.acceptor.accept(stream).await?;
         Ok(TlsServerStream(tls))
     }
 }
 
-/// Client-side TLS 1.3 configuration supporting PQC `X25519MLKEM768`, custom roots, mTLS, and ECH.
 #[derive(Debug, Clone)]
 pub struct TlsClientOptions {
     pub alpn: Vec<Vec<u8>>,
     pub custom_ca_pem: Option<Vec<u8>>,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<Vec<u8>>,
-    /// Raw RFC 9460 `ECHConfigList` bytes (fetched from DNS HTTPS record or configured statically).
+
     pub ech_config_list: Option<Vec<u8>>,
-    /// When `true` (default), sends a hybrid `X25519MLKEM768` key share in the initial
-    /// `ClientHello`. Set `false` to prioritize compact single-packet `X25519` key shares
-    /// (avoiding 2-segment ClientHello splits on lossy or DPI-throttled links).
+
     pub prefer_pq_kx: bool,
 }
 
@@ -273,7 +250,6 @@ impl Default for TlsClientOptions {
     }
 }
 
-/// Production TLS 1.3 client wrapper implementing [`zurvan_common::Transport`].
 #[derive(Clone)]
 pub struct TlsClient {
     connector: TlsConnector,
@@ -286,7 +262,6 @@ impl std::fmt::Debug for TlsClient {
 }
 
 impl TlsClient {
-    /// Builds a [`TlsClient`] with hybrid post-quantum `X25519MLKEM768` and optional ECH/mTLS.
     pub fn new(options: TlsClientOptions) -> Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -342,7 +317,6 @@ impl TlsClient {
         })
     }
 
-    /// Performs the client-side TLS 1.3 handshake over `stream` for `server_name`.
     pub async fn connect<S: ProxyStream>(
         &self,
         stream: S,
@@ -372,12 +346,10 @@ impl Transport for TlsClient {
     }
 }
 
-/// [`ProxyStream`] adapter for `tokio_rustls::client::TlsStream`.
 #[derive(Debug)]
 pub struct TlsClientStream<S>(pub client::TlsStream<S>);
 
 impl<S> TlsClientStream<S> {
-    /// Returns the negotiated TLS key-exchange group (e.g., `NamedGroup::X25519MLKEM768`).
     pub fn negotiated_kx_group(&self) -> Option<rustls::NamedGroup> {
         self.0
             .get_ref()
@@ -386,7 +358,6 @@ impl<S> TlsClientStream<S> {
             .map(rustls::crypto::SupportedKxGroup::name)
     }
 
-    /// Returns the negotiated ALPN protocol bytes, if any.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.0.get_ref().1.alpn_protocol()
     }
@@ -422,12 +393,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsClientStream<S> {
 
 impl<S: ProxyStream> ProxyStream for TlsClientStream<S> {}
 
-/// [`ProxyStream`] adapter for `tokio_rustls::server::TlsStream`.
 #[derive(Debug)]
 pub struct TlsServerStream<S>(pub server::TlsStream<S>);
 
 impl<S> TlsServerStream<S> {
-    /// Returns the negotiated TLS key-exchange group.
     pub fn negotiated_kx_group(&self) -> Option<rustls::NamedGroup> {
         self.0
             .get_ref()
@@ -436,7 +405,6 @@ impl<S> TlsServerStream<S> {
             .map(rustls::crypto::SupportedKxGroup::name)
     }
 
-    /// Returns the client's SNI hostname, if provided.
     pub fn server_name(&self) -> Option<&str> {
         self.0.get_ref().1.server_name()
     }

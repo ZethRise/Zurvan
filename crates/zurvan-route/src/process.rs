@@ -1,12 +1,8 @@
-//! Platform socket-to-process attribution (Linux/Android `/proc`, Android `ConnectivityManager` hook,
-//! macOS `libproc`, and Windows IP Helper API).
-
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use zurvan_common::Network;
 
-/// Process identity attributed to a local socket connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -15,13 +11,10 @@ pub struct ProcessInfo {
     pub exe_path: Option<String>,
 }
 
-/// Optional platform callback for socket-to-process attribution (e.g. Android 10+
-/// `ConnectivityManager.getConnectionOwnerUid` + `PackageManager.getNameForUid`).
 pub type ProcessLookupHook = Arc<dyn Fn(SocketAddr, Network) -> Option<ProcessInfo> + Send + Sync>;
 
 static PROCESS_LOOKUP_HOOK: OnceLock<RwLock<Option<ProcessLookupHook>>> = OnceLock::new();
 
-/// Install or clear a custom process-attribution hook consulted before OS-native lookups.
 pub fn set_process_lookup_hook(hook: Option<ProcessLookupHook>) {
     let lock = PROCESS_LOOKUP_HOOK.get_or_init(|| RwLock::new(None));
     if let Ok(mut guard) = lock.write() {
@@ -29,10 +22,6 @@ pub fn set_process_lookup_hook(hook: Option<ProcessLookupHook>) {
     }
 }
 
-/// Resolves the owning local process (`pid`, `uid`, `name`) for `local_addr`.
-///
-/// Checks any registered [`ProcessLookupHook`] first (e.g. Android 10+ `ConnectivityManager`),
-/// then falls back to Linux/Android `/proc`, macOS `libproc`, or Windows IP Helper API.
 pub fn lookup_process_by_socket(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo> {
     if let Some(lock) = PROCESS_LOOKUP_HOOK.get()
         && let Ok(guard) = lock.read()
@@ -66,9 +55,6 @@ pub fn lookup_process_by_socket(local_addr: SocketAddr, network: Network) -> Opt
     }
 }
 
-/// Extract the executable basename from a path
-/// (e.g. `C:\Program Files\Google\Chrome\Application\chrome.exe` -> `chrome.exe`,
-/// `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` -> `Google Chrome`).
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn extract_exe_basename(exe_path: &str) -> String {
     exe_path
@@ -151,8 +137,7 @@ fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
             }
         }
     }
-    // Even when `/proc/<pid>/fd` is restricted (non-root Android or `hidepid=2` Linux),
-    // return the matched socket UID so `process_uid` routing rules still function.
+
     Some(ProcessInfo {
         pid: 0,
         uid,
@@ -223,7 +208,6 @@ fn lookup_tcp_v4_pid(local_ip: std::net::Ipv4Addr, local_port: u16) -> Option<u3
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     let buf = fetch_iphlp_table(|ptr, size| {
-        // SAFETY: `ptr` is null (size query) or points to a writable buffer of `*size` bytes.
         #[allow(unsafe_code)]
         unsafe {
             GetExtendedTcpTable(
@@ -250,7 +234,7 @@ fn lookup_tcp_v4_pid(local_ip: std::net::Ipv4Addr, local_port: u16) -> Option<u3
         if offset + row_size > buf.len() {
             break;
         }
-        // SAFETY: Bounds verified above; `read_unaligned` safely reads the packed C struct.
+
         #[allow(unsafe_code)]
         let row = unsafe {
             buf.as_ptr()
@@ -278,7 +262,6 @@ fn lookup_tcp_v6_pid(local_ip: std::net::Ipv6Addr, local_port: u16) -> Option<u3
     use windows_sys::Win32::Networking::WinSock::AF_INET6;
 
     let buf = fetch_iphlp_table(|ptr, size| {
-        // SAFETY: `ptr` is null (size query) or points to a writable buffer of `*size` bytes.
         #[allow(unsafe_code)]
         unsafe {
             GetExtendedTcpTable(
@@ -305,7 +288,7 @@ fn lookup_tcp_v6_pid(local_ip: std::net::Ipv6Addr, local_port: u16) -> Option<u3
         if offset + row_size > buf.len() {
             break;
         }
-        // SAFETY: Bounds verified above; `read_unaligned` safely reads the C struct.
+
         #[allow(unsafe_code)]
         let row = unsafe {
             buf.as_ptr()
@@ -333,7 +316,6 @@ fn lookup_udp_v4_pid(local_ip: std::net::Ipv4Addr, local_port: u16) -> Option<u3
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     let buf = fetch_iphlp_table(|ptr, size| {
-        // SAFETY: `ptr` is null (size query) or points to a writable buffer of `*size` bytes.
         #[allow(unsafe_code)]
         unsafe {
             GetExtendedUdpTable(ptr, size, 0, u32::from(AF_INET), UDP_TABLE_OWNER_PID, 0)
@@ -353,7 +335,7 @@ fn lookup_udp_v4_pid(local_ip: std::net::Ipv4Addr, local_port: u16) -> Option<u3
         if offset + row_size > buf.len() {
             break;
         }
-        // SAFETY: Bounds verified above; `read_unaligned` safely reads the C struct.
+
         #[allow(unsafe_code)]
         let row = unsafe {
             buf.as_ptr()
@@ -381,7 +363,6 @@ fn lookup_udp_v6_pid(local_ip: std::net::Ipv6Addr, local_port: u16) -> Option<u3
     use windows_sys::Win32::Networking::WinSock::AF_INET6;
 
     let buf = fetch_iphlp_table(|ptr, size| {
-        // SAFETY: `ptr` is null (size query) or points to a writable buffer of `*size` bytes.
         #[allow(unsafe_code)]
         unsafe {
             GetExtendedUdpTable(ptr, size, 0, u32::from(AF_INET6), UDP_TABLE_OWNER_PID, 0)
@@ -401,7 +382,7 @@ fn lookup_udp_v6_pid(local_ip: std::net::Ipv6Addr, local_port: u16) -> Option<u3
         if offset + row_size > buf.len() {
             break;
         }
-        // SAFETY: Bounds verified above; `read_unaligned` safely reads the C struct.
+
         #[allow(unsafe_code)]
         let row = unsafe {
             buf.as_ptr()
@@ -431,7 +412,7 @@ fn query_process_image_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
+
     #[allow(unsafe_code)]
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
@@ -440,7 +421,7 @@ fn query_process_image_path(pid: u32) -> Option<String> {
 
     let mut buf = [0_u16; 1024];
     let mut len = u32::try_from(buf.len()).unwrap_or(1024);
-    // SAFETY: `handle` is valid and `buf` has capacity `len` UTF-16 code units.
+
     #[allow(unsafe_code)]
     let ok = unsafe {
         let res = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len);
@@ -511,7 +492,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
         soi_snd: [u32; 6],
         soi_kind: i32,
         rfu_1: u32,
-        // Both `pri_in` (SOCKINFO_IN) and `pri_tcp.tcpsi_ini` (SOCKINFO_TCP) start at offset 0.
+
         insi: InSockInfoPrefix,
         _proto_tail: [u8; 528 - std::mem::size_of::<InSockInfoPrefix>()],
     }
@@ -523,8 +504,6 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
         psi: SocketInfo,
     }
 
-    // 1. Enumerate all active PIDs.
-    // SAFETY: Passing NULL queries required byte count for `proc_listallpids`.
     #[allow(unsafe_code)]
     let pid_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if pid_bytes <= 0 {
@@ -533,7 +512,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
     let pid_cap = (pid_bytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
     let mut pids = vec![0_i32; pid_cap];
     let pid_buf_bytes = i32::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).ok()?;
-    // SAFETY: `pids` has `pid_buf_bytes` writable bytes.
+
     #[allow(unsafe_code)]
     let pid_count =
         unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), pid_buf_bytes) };
@@ -556,8 +535,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
         if pid <= 0 {
             continue;
         }
-        // Query FD list size for this PID.
-        // SAFETY: Passing NULL queries required byte size for `PROC_PIDLISTFDS`.
+
         #[allow(unsafe_code)]
         let fds_bytes =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
@@ -573,7 +551,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
             fd_cap
         ];
         let fds_buf_bytes = i32::try_from(fds.len() * fd_info_size).unwrap_or(i32::MAX);
-        // SAFETY: `fds` has `fds_buf_bytes` writable bytes.
+
         #[allow(unsafe_code)]
         let filled = unsafe {
             libc::proc_pidinfo(
@@ -593,7 +571,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
             if fd_entry.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
                 continue;
             }
-            // SAFETY: Zero-initialized POD `SocketFdInfo` filled by `proc_pidfdinfo`.
+
             #[allow(unsafe_code)]
             let (rc, sinfo) = unsafe {
                 let mut info: SocketFdInfo = std::mem::zeroed();
@@ -658,7 +636,6 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
 
 #[cfg(target_os = "macos")]
 fn macos_pid_uid(pid: libc::pid_t) -> u32 {
-    // SAFETY: Zero-initialized `proc_bsdinfo` filled by `proc_pidinfo(PROC_PIDTBSDINFO)`.
     #[allow(unsafe_code)]
     unsafe {
         let mut bsd: libc::proc_bsdinfo = std::mem::zeroed();
@@ -677,7 +654,7 @@ fn macos_pid_uid(pid: libc::pid_t) -> u32 {
 #[cfg(target_os = "macos")]
 fn macos_build_process_info(pid: u32, uid: u32) -> ProcessInfo {
     let mut path_buf = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: `path_buf` has `PROC_PIDPATHINFO_MAXSIZE` writable bytes.
+
     #[allow(unsafe_code)]
     let len = unsafe {
         libc::proc_pidpath(

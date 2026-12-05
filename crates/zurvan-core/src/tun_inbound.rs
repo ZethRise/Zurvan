@@ -1,6 +1,3 @@
-//! Live TUN inbound bridging a [`TunDevice`] (Linux `/dev/net/tun` or virtual channel TUN)
-//! through [`TunNetStack`] into Zurvan's [`SessionHandler`], with automatic RAII route rollback.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +13,6 @@ use zurvan_tun::{
     RouteGuard, TunConfig, TunDevice, TunNetStack, TunRouteConfig, TunStackConfig, TunUdpSession,
 };
 
-/// Adapter exposing a [`TunUdpSession`] as a [`PacketConn`].
 struct TunUdpPacketConn {
     peer: SocketAddr,
     target: Address,
@@ -65,7 +61,6 @@ impl PacketConn for TunUdpPacketConn {
     }
 }
 
-/// Live TUN inbound listener implementing [`Inbound`].
 pub struct TunInbound {
     tag: String,
     tun_cfg: TunConfig,
@@ -86,7 +81,6 @@ impl std::fmt::Debug for TunInbound {
 }
 
 impl TunInbound {
-    /// Create a new TUN inbound backed by the OS TUN device and automatic route management.
     pub fn new(
         tag: String,
         tun_cfg: TunConfig,
@@ -117,7 +111,7 @@ impl Inbound for TunInbound {
                 let mut route_cfg = self.route_cfg.clone();
                 route_cfg.interface = device.name().to_owned();
 
-                let _route_guard: Option<RouteGuard> = if route_cfg.auto_route {
+                let route_guard: Option<RouteGuard> = if route_cfg.auto_route {
                     info!(
                         tag = %self.tag,
                         interface = %route_cfg.interface,
@@ -138,7 +132,7 @@ impl Inbound for TunInbound {
                     cancel,
                 )
                 .await;
-                // `_route_guard` drops here, rolling back all routes cleanly.
+                drop(route_guard);
                 res
             }
             #[cfg(target_os = "windows")]
@@ -154,7 +148,7 @@ impl Inbound for TunInbound {
                     route_cfg.egress_if_index = zurvan_net::default_outbound_if_index();
                 }
 
-                let _route_guard: Option<RouteGuard> = if route_cfg.auto_route {
+                let route_guard: Option<RouteGuard> = if route_cfg.auto_route {
                     info!(
                         tag = %self.tag,
                         interface = %route_cfg.interface,
@@ -175,8 +169,7 @@ impl Inbound for TunInbound {
                     cancel,
                 )
                 .await;
-                // `_route_guard` drops here first (deleting routes & clearing DNS),
-                // then `device` drops (stopping reader thread & closing Wintun adapter).
+                drop(route_guard);
                 res
             }
             #[cfg(target_os = "macos")]
@@ -196,7 +189,7 @@ impl Inbound for TunInbound {
                     route_cfg.macos_service = crate::sysproxy::detect_macos_active_service().ok();
                 }
 
-                let _route_guard: Option<RouteGuard> = if route_cfg.auto_route {
+                let route_guard: Option<RouteGuard> = if route_cfg.auto_route {
                     info!(
                         tag = %self.tag,
                         interface = %route_cfg.interface,
@@ -217,8 +210,7 @@ impl Inbound for TunInbound {
                     cancel,
                 )
                 .await;
-                // `_route_guard` drops here first (deleting routes & restoring DNS),
-                // then `device` drops (closing the `utun` fd).
+                drop(route_guard);
                 res
             }
             #[cfg(target_os = "android")]
@@ -237,7 +229,7 @@ impl Inbound for TunInbound {
                     raw_fd,
                     self.tun_cfg.mtu,
                 )?;
-                // Android VpnService.Builder manages system routes & DNS natively; no root `ip` commands needed.
+
                 run_tun_device_loop(
                     &self.tag,
                     Arc::new(device),
@@ -264,10 +256,6 @@ impl Inbound for TunInbound {
     }
 }
 
-/// Run the L3→L4 packet pump + TCP/UDP session dispatcher over any [`TunDevice`].
-///
-/// Works identically on a live [`zurvan_tun::LinuxTunDevice`] and an in-memory
-/// [`zurvan_tun::ChannelTunDevice`] for deterministic end-to-end testing.
 pub async fn run_tun_device_loop<D: TunDevice + 'static>(
     tag: &str,
     device: Arc<D>,

@@ -1,19 +1,15 @@
-//! Concurrent `moka` DNS cache with per-record TTL, negative caching, and stale-while-revalidate.
-
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use moka::future::Cache;
 
-/// Cache lookup key (`(normalized_domain, server_tag)`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsCacheKey {
     pub domain: String,
     pub server_tag: String,
 }
 
-/// Cached DNS response entry with explicit fresh expiry and stale-while-revalidate window.
 #[derive(Debug, Clone)]
 pub struct DnsCacheEntry {
     pub ips: Vec<IpAddr>,
@@ -22,18 +18,15 @@ pub struct DnsCacheEntry {
     pub stale_until: Instant,
 }
 
-/// Lookup outcome from [`DnsCache`].
 #[derive(Debug, Clone)]
 pub enum CacheLookup {
-    /// Entry is fresh and can be returned immediately.
     Fresh(DnsCacheEntry),
-    /// Entry is stale but still within the stale-while-revalidate window.
+
     Stale(DnsCacheEntry),
-    /// Cache miss (or expired past stale window).
+
     Miss,
 }
 
-/// Configuration for [`DnsCache`].
 #[derive(Debug, Clone, Copy)]
 pub struct DnsCacheConfig {
     pub max_capacity: u64,
@@ -55,7 +48,6 @@ impl Default for DnsCacheConfig {
     }
 }
 
-/// Telemetry counters for [`DnsCache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DnsCacheStats {
     pub hits: u64,
@@ -63,7 +55,6 @@ pub struct DnsCacheStats {
     pub misses: u64,
 }
 
-/// Concurrent TinyLFU DNS cache powered by `moka`.
 pub struct DnsCache {
     config: DnsCacheConfig,
     inner: Cache<DnsCacheKey, DnsCacheEntry>,
@@ -82,7 +73,6 @@ impl std::fmt::Debug for DnsCache {
 }
 
 impl DnsCache {
-    /// Creates a new [`DnsCache`].
     pub fn new(config: DnsCacheConfig) -> Self {
         let inner = Cache::builder()
             .max_capacity(config.max_capacity)
@@ -97,7 +87,6 @@ impl DnsCache {
         }
     }
 
-    /// Looks up `(domain, server_tag)` respecting fresh and stale-while-revalidate windows.
     pub async fn get(&self, key: &DnsCacheKey) -> CacheLookup {
         let Some(entry) = self.inner.get(key).await else {
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -116,7 +105,6 @@ impl DnsCache {
         }
     }
 
-    /// Inserts a positive DNS answer with record TTL clamped to `[min_ttl, max_ttl]`.
     pub async fn insert_positive(&self, key: DnsCacheKey, ips: Vec<IpAddr>, raw_ttl: Duration) {
         let ttl = raw_ttl.clamp(self.config.min_ttl, self.config.max_ttl);
         let now = Instant::now();
@@ -129,7 +117,6 @@ impl DnsCache {
         self.inner.insert(key, entry).await;
     }
 
-    /// Inserts a negative (NXDOMAIN / NODATA) cache entry.
     pub async fn insert_negative(&self, key: DnsCacheKey) {
         let now = Instant::now();
         let entry = DnsCacheEntry {
@@ -141,7 +128,6 @@ impl DnsCache {
         self.inner.insert(key, entry).await;
     }
 
-    /// Returns a relaxed snapshot of cache hit/stale/miss counters.
     pub fn stats(&self) -> DnsCacheStats {
         DnsCacheStats {
             hits: self.hits.load(Ordering::Relaxed),

@@ -1,8 +1,3 @@
-# Cross-compilation matrix for static musl and OpenWrt embedded targets.
-# Usage:
-#   cross build --release --target aarch64-unknown-linux-musl -p zurvan-cli --no-default-features --features lite
-#   cross build --profile embedded --target armv7-unknown-linux-musleabihf -p zurvan-cli --no-default-features --features lite
-
 [build.env]
 passthrough = [
     "RUSTFLAGS",

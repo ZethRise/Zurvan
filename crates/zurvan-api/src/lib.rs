@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-//! Control Plane API (Management + Clash-compatible REST/WebSocket) and Prometheus `/metrics`.
 
 pub mod clash;
 pub mod management;
@@ -45,7 +44,6 @@ mod tests {
             Some("secret-token".to_owned()),
         );
 
-        // Unauthorized request is rejected.
         let server = ApiServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&cp))
             .await
             .unwrap();
@@ -57,7 +55,6 @@ mod tests {
             http_request(addr, "GET /connections HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
 
-        // Dynamic user add + traffic recording + resettable billing stats.
         let add_body = r#"{"id":"alice","inbound_tag":"vless-in","credential":"uuid-1"}"#;
         let add_req = format!(
             "POST /api/v1/users HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Length: {}\r\n\r\n{add_body}",
@@ -74,12 +71,11 @@ mod tests {
         .await;
         assert!(stats_resp.contains("1024"));
         assert!(stats_resp.contains("4096"));
-        // Second query after reset=true returns 0.
+
         let stats_after = cp.query_user_stats(false);
         assert_eq!(stats_after[0].bytes_up, 0);
         assert_eq!(stats_after[0].bytes_down, 0);
 
-        // Prometheus /metrics export includes offload + histogram metrics.
         let prom = http_request(
             addr,
             "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\n\r\n",
@@ -88,7 +84,6 @@ mod tests {
         assert!(prom.contains("zurvan_offload_splice_total 7"));
         assert!(prom.contains("zurvan_handshake_duration_ms_bucket{le=\"25\"} 1"));
 
-        // Live WebSocket /ws/traffic feed streams JSON frames.
         let ws_url = format!("ws://{addr}/ws/traffic");
         let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
         let frame = ws.next().await.unwrap().unwrap();

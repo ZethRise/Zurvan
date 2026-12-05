@@ -1,4 +1,3 @@
-//! Verifies zero heap allocations on the steady-state `copy_bidirectional_pooled` relay path.
 #![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -40,7 +39,6 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-/// Deterministic zero-allocation synthetic stream for measuring pure relay overhead.
 struct SyntheticStream {
     remaining_read: usize,
     written: usize,
@@ -98,7 +96,6 @@ impl ProxyStream for SyntheticStream {}
 async fn steady_state_pooled_relay_performs_zero_heap_allocations() {
     const BYTES_PER_DIR: usize = 4 * 1024 * 1024;
 
-    // Prime the thread-local pool with 2 slabs per class (one for each direction).
     for class in SizeClass::ALL {
         let a = PooledBuf::acquire(class);
         let b = PooledBuf::acquire(class);
@@ -106,7 +103,6 @@ async fn steady_state_pooled_relay_performs_zero_heap_allocations() {
         drop(b);
     }
 
-    // Run one warm-up relay so Tokio's timer wheel internal slots are initialized.
     {
         let mut a = SyntheticStream::new(16 * 1024);
         let mut b = SyntheticStream::new(16 * 1024);
@@ -118,7 +114,6 @@ async fn steady_state_pooled_relay_performs_zero_heap_allocations() {
                 .unwrap();
     }
 
-    // Now measure heap allocations across a full 4 MiB bidirectional transfer (~128+ loop iterations).
     let mut a = SyntheticStream::new(BYTES_PER_DIR);
     let mut b = SyntheticStream::new(BYTES_PER_DIR);
     let counters = TrafficCounters::new();

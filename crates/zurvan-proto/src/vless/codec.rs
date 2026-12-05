@@ -1,5 +1,3 @@
-//! VLESS v0 wire codec, Protobuf addons, and O(1) multi-user UUID registry.
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -8,10 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 use zurvan_common::{Address, Host, Result, TrafficCounters, ZurvanError};
 
-/// VLESS protocol version 0.
 pub const VLESS_VERSION: u8 = 0x00;
 
-/// VLESS command byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VlessCommand {
@@ -21,7 +17,6 @@ pub enum VlessCommand {
 }
 
 impl VlessCommand {
-    /// Decodes a wire command byte.
     pub fn from_byte(b: u8) -> Result<Self> {
         match b {
             0x01 => Ok(Self::Tcp),
@@ -34,7 +29,6 @@ impl VlessCommand {
     }
 }
 
-/// VLESS Protobuf `Addons` message (`field 1: string Flow`, `field 2: bytes Seed`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VlessAddons {
     pub flow: String,
@@ -42,23 +36,21 @@ pub struct VlessAddons {
 }
 
 impl VlessAddons {
-    /// Encodes `Addons` into compact wire Protobuf bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.flow.is_empty() {
-            out.push(0x0A); // field 1, wire type 2 (length-delimited)
+            out.push(0x0A);
             encode_varint(self.flow.len() as u64, &mut out);
             out.extend_from_slice(self.flow.as_bytes());
         }
         if !self.seed.is_empty() {
-            out.push(0x12); // field 2, wire type 2
+            out.push(0x12);
             encode_varint(self.seed.len() as u64, &mut out);
             out.extend_from_slice(&self.seed);
         }
         out
     }
 
-    /// Decodes wire Protobuf `Addons` bytes.
     pub fn decode(data: &[u8]) -> Result<Self> {
         let mut addons = Self::default();
         let mut pos = 0_usize;
@@ -97,7 +89,6 @@ impl VlessAddons {
     }
 }
 
-/// Decoded VLESS v0 request header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VlessRequest {
     pub uuid: [u8; 16],
@@ -106,13 +97,11 @@ pub struct VlessRequest {
     pub destination: Option<Address>,
 }
 
-/// Decoded VLESS v0 response header.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VlessResponse {
     pub addons: VlessAddons,
 }
 
-/// Encodes a VLESS v0 request header into a contiguous byte vector.
 pub fn encode_vless_request(req: &VlessRequest) -> Result<Vec<u8>> {
     let addons_bytes = req.addons.encode();
     let addons_len = u8::try_from(addons_bytes.len())
@@ -153,7 +142,6 @@ pub fn encode_vless_request(req: &VlessRequest) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Encodes and writes a VLESS v0 request header to `writer`.
 pub async fn write_vless_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     req: &VlessRequest,
@@ -163,9 +151,8 @@ pub async fn write_vless_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads and decodes a VLESS v0 request header from `reader`.
 pub async fn read_vless_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VlessRequest> {
-    let mut head = [0_u8; 18]; // ver (1) + uuid (16) + addons_len (1)
+    let mut head = [0_u8; 18];
     reader.read_exact(&mut head).await?;
     if head[0] != VLESS_VERSION {
         return Err(ZurvanError::Protocol(format!(
@@ -227,7 +214,6 @@ pub async fn read_vless_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<
     })
 }
 
-/// Writes a VLESS v0 response header (`version + addons_len + addons`).
 pub async fn write_vless_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     resp: &VlessResponse,
@@ -243,7 +229,6 @@ pub async fn write_vless_response<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads a VLESS v0 response header.
 pub async fn read_vless_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VlessResponse> {
     let mut head = [0_u8; 2];
     reader.read_exact(&mut head).await?;
@@ -264,7 +249,6 @@ pub async fn read_vless_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result
     Ok(VlessResponse { addons })
 }
 
-/// Registered VLESS user entry with per-user atomic traffic counters.
 #[derive(Debug, Clone)]
 pub struct VlessUserEntry {
     pub name: Arc<str>,
@@ -273,19 +257,16 @@ pub struct VlessUserEntry {
     pub counters: Arc<TrafficCounters>,
 }
 
-/// O(1) multi-user VLESS UUID lookup table.
 #[derive(Debug, Default)]
 pub struct VlessUserTable {
     users: HashMap<[u8; 16], VlessUserEntry>,
 }
 
 impl VlessUserTable {
-    /// Creates an empty user table.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a user from a UUID string.
     pub fn insert_uuid_str(
         &mut self,
         name: impl Into<Arc<str>>,
@@ -307,18 +288,15 @@ impl VlessUserTable {
         Ok(bytes)
     }
 
-    /// O(1) lookup of a user by 16-byte raw UUID.
     #[inline]
     pub fn get(&self, uuid: &[u8; 16]) -> Option<&VlessUserEntry> {
         self.users.get(uuid)
     }
 
-    /// Number of registered users.
     pub fn len(&self) -> usize {
         self.users.len()
     }
 
-    /// Returns `true` if no users are registered.
     pub fn is_empty(&self) -> bool {
         self.users.is_empty()
     }

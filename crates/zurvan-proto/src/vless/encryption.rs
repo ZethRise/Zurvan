@@ -1,7 +1,3 @@
-//! VLESS Native Post-Quantum Encryption (`mlkem768x25519plus`):
-//! Hybrid X25519 + NIST FIPS 203 ML-KEM-768 handshake, `native`/`xorpub`/`random` wire appearance
-//! modes, 0-RTT/1-RTT replay protection, length padding, and AEAD stream framing.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -19,20 +15,17 @@ use zurvan_crypto::{
 const MAX_FRAME_PLAINTEXT: usize = 16 * 1024;
 const MLKEM768_CT_LEN: usize = 1088;
 
-/// Wire appearance mode for `mlkem768x25519plus` handshakes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WireAppearance {
-    /// Raw TLS 1.3-like record framing.
     #[default]
     Native,
-    /// XOR-masks public keys & ciphertexts with a BLAKE3-derived keystream to defeat DPI regexes.
+
     XorPub,
-    /// Masks headers and lengths into uniform random bytes (Shadowsocks-like wire image).
+
     Random,
 }
 
 impl WireAppearance {
-    /// Parses a mode name from config (`native`, `xorpub`, `random`).
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "native" => Some(Self::Native),
@@ -43,7 +36,6 @@ impl WireAppearance {
     }
 }
 
-/// Server-side `mlkem768x25519plus` key material and policy.
 #[derive(Debug)]
 pub struct VlessEncryptionServer {
     x25519: X25519Keypair,
@@ -53,7 +45,6 @@ pub struct VlessEncryptionServer {
 }
 
 impl VlessEncryptionServer {
-    /// Generates a new hybrid X25519 + ML-KEM-768 server identity.
     pub fn generate(appearance: WireAppearance) -> Self {
         Self {
             x25519: X25519Keypair::generate(),
@@ -63,7 +54,6 @@ impl VlessEncryptionServer {
         }
     }
 
-    /// Exports the server's public bundle (`32B X25519 pub || 1184B ML-KEM-768 ek`) for clients.
     pub fn public_bundle(&self) -> VlessEncryptionClientConfig {
         VlessEncryptionClientConfig {
             server_x25519_pub: *self.x25519.public_bytes(),
@@ -73,9 +63,7 @@ impl VlessEncryptionServer {
         }
     }
 
-    /// Completes the server-side `mlkem768x25519plus` handshake and returns an encrypted stream.
     pub async fn accept<S: ProxyStream>(&self, mut stream: S) -> Result<VlessEncryptedStream<S>> {
-        // Read handshake header: [salt(16)][client_x25519_pub(32)][mlkem_ct(1088)][pad_len(2)][pad]
         let mut salt = [0_u8; 16];
         stream.read_exact(&mut salt).await?;
         if !self.replay_filter.check_and_insert(&salt) {
@@ -123,7 +111,6 @@ impl VlessEncryptionServer {
     }
 }
 
-/// Client-side `mlkem768x25519plus` configuration.
 #[derive(Debug, Clone)]
 pub struct VlessEncryptionClientConfig {
     pub server_x25519_pub: [u8; 32],
@@ -133,7 +120,6 @@ pub struct VlessEncryptionClientConfig {
 }
 
 impl VlessEncryptionClientConfig {
-    /// Performs the 0-RTT client-side `mlkem768x25519plus` handshake and returns an encrypted stream.
     pub async fn connect<S: ProxyStream>(&self, mut stream: S) -> Result<VlessEncryptedStream<S>> {
         let mut salt = [0_u8; 16];
         rand::thread_rng().fill_bytes(&mut salt);
@@ -175,7 +161,6 @@ impl VlessEncryptionClientConfig {
     }
 }
 
-/// Authenticated AEAD record-framed bidirectional stream for VLESS native encryption.
 #[derive(Debug)]
 pub struct VlessEncryptedStream<S> {
     inner: S,
@@ -183,14 +168,14 @@ pub struct VlessEncryptedStream<S> {
     rx_cipher: AeadCipher,
     tx_nonce: u64,
     rx_nonce: u64,
-    // Read state
+
     rx_len_buf: [u8; 2],
     rx_len_pos: usize,
     rx_frame: Vec<u8>,
     rx_frame_target: usize,
     rx_plain: Vec<u8>,
     rx_plain_pos: usize,
-    // Write state
+
     tx_wire: Vec<u8>,
     tx_wire_pos: usize,
 }
@@ -235,7 +220,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessEncryptedStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            // Read 2-byte frame length
             while this.rx_len_pos < 2 {
                 let mut rbuf = ReadBuf::new(&mut this.rx_len_buf[this.rx_len_pos..]);
                 match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
@@ -245,7 +229,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessEncryptedStream<S> {
                         let n = rbuf.filled().len();
                         if n == 0 {
                             if this.rx_len_pos == 0 {
-                                return Poll::Ready(Ok(())); // Clean EOF
+                                return Poll::Ready(Ok(()));
                             }
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -313,7 +297,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // Drain pending ciphertext first.
+
         while this.tx_wire_pos < this.tx_wire.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.tx_wire[this.tx_wire_pos..]) {
                 Poll::Pending => return Poll::Pending,
@@ -349,7 +333,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
         this.tx_wire.extend_from_slice(&len_bytes);
         this.tx_wire.extend_from_slice(&sealed);
 
-        // Best-effort immediate write of sealed frame.
         while this.tx_wire_pos < this.tx_wire.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.tx_wire[this.tx_wire_pos..]) {
                 Poll::Pending => break,

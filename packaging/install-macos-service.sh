@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Install, manage, or remove Zurvan as a macOS launchd LaunchDaemon.
-# Usage: sudo ./install-macos-service.sh [install|uninstall|start|stop|status]
 
 set -euo pipefail
 
