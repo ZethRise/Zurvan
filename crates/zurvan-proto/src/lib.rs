@@ -20,9 +20,9 @@ pub use anytls::{
 };
 pub use hysteria2::{
     HY2_AUTH_STATUS_OK, HY2_TCP_REQUEST_TYPE, Hy2UdpFragment, Hy2UdpReassembler,
-    Hysteria2Masquerade, PortHopper, SalamanderObfuscator, decode_hy2_udp_fragment,
-    fragment_hy2_udp, read_hy2_tcp_request, read_hy2_tcp_response, verify_hy2_auth,
-    write_hy2_tcp_request, write_hy2_tcp_response,
+    Hysteria2Masquerade, Hysteria2Outbound, Hysteria2OutboundConfig, PortHopper,
+    SalamanderObfuscator, decode_hy2_udp_fragment, fragment_hy2_udp, read_hy2_tcp_request,
+    read_hy2_tcp_response, verify_hy2_auth, write_hy2_tcp_request, write_hy2_tcp_response,
 };
 pub use inbound::{
     AuthStore, HttpInbound, MixedInbound, OutboundDispatcher, PrefixedStream, SessionHandler,
@@ -40,21 +40,21 @@ pub use ss2022::{
     Ss2022Cipher, Ss2022Codec, Ss2022IdentityTable, decode_psk, derive_session_subkey,
 };
 pub use trojan::{
-    TrojanAcceptOutcome, TrojanCommand, TrojanOutbound, TrojanOutboundConfig, TrojanRequest,
-    TrojanServer, trojan_password_hash, write_trojan_request,
+    TrojanAcceptOutcome, TrojanCommand, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,
+    TrojanRequest, TrojanServer, trojan_password_hash, write_trojan_request,
 };
 pub use tuic::{
-    TUIC_V5_VERSION, TuicCommand, TuicPacket, TuicUdpAssocTable, TuicUdpRelayMode,
-    decode_tuic_connect, decode_tuic_packet, derive_tuic_exporter_token, encode_tuic_auth,
-    encode_tuic_connect, encode_tuic_dissociate, encode_tuic_heartbeat, encode_tuic_packet,
-    verify_tuic_auth,
+    TUIC_V5_VERSION, TuicCommand, TuicOutbound, TuicOutboundConfig, TuicPacket, TuicUdpAssocTable,
+    TuicUdpRelayMode, decode_tuic_connect, decode_tuic_packet, derive_tuic_exporter_token,
+    encode_tuic_auth, encode_tuic_connect, encode_tuic_dissociate, encode_tuic_heartbeat,
+    encode_tuic_packet, verify_tuic_auth,
 };
 pub use vless::{
     FLOW_XTLS_RPRX_VISION, VisionStream, VlessAddons, VlessClientStream, VlessCommand,
-    VlessEncryptedStream, VlessEncryptionClientConfig, VlessEncryptionServer, VlessOutbound,
-    VlessOutboundConfig, VlessRequest, VlessResponse, VlessSecurity, VlessTransport,
-    VlessUserTable, WireAppearance, read_vless_request, read_vless_response,
-    validate_vision_transport, write_vless_request, write_vless_response,
+    VlessEncryptedStream, VlessEncryptionClientConfig, VlessEncryptionServer, VlessInbound,
+    VlessOutbound, VlessOutboundConfig, VlessRequest, VlessResponse, VlessSecurity,
+    VlessServerSecurity, VlessTransport, VlessUserTable, WireAppearance, read_vless_request,
+    read_vless_response, validate_vision_transport, write_vless_request, write_vless_response,
 };
 pub use wireguard::{
     AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_COOKIE_REPLY, WG_TYPE_HANDSHAKE_INIT,

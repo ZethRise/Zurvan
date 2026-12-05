@@ -402,3 +402,114 @@ async fn read_quic_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64> {
     }
     Ok(val)
 }
+
+/// Configuration for a live [`Hysteria2Outbound`] client over QUIC + Brutal CC.
+#[derive(Debug, Clone)]
+pub struct Hysteria2OutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub password: String,
+    pub server_name: String,
+    pub up_mbps: Option<u64>,
+    pub down_mbps: Option<u64>,
+    pub connect_timeout: std::time::Duration,
+}
+
+/// Live Hysteria 2 client outbound backed by `quinn` QUIC + Brutal congestion control.
+#[derive(Debug)]
+pub struct Hysteria2Outbound {
+    config: Hysteria2OutboundConfig,
+}
+
+impl Hysteria2Outbound {
+    /// Construct a [`Hysteria2Outbound`].
+    pub const fn new(config: Hysteria2OutboundConfig) -> Self {
+        Self { config }
+    }
+
+    async fn dial_tcp_inner(
+        &self,
+        meta: &zurvan_common::SessionMeta,
+    ) -> Result<zurvan_common::BoxedStream> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use zurvan_transport::{
+            QuicBiStream, QuicCongestionControl, QuicOptions, bind_quic_client,
+        };
+
+        let remote_addr =
+            tokio::net::lookup_host((self.config.server.as_str(), self.config.server_port))
+                .await?
+                .next()
+                .ok_or_else(|| {
+                    ZurvanError::InvalidAddress(format!(
+                        "failed to resolve Hysteria2 server '{}:{}'",
+                        self.config.server, self.config.server_port
+                    ))
+                })?;
+
+        let cc = if let Some(mbps) = self.config.up_mbps {
+            QuicCongestionControl::Brutal {
+                target_bps: mbps.saturating_mul(125_000),
+            }
+        } else {
+            QuicCongestionControl::Bbr
+        };
+        let quic_opts = QuicOptions {
+            congestion: cc,
+            alpn: vec![b"h3".to_vec()],
+            ..QuicOptions::default()
+        };
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let endpoint = bind_quic_client(bind_addr, None, &quic_opts)?;
+        let sni = if self.config.server_name.is_empty() {
+            self.config.server.as_str()
+        } else {
+            self.config.server_name.as_str()
+        };
+
+        let connecting = endpoint
+            .connect(remote_addr, sni)
+            .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 QUIC connect: {e}")))?;
+        let conn = tokio::time::timeout(self.config.connect_timeout, connecting)
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "hysteria2 quic handshake",
+                duration: self.config.connect_timeout,
+            })?
+            .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 QUIC handshake: {e}")))?;
+
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 open_bi: {e}")))?;
+        let mut bi = QuicBiStream::new(send, recv);
+        write_hy2_tcp_request(&mut bi, &meta.destination.to_string(), 16).await?;
+        read_hy2_tcp_response(&mut bi).await?;
+        Ok(Box::new(bi))
+    }
+}
+
+impl zurvan_common::Outbound for Hysteria2Outbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
+        Box::pin(async move { self.dial_tcp_inner(meta).await })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        _meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
+        Box::pin(async move {
+            Err(ZurvanError::Other(
+                "Hysteria2 UDP datagram outbound requires session table wiring".to_owned(),
+            ))
+        })
+    }
+}

@@ -324,3 +324,133 @@ fn decode_tuic_addr(buf: &[u8]) -> Result<(Address, usize)> {
     let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
     Ok((Address { host, port }, pos + 2))
 }
+
+/// Configuration for a live [`TuicOutbound`] client over QUIC (TUIC v5).
+#[derive(Debug, Clone)]
+pub struct TuicOutboundConfig {
+    pub tag: String,
+    pub server: String,
+    pub server_port: u16,
+    pub uuid: [u8; 16],
+    pub password: String,
+    pub server_name: String,
+    pub congestion_control: Option<String>,
+    pub connect_timeout: std::time::Duration,
+}
+
+/// Live TUIC v5 client outbound over `quinn` QUIC with TLS-exporter token auth.
+#[derive(Debug)]
+pub struct TuicOutbound {
+    config: TuicOutboundConfig,
+}
+
+impl TuicOutbound {
+    /// Construct a [`TuicOutbound`].
+    pub const fn new(config: TuicOutboundConfig) -> Self {
+        Self { config }
+    }
+
+    async fn dial_tcp_inner(
+        &self,
+        meta: &zurvan_common::SessionMeta,
+    ) -> Result<zurvan_common::BoxedStream> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use zurvan_transport::{
+            QuicBiStream, QuicCongestionControl, QuicOptions, bind_quic_client,
+        };
+
+        let remote_addr =
+            tokio::net::lookup_host((self.config.server.as_str(), self.config.server_port))
+                .await?
+                .next()
+                .ok_or_else(|| {
+                    ZurvanError::InvalidAddress(format!(
+                        "failed to resolve TUIC server '{}:{}'",
+                        self.config.server, self.config.server_port
+                    ))
+                })?;
+
+        let cc = match self
+            .config
+            .congestion_control
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("cubic") => QuicCongestionControl::Cubic,
+            _ => QuicCongestionControl::Bbr,
+        };
+        let quic_opts = QuicOptions {
+            congestion: cc,
+            alpn: vec![b"h3".to_vec()],
+            ..QuicOptions::default()
+        };
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let endpoint = bind_quic_client(bind_addr, None, &quic_opts)?;
+        let sni = if self.config.server_name.is_empty() {
+            self.config.server.as_str()
+        } else {
+            self.config.server_name.as_str()
+        };
+
+        let connecting = endpoint
+            .connect(remote_addr, sni)
+            .map_err(|e| ZurvanError::Protocol(format!("TUIC QUIC connect: {e}")))?;
+        let conn = tokio::time::timeout(self.config.connect_timeout, connecting)
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "tuic quic handshake",
+                duration: self.config.connect_timeout,
+            })?
+            .map_err(|e| ZurvanError::Protocol(format!("TUIC QUIC handshake: {e}")))?;
+
+        // Send TUIC v5 Authenticate command on a unidirectional stream
+        let token =
+            derive_tuic_exporter_token(&conn, &self.config.uuid, self.config.password.as_bytes())?;
+        let auth_frame = encode_tuic_auth(&self.config.uuid, &token);
+        let mut auth_uni = conn
+            .open_uni()
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("TUIC open_uni auth: {e}")))?;
+        auth_uni
+            .write_all(&auth_frame)
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("TUIC write auth: {e}")))?;
+        let _ = auth_uni.finish();
+
+        // Open bidirectional stream for TCP Connect
+        let (mut send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("TUIC open_bi connect: {e}")))?;
+        let connect_hdr = encode_tuic_connect(&meta.destination)?;
+        send.write_all(&connect_hdr)
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("TUIC write connect: {e}")))?;
+        Ok(Box::new(QuicBiStream::new(send, recv)))
+    }
+}
+
+impl zurvan_common::Outbound for TuicOutbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
+        Box::pin(async move { self.dial_tcp_inner(meta).await })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        _meta: &'a zurvan_common::SessionMeta,
+    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
+        Box::pin(async move {
+            Err(ZurvanError::Other(
+                "TUIC UDP outbound requires association table wiring".to_owned(),
+            ))
+        })
+    }
+}

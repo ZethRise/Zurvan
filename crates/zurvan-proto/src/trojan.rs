@@ -323,7 +323,9 @@ impl TrojanOutbound {
         meta: &zurvan_common::SessionMeta,
     ) -> Result<zurvan_common::BoxedStream> {
         use crate::vless::{VlessSecurity, VlessTransport};
-        use zurvan_transport::{HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect};
+        use zurvan_transport::{
+            GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect,
+        };
 
         let tcp = tokio::time::timeout(
             self.config.connect_timeout,
@@ -377,6 +379,10 @@ impl TrojanOutbound {
                 };
                 Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
             }
+            VlessTransport::Grpc { service_name, host } => {
+                let h = host.as_deref().unwrap_or(&self.config.server);
+                Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
+            }
         };
 
         write_trojan_request(
@@ -410,6 +416,96 @@ impl zurvan_common::Outbound for TrojanOutbound {
             Err(ZurvanError::Other(
                 "Trojan UDP associate outbound is not yet enabled".to_owned(),
             ))
+        })
+    }
+}
+
+/// Live Trojan server inbound listener (TLS 1.3 or plaintext + transparent HTTP fallback).
+pub struct TrojanInbound {
+    tag: String,
+    listen: SocketAddr,
+    server: std::sync::Arc<TrojanServer>,
+    tls: Option<std::sync::Arc<zurvan_tls::TlsServer>>,
+    handler: std::sync::Arc<dyn crate::inbound::SessionHandler>,
+}
+
+impl std::fmt::Debug for TrojanInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanInbound")
+            .field("tag", &self.tag)
+            .field("listen", &self.listen)
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrojanInbound {
+    /// Create a new Trojan server inbound listener.
+    pub fn new(
+        tag: impl Into<String>,
+        listen: SocketAddr,
+        server: TrojanServer,
+        tls: Option<std::sync::Arc<zurvan_tls::TlsServer>>,
+        handler: std::sync::Arc<dyn crate::inbound::SessionHandler>,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            listen,
+            server: std::sync::Arc::new(server),
+            tls,
+            handler,
+        }
+    }
+}
+
+impl zurvan_common::Inbound for TrojanInbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn start(&self, cancel: CancellationToken) -> zurvan_common::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let listener =
+                zurvan_net::TcpListenerFactory::new(zurvan_net::TcpListenerOptions::default())
+                    .bind_tokio(self.listen)?;
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let (tcp, peer) = res?;
+                        let _ = tcp.set_nodelay(true);
+                        let tag = self.tag.clone();
+                        let server = std::sync::Arc::clone(&self.server);
+                        let tls = self.tls.clone();
+                        let handler = std::sync::Arc::clone(&self.handler);
+                        let conn_cancel = cancel.child_token();
+
+                        tokio::spawn(async move {
+                            let stream: zurvan_common::BoxedStream = if let Some(t) = tls {
+                                match t.accept(tcp).await {
+                                    Ok(s) => Box::new(s),
+                                    Err(_) => return,
+                                }
+                            } else {
+                                Box::new(tcp)
+                            };
+                            if let Ok(TrojanAcceptOutcome::Authorized(req, s)) =
+                                server.handle_connection(stream, conn_cancel.clone()).await
+                            {
+                                let meta = zurvan_common::SessionMeta::new(
+                                    zurvan_common::Network::Tcp,
+                                    peer,
+                                    req.destination,
+                                    tag,
+                                )
+                                .with_user(req.user);
+                                let _ = handler.handle_tcp(meta, s, conn_cancel).await;
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
         })
     }
 }

@@ -20,9 +20,11 @@ use zurvan_config::{
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
     AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound, DirectOutbound,
-    DirectOutboundConfig, HttpInbound, MixedInbound, SessionHandler, ShadowsocksOutbound,
-    ShadowsocksOutboundConfig, Socks5Inbound, TrojanOutbound, TrojanOutboundConfig, VlessOutbound,
-    VlessOutboundConfig, VlessSecurity, VlessTransport,
+    DirectOutboundConfig, HttpInbound, Hysteria2Outbound, Hysteria2OutboundConfig, MixedInbound,
+    SessionHandler, ShadowsocksOutbound, ShadowsocksOutboundConfig, Socks5Inbound, TrojanInbound,
+    TrojanOutbound, TrojanOutboundConfig, TrojanServer, TuicOutbound, TuicOutboundConfig,
+    VlessInbound, VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessServerSecurity,
+    VlessTransport, VlessUserTable,
 };
 use zurvan_route::{RouteContext, Router, RuleSpec};
 
@@ -444,6 +446,39 @@ fn spawn_live_inbound(
             }
             Arc::new(HttpInbound::new(tag.clone(), bind_addr, auth, handler))
         }
+        InboundSettings::Vless { users, .. } => {
+            let mut table = VlessUserTable::new();
+            for u in users {
+                table.insert_uuid_str(
+                    u.name.clone().unwrap_or_else(|| u.uuid.expose().to_owned()),
+                    u.uuid.expose(),
+                    u.flow.clone(),
+                )?;
+            }
+            Arc::new(VlessInbound::new(
+                tag.clone(),
+                bind_addr,
+                table,
+                VlessServerSecurity::None,
+                handler,
+            ))
+        }
+        InboundSettings::Trojan { users, .. } => {
+            let mut srv = TrojanServer::new(None);
+            for u in users {
+                srv.add_user(
+                    u.name.clone().unwrap_or_else(|| "trojan-user".to_owned()),
+                    u.password.expose(),
+                );
+            }
+            Arc::new(TrojanInbound::new(
+                tag.clone(),
+                bind_addr,
+                srv,
+                None,
+                handler,
+            ))
+        }
         other => {
             return Err(ZurvanError::Other(format!(
                 "inbound '{}' ({other:?}) live listener wiring is not yet enabled",
@@ -534,6 +569,12 @@ fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
                             host: host.clone(),
                         }
                     }
+                    Some(TransportConfig::Grpc { service_name }) => VlessTransport::Grpc {
+                        service_name: service_name
+                            .clone()
+                            .unwrap_or_else(|| "GunService".to_owned()),
+                        host: None,
+                    },
                     _ => VlessTransport::Raw,
                 };
                 let vless_ob = VlessOutbound::new(VlessOutboundConfig {
@@ -599,6 +640,12 @@ fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
                             host: host.clone(),
                         }
                     }
+                    Some(TransportConfig::Grpc { service_name }) => VlessTransport::Grpc {
+                        service_name: service_name
+                            .clone()
+                            .unwrap_or_else(|| "GunService".to_owned()),
+                        host: None,
+                    },
                     _ => VlessTransport::Raw,
                 };
                 Arc::new(TrojanOutbound::new(TrojanOutboundConfig {
@@ -641,6 +688,52 @@ fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
                 alpn: tls.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
                 connect_timeout: Duration::from_secs(10),
             })?),
+            OutboundSettings::Hysteria2 {
+                server,
+                server_port,
+                password,
+                up_mbps,
+                down_mbps,
+                tls,
+                ..
+            } => Arc::new(Hysteria2Outbound::new(Hysteria2OutboundConfig {
+                tag: ob.tag.clone(),
+                server: server.clone(),
+                server_port: *server_port,
+                password: password.expose().to_owned(),
+                server_name: tls
+                    .as_ref()
+                    .and_then(|t| t.server_name.clone())
+                    .unwrap_or_else(|| server.clone()),
+                up_mbps: *up_mbps,
+                down_mbps: *down_mbps,
+                connect_timeout: Duration::from_secs(10),
+            })),
+            OutboundSettings::Tuic {
+                server,
+                server_port,
+                uuid,
+                password,
+                congestion_control,
+                tls,
+            } => {
+                let parsed_uuid = uuid::Uuid::parse_str(uuid.expose()).map_err(|e| {
+                    ZurvanError::Other(format!("invalid TUIC UUID in '{}': {e}", ob.tag))
+                })?;
+                Arc::new(TuicOutbound::new(TuicOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    uuid: *parsed_uuid.as_bytes(),
+                    password: password.expose().to_owned(),
+                    server_name: tls
+                        .as_ref()
+                        .and_then(|t| t.server_name.clone())
+                        .unwrap_or_else(|| server.clone()),
+                    congestion_control: congestion_control.clone(),
+                    connect_timeout: Duration::from_secs(10),
+                }))
+            }
             _ => continue,
         };
         mgr.register(built, ob.detour.clone());

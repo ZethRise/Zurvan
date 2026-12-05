@@ -309,13 +309,49 @@ fn cmd_run(
     rt.block_on(async move {
         let tracker =
             zurvan_common::ConnectionTracker::new(zurvan_common::TrackerConfig::default());
-        let engine = match zurvan_core::ZurvanEngine::start(cfg.clone(), tracker, true).await {
-            Ok(e) => e,
+        let engine = match zurvan_core::ZurvanEngine::start(
+            cfg.clone(),
+            std::sync::Arc::clone(&tracker),
+            true,
+        )
+        .await
+        {
+            Ok(e) => std::sync::Arc::new(e),
             Err(err) => {
                 eprintln!("error: failed to start Zurvan engine: {err}");
                 return ExitCode::FAILURE;
             }
         };
+
+        #[cfg(feature = "full")]
+        let api_cancel = tokio_util::sync::CancellationToken::new();
+        #[cfg(feature = "full")]
+        if let Some(api_cfg) = &cfg.api
+            && let Some(listen_str) = api_cfg
+                .rest_listen
+                .as_deref()
+                .or(api_cfg.metrics_listen.as_deref())
+        {
+            match listen_str.parse::<std::net::SocketAddr>() {
+                Ok(addr) => {
+                    let metrics = std::sync::Arc::new(zurvan_api::MetricsRegistry::new());
+                    let cp = zurvan_api::ControlPlane::new(
+                        std::sync::Arc::clone(&tracker),
+                        metrics,
+                        Some(std::sync::Arc::clone(&engine)),
+                        api_cfg.secret.as_ref().map(|s| s.expose().to_owned()),
+                    );
+                    match zurvan_api::ApiServer::bind(addr, cp).await {
+                        Ok(srv) => {
+                            println!("Control Plane / Clash / Metrics API listening on {addr}");
+                            tokio::spawn(srv.serve(api_cancel.clone()));
+                        }
+                        Err(err) => eprintln!("warning: failed to bind API on {addr}: {err}"),
+                    }
+                }
+                Err(err) => eprintln!("warning: invalid api listen address '{listen_str}': {err}"),
+            }
+        }
 
         for ib in &cfg.inbounds {
             println!(
@@ -350,6 +386,8 @@ fn cmd_run(
                     }
                 }
                 Ok(zurvan_core::SignalEvent::Shutdown) | Err(_) => {
+                    #[cfg(feature = "full")]
+                    api_cancel.cancel();
                     let remaining = engine.shutdown(std::time::Duration::from_secs(5)).await;
                     println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
                     return ExitCode::SUCCESS;

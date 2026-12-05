@@ -18,7 +18,7 @@ use zurvan_tls::{
     BrowserProfile, RealityClient, RealityClientConfig, TlsClient, TlsClientOptions,
     parse_short_id_hex,
 };
-use zurvan_transport::{HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect};
+use zurvan_transport::{GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect};
 
 use crate::vless::codec::{VlessAddons, VlessCommand, VlessRequest, write_vless_request};
 use crate::vless::vision::VisionStream;
@@ -43,8 +43,18 @@ pub enum VlessSecurity {
 #[derive(Debug, Clone)]
 pub enum VlessTransport {
     Raw,
-    Ws { path: String, host: Option<String> },
-    HttpUpgrade { path: String, host: Option<String> },
+    Ws {
+        path: String,
+        host: Option<String>,
+    },
+    HttpUpgrade {
+        path: String,
+        host: Option<String>,
+    },
+    Grpc {
+        service_name: String,
+        host: Option<String>,
+    },
 }
 
 /// Configuration for [`VlessOutbound`].
@@ -187,6 +197,10 @@ impl VlessOutbound {
                     ..HttpUpgradeConfig::default()
                 };
                 Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
+            }
+            VlessTransport::Grpc { service_name, host } => {
+                let h = host.as_deref().unwrap_or(&self.config.server);
+                Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
             }
         };
 

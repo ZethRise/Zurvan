@@ -12,7 +12,7 @@
   <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.0-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.0"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024-000000?style=for-the-badge&logo=rust" alt="Rust Edition 2024"></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/unsafe-forbid%20(core)-00b894?style=for-the-badge" alt="Memory Safe"></a>
-  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/relay-3.41%20GiB%2Fs-0984e3?style=for-the-badge" alt="3.41 GiB/s Relay"></a>
+  <a href="benchmarks/README.md"><img src="https://img.shields.io/badge/relay-6.43%20GiB%2Fs-0984e3?style=for-the-badge" alt="6.43 GiB/s Relay"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-6c5ce7?style=for-the-badge" alt="MIT / Apache-2.0 License"></a>
 </p>
 
@@ -131,12 +131,12 @@ Recorded Criterion baselines on Linux `x86_64` (see [benchmarks/README.md](bench
 
 | Workload | Measured | Notes |
 | --- | --- | --- |
-| Slab buffer acquire/release (`4 KiB`) | **34.1 ns** | Thread-local bounded pool |
-| Duplex pooled relay (`4 MiB`) | **3.41 GiB/s** | **0 heap allocations** in steady state |
-| TLS ClientHello SNI sniff | **35.3 ns** | Handles fragmented records |
-| QUIC v1 Initial decrypt + SNI | **1.19 µs** | Full RFC 9001 header/payload protection |
-| `.zrs` mmap 50k IP lookup | **19.3 ns** | Zero-copy `rkyv` + `bytecheck` |
-| Full router 50k `.zrs` lookup | **63.6 ns** | Sub-microsecond policy evaluation |
+| Slab buffer acquire/release (`4 KiB` / `64 KiB`) | **24.3 ns / 20.1 ns** | Thread-local bounded pool |
+| Duplex pooled relay (`4 MiB`) | **6.43 GiB/s (~55.2 Gbps)** | **0 heap allocations** in steady state |
+| TLS ClientHello SNI sniff | **36.4 ns** | Handles fragmented records |
+| QUIC v1 Initial decrypt + SNI | **1.18 µs** | Full RFC 9001 header/payload protection |
+| `.zrs` mmap 50k IP lookup | **19.4 ns** | Zero-copy `rkyv` + `bytecheck` |
+| Full router 50k `.zrs` lookup | **60.0 ns** | Sub-microsecond policy evaluation |
 | 50,000 abrupt session cancels | **0 leaks** | Exact `0` active gauges & user buckets |
 
 ## Migration from Xray-core & sing-box

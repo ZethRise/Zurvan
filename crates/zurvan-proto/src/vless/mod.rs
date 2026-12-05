@@ -3,6 +3,7 @@
 
 pub mod codec;
 pub mod encryption;
+pub mod inbound;
 pub mod outbound;
 pub mod vision;
 pub mod xray_enc;
@@ -14,6 +15,7 @@ pub use codec::{
 pub use encryption::{
     VlessEncryptedStream, VlessEncryptionClientConfig, VlessEncryptionServer, WireAppearance,
 };
+pub use inbound::{VlessInbound, VlessServerSecurity};
 pub use outbound::{
     VlessClientStream, VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessTransport,
 };
