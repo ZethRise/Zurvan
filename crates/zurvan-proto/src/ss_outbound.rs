@@ -303,10 +303,95 @@ impl Outbound for ShadowsocksOutbound {
 
     fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move {
-            Err(ZurvanError::Other(
-                "Shadowsocks UDP outbound is not yet enabled in this handler".to_owned(),
-            ))
+            let addrs = zurvan_net::resolve_host_cached(
+                &self.config.server,
+                self.config.server_port,
+                self.config.connect_timeout,
+            )
+            .await?;
+            let server_addr = addrs[0];
+            let bind_addr = if server_addr.is_ipv6() {
+                std::net::SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+            };
+            let sock = zurvan_net::UdpSocketFactory::new(zurvan_net::UdpSocketOptions {
+                fwmark: zurvan_net::default_outbound_fwmark(),
+                ..zurvan_net::UdpSocketOptions::default()
+            })
+            .bind_tokio(bind_addr)?;
+            sock.connect(server_addr).await?;
+            Ok(Box::new(ShadowsocksUdpPacketConn {
+                socket: sock,
+                method: self.method,
+                master_key: self.master_key.clone(),
+            }) as BoxedPacketConn)
         })
+    }
+}
+
+struct ShadowsocksUdpPacketConn {
+    socket: tokio::net::UdpSocket,
+    method: ShadowsocksMethod,
+    master_key: Vec<u8>,
+}
+
+impl zurvan_common::PacketConn for ShadowsocksUdpPacketConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut raw = vec![0_u8; 65_535];
+            let n = self.socket.recv(&mut raw).await?;
+            let salt_len = self.method.key_len();
+            if n <= salt_len + 16 {
+                return Err(ZurvanError::Protocol(
+                    "truncated Shadowsocks UDP datagram".to_owned(),
+                ));
+            }
+            let salt = &raw[..salt_len];
+            let subkey = if let Some(c2022) = self.method.as_ss2022() {
+                derive_session_subkey(c2022, &self.master_key, salt)
+            } else {
+                derive_classic_subkey(&self.master_key, salt, salt_len)?
+            };
+            let cipher = AeadCipher::new(self.method.aead_alg(), &subkey)?;
+            let mut plain = raw[salt_len..n].to_vec();
+            cipher.decrypt_in_place(&[0_u8; 12], &[], &mut plain)?;
+            let (addr, hdr_len) = decode_ss_address(&plain)?;
+            let payload = &plain[hdr_len..];
+            let copy_len = payload.len().min(buf.len());
+            buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+            Ok((copy_len, addr))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let salt_len = self.method.key_len();
+            let mut salt = vec![0_u8; salt_len];
+            rand::rngs::OsRng.fill_bytes(&mut salt);
+            let subkey = if let Some(c2022) = self.method.as_ss2022() {
+                derive_session_subkey(c2022, &self.master_key, &salt)
+            } else {
+                derive_classic_subkey(&self.master_key, &salt, salt_len)?
+            };
+            let cipher = AeadCipher::new(self.method.aead_alg(), &subkey)?;
+            let mut plain = encode_ss_address(target)?;
+            plain.extend_from_slice(buf);
+            cipher.encrypt_in_place(&[0_u8; 12], &[], &mut plain)?;
+            let mut wire = Vec::with_capacity(salt_len + plain.len());
+            wire.extend_from_slice(&salt);
+            wire.extend_from_slice(&plain);
+            self.socket.send(&wire).await?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        self.socket.local_addr().map_err(ZurvanError::Io)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 }
 

@@ -9,7 +9,7 @@ pub mod secret;
 pub mod share_uri;
 pub mod validate;
 
-pub use compat::{CompatSource, ConversionResult, convert_compat_json};
+pub use compat::{CompatSource, ConversionResult, convert_clash_yaml, convert_compat_json};
 pub use error::{ConfigError, ValidationIssue};
 pub use loader::{ConfigFormat, load_from_file, load_from_str, parse_from_str};
 pub use schema::*;

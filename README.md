@@ -143,6 +143,8 @@ Measured on the same Linux `x86_64` host (SOCKS5 → Direct loopback, 7-run medi
 | **Single-stream throughput (512 MiB)** | **7,992.7 MiB/s** | 451.1 MiB/s (17.7× slower) | 7,342.3 MiB/s |
 | **8-stream concurrent throughput (1 GiB)** | **20,957.5 MiB/s** | 895.1 MiB/s (23.4× slower) | 19,401.2 MiB/s |
 | **100 concurrent conns (64 KiB echo, 7-run med)** | **19.19 ms** | 23.05 ms | 21.26 ms |
+| **Encrypted SS-2022 AES-256-GCM (single-stream)** | 1,348.0 MiB/s | 223.6 MiB/s (6.0× slower) | **1,861.0 MiB/s** |
+| **Encrypted SS-2022 AES-256-GCM (4-stream)** | 3,598.8 MiB/s | 443.7 MiB/s (8.1× slower) | **4,168.6 MiB/s** |
 
 > *Test environment: Linux `x86_64`, 12 CPU cores, 16 GB DDR5 RAM (`sing-box` tested with its standard full-feature release build). Absolute numbers will vary depending on CPU, memory, OS, and workload (e.g., encrypted vs. direct forwarding), though the relative footprint, startup, and concurrency advantages carry across hardware.*
 

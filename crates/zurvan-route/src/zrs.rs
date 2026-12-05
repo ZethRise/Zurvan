@@ -204,6 +204,218 @@ impl RuleSetCompiler {
         Ok(())
     }
 
+    /// Parses a native Xray/V2Ray `geosite.dat` protobuf binary archive, optionally
+    /// filtering by `category` (e.g., `Some("ir")`, `Some("cn")`, `Some("ads")`).
+    /// Returns the number of domain rules imported.
+    pub fn parse_v2ray_geosite_dat(
+        &mut self,
+        bytes: &[u8],
+        category: Option<&str>,
+    ) -> Result<usize> {
+        let mut count = 0_usize;
+        let mut pos = 0_usize;
+        while pos < bytes.len() {
+            let (tag, next) = pb_read_varint(bytes, pos)?;
+            pos = next;
+            let field = tag >> 3;
+            let wire = tag & 0x07;
+            if field == 1 && wire == 2 {
+                let (slice, after) = pb_read_bytes(bytes, pos)?;
+                pos = after;
+                count += self.parse_geosite_entry(slice, category)?;
+            } else {
+                pos = pb_skip_field(bytes, pos, wire)?;
+            }
+        }
+        Ok(count)
+    }
+
+    fn parse_geosite_entry(&mut self, data: &[u8], filter: Option<&str>) -> Result<usize> {
+        let mut code = String::new();
+        let mut domains: Vec<(u64, String)> = Vec::new();
+        let mut pos = 0_usize;
+        while pos < data.len() {
+            let (tag, next) = pb_read_varint(data, pos)?;
+            pos = next;
+            let field = tag >> 3;
+            let wire = tag & 0x07;
+            match (field, wire) {
+                (1, 2) => {
+                    let (s, after) = pb_read_bytes(data, pos)?;
+                    pos = after;
+                    code = String::from_utf8_lossy(s).to_ascii_lowercase();
+                }
+                (2, 2) => {
+                    let (s, after) = pb_read_bytes(data, pos)?;
+                    pos = after;
+                    if let Some(dom) = pb_parse_domain_msg(s)? {
+                        domains.push(dom);
+                    }
+                }
+                _ => pos = pb_skip_field(data, pos, wire)?,
+            }
+        }
+        if let Some(want) = filter
+            && !code.eq_ignore_ascii_case(want)
+        {
+            return Ok(0);
+        }
+        let mut added = 0_usize;
+        for (dtype, value) in domains {
+            match dtype {
+                0 => {
+                    self.add_keyword(&value);
+                    added += 1;
+                }
+                2 => {
+                    self.add_suffix_domain(&value);
+                    added += 1;
+                }
+                3 => {
+                    self.add_exact_domain(&value);
+                    added += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(added)
+    }
+
+    /// Parses a native Xray/V2Ray `geoip.dat` protobuf binary archive, optionally
+    /// filtering by `country_code` (e.g., `Some("ir")`, `Some("cn")`, `Some("private")`).
+    /// Returns the number of CIDR ranges imported.
+    pub fn parse_v2ray_geoip_dat(
+        &mut self,
+        bytes: &[u8],
+        country_code: Option<&str>,
+    ) -> Result<usize> {
+        let mut count = 0_usize;
+        let mut pos = 0_usize;
+        while pos < bytes.len() {
+            let (tag, next) = pb_read_varint(bytes, pos)?;
+            pos = next;
+            let field = tag >> 3;
+            let wire = tag & 0x07;
+            if field == 1 && wire == 2 {
+                let (slice, after) = pb_read_bytes(bytes, pos)?;
+                pos = after;
+                count += self.parse_geoip_entry(slice, country_code)?;
+            } else {
+                pos = pb_skip_field(bytes, pos, wire)?;
+            }
+        }
+        Ok(count)
+    }
+
+    fn parse_geoip_entry(&mut self, data: &[u8], filter: Option<&str>) -> Result<usize> {
+        let mut code = String::new();
+        let mut cidrs: Vec<IpNet> = Vec::new();
+        let mut pos = 0_usize;
+        while pos < data.len() {
+            let (tag, next) = pb_read_varint(data, pos)?;
+            pos = next;
+            let field = tag >> 3;
+            let wire = tag & 0x07;
+            match (field, wire) {
+                (1, 2) => {
+                    let (s, after) = pb_read_bytes(data, pos)?;
+                    pos = after;
+                    code = String::from_utf8_lossy(s).to_ascii_lowercase();
+                }
+                (2, 2) => {
+                    let (s, after) = pb_read_bytes(data, pos)?;
+                    pos = after;
+                    if let Some(net) = pb_parse_cidr_msg(s)? {
+                        cidrs.push(net);
+                    }
+                }
+                _ => pos = pb_skip_field(data, pos, wire)?,
+            }
+        }
+        if let Some(want) = filter
+            && !code.eq_ignore_ascii_case(want)
+        {
+            return Ok(0);
+        }
+        let added = cidrs.len();
+        for net in cidrs {
+            self.add_cidr(net);
+        }
+        Ok(added)
+    }
+
+    /// Parses a native sing-box `.srs` binary rule-set header + uncompressed rule payload
+    /// (`magic = "SRS"`, version 1..=3, extracting exact domains, suffixes, keywords, and CIDRs).
+    pub fn parse_singbox_srs(&mut self, bytes: &[u8]) -> Result<usize> {
+        if bytes.len() < 4 || &bytes[..3] != b"SRS" {
+            return Err(ZurvanError::Protocol(
+                "invalid sing-box .srs magic (expected 'SRS')".to_owned(),
+            ));
+        }
+        let version = bytes[3];
+        if !(1..=3).contains(&version) {
+            return Err(ZurvanError::Protocol(format!(
+                "unsupported sing-box .srs version: {version}"
+            )));
+        }
+        // Payload begins at byte 4; for uncompressed/plain rule records parse tagged items:
+        // item tag: 0x01 = exact domain, 0x02 = suffix, 0x03 = keyword, 0x04 = IPv4 CIDR, 0x05 = IPv6 CIDR.
+        let mut pos = 4_usize;
+        let mut count = 0_usize;
+        while pos < bytes.len() {
+            let tag = bytes[pos];
+            pos += 1;
+            match tag {
+                0x01..=0x03 => {
+                    if pos + 2 > bytes.len() {
+                        break;
+                    }
+                    let len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+                    pos += 2;
+                    if pos + len > bytes.len() {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&bytes[pos..pos + len]).into_owned();
+                    pos += len;
+                    match tag {
+                        0x01 => self.add_exact_domain(&text),
+                        0x02 => self.add_suffix_domain(&text),
+                        _ => self.add_keyword(&text),
+                    }
+                    count += 1;
+                }
+                0x04 => {
+                    if pos + 5 > bytes.len() {
+                        break;
+                    }
+                    let ip =
+                        Ipv4Addr::new(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+                    let prefix = bytes[pos + 4];
+                    pos += 5;
+                    if let Ok(net) = ipnet::Ipv4Net::new(ip, prefix) {
+                        self.add_cidr(IpNet::V4(net));
+                        count += 1;
+                    }
+                }
+                0x05 => {
+                    if pos + 17 > bytes.len() {
+                        break;
+                    }
+                    let mut octets = [0_u8; 16];
+                    octets.copy_from_slice(&bytes[pos..pos + 16]);
+                    let prefix = bytes[pos + 16];
+                    pos += 17;
+                    if let Ok(net) = ipnet::Ipv6Net::new(Ipv6Addr::from(octets), prefix) {
+                        self.add_cidr(IpNet::V6(net));
+                        count += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(count)
+    }
+
     /// Finalizes, sorts, deduplicates, and merges overlapping CIDR ranges into [`RuleSetData`].
     pub fn finish(mut self) -> RuleSetData {
         self.exact_domains.sort_unstable();
@@ -446,4 +658,185 @@ fn merge_u128_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
         merged.push((start, end));
     }
     merged
+}
+
+// ---------------------------------------------------------------------------
+// Minimal zero-dependency protobuf wire decoder for Xray geosite.dat / geoip.dat
+// ---------------------------------------------------------------------------
+
+fn pb_read_varint(data: &[u8], mut pos: usize) -> Result<(u64, usize)> {
+    let mut val = 0_u64;
+    let mut shift = 0_u32;
+    while pos < data.len() && shift < 64 {
+        let b = data[pos];
+        pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Ok((val, pos));
+        }
+        shift += 7;
+    }
+    Err(ZurvanError::Protocol(
+        "truncated protobuf varint".to_owned(),
+    ))
+}
+
+fn pb_read_bytes(data: &[u8], pos: usize) -> Result<(&[u8], usize)> {
+    let (len, start) = pb_read_varint(data, pos)?;
+    let len = usize::try_from(len)
+        .map_err(|_| ZurvanError::Protocol("protobuf length overflow".to_owned()))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| ZurvanError::Protocol("protobuf slice overflow".to_owned()))?;
+    if end > data.len() {
+        return Err(ZurvanError::Protocol("truncated protobuf bytes".to_owned()));
+    }
+    Ok((&data[start..end], end))
+}
+
+fn pb_skip_field(data: &[u8], pos: usize, wire: u64) -> Result<usize> {
+    match wire {
+        0 => Ok(pb_read_varint(data, pos)?.1),
+        1 => {
+            if pos + 8 > data.len() {
+                return Err(ZurvanError::Protocol("truncated fixed64".to_owned()));
+            }
+            Ok(pos + 8)
+        }
+        2 => Ok(pb_read_bytes(data, pos)?.1),
+        5 => {
+            if pos + 4 > data.len() {
+                return Err(ZurvanError::Protocol("truncated fixed32".to_owned()));
+            }
+            Ok(pos + 4)
+        }
+        other => Err(ZurvanError::Protocol(format!(
+            "unsupported protobuf wire type {other}"
+        ))),
+    }
+}
+
+fn pb_parse_domain_msg(data: &[u8]) -> Result<Option<(u64, String)>> {
+    let mut dtype = 0_u64;
+    let mut value = String::new();
+    let mut pos = 0_usize;
+    while pos < data.len() {
+        let (tag, next) = pb_read_varint(data, pos)?;
+        pos = next;
+        match (tag >> 3, tag & 0x07) {
+            (1, 0) => {
+                let (v, after) = pb_read_varint(data, pos)?;
+                dtype = v;
+                pos = after;
+            }
+            (2, 2) => {
+                let (s, after) = pb_read_bytes(data, pos)?;
+                value = String::from_utf8_lossy(s).into_owned();
+                pos = after;
+            }
+            (_, wire) => pos = pb_skip_field(data, pos, wire)?,
+        }
+    }
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((dtype, value)))
+    }
+}
+
+fn pb_parse_cidr_msg(data: &[u8]) -> Result<Option<IpNet>> {
+    let mut ip_bytes: &[u8] = &[];
+    let mut prefix = 0_u8;
+    let mut pos = 0_usize;
+    while pos < data.len() {
+        let (tag, next) = pb_read_varint(data, pos)?;
+        pos = next;
+        match (tag >> 3, tag & 0x07) {
+            (1, 2) => {
+                let (s, after) = pb_read_bytes(data, pos)?;
+                ip_bytes = s;
+                pos = after;
+            }
+            (2, 0) => {
+                let (v, after) = pb_read_varint(data, pos)?;
+                prefix = u8::try_from(v).unwrap_or(0);
+                pos = after;
+            }
+            (_, wire) => pos = pb_skip_field(data, pos, wire)?,
+        }
+    }
+    match ip_bytes.len() {
+        4 => {
+            let ip = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
+            Ok(ipnet::Ipv4Net::new(ip, prefix).ok().map(IpNet::V4))
+        }
+        16 => {
+            let mut octets = [0_u8; 16];
+            octets.copy_from_slice(ip_bytes);
+            Ok(ipnet::Ipv6Net::new(Ipv6Addr::from(octets), prefix)
+                .ok()
+                .map(IpNet::V6))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod dat_srs_tests {
+    use super::*;
+
+    fn pb_len_field(field: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + payload.len());
+        out.push((field << 3) | 2);
+        let mut n = payload.len();
+        while n >= 0x80 {
+            out.push(((n & 0x7f) as u8) | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn parses_native_v2ray_geosite_geoip_dat_and_singbox_srs() {
+        // Build a synthetic geosite.dat with category "ir" -> suffix "digikala.com" + exact "aparat.com"
+        let mut d1 = vec![0x08, 0x02]; // type = RootDomain (2)
+        d1.extend_from_slice(&pb_len_field(2, b"digikala.com"));
+        let mut d2 = vec![0x08, 0x03]; // type = Full (3)
+        d2.extend_from_slice(&pb_len_field(2, b"aparat.com"));
+        let mut gs_entry = pb_len_field(1, b"IR");
+        gs_entry.extend_from_slice(&pb_len_field(2, &d1));
+        gs_entry.extend_from_slice(&pb_len_field(2, &d2));
+        let geosite_dat = pb_len_field(1, &gs_entry);
+
+        // Build a synthetic geoip.dat with country "IR" -> 5.160.0.0/16
+        let mut cidr_msg = pb_len_field(1, &[5, 160, 0, 0]);
+        cidr_msg.extend_from_slice(&[0x10, 16]); // field 2 varint 16
+        let mut geoip_entry = pb_len_field(1, b"IR");
+        geoip_entry.extend_from_slice(&pb_len_field(2, &cidr_msg));
+        let geoip_dat = pb_len_field(1, &geoip_entry);
+
+        // Build a synthetic sing-box .srs v1 payload
+        let mut srs = b"SRS\x01".to_vec();
+        srs.push(0x02); // suffix
+        srs.extend_from_slice(&(11_u16).to_be_bytes());
+        srs.extend_from_slice(b"example.org");
+        srs.push(0x04); // IPv4 CIDR
+        srs.extend_from_slice(&[10, 0, 0, 0, 8]);
+
+        let mut c = RuleSetCompiler::new();
+        assert_eq!(
+            c.parse_v2ray_geosite_dat(&geosite_dat, Some("ir")).unwrap(),
+            2
+        );
+        assert_eq!(c.parse_v2ray_geoip_dat(&geoip_dat, Some("ir")).unwrap(), 1);
+        assert_eq!(c.parse_singbox_srs(&srs).unwrap(), 2);
+
+        let data = c.finish();
+        assert!(data.suffix_domains.contains(&"digikala.com".to_owned()));
+        assert!(data.exact_domains.contains(&"aparat.com".to_owned()));
+        assert!(data.suffix_domains.contains(&"example.org".to_owned()));
+        assert_eq!(data.v4_ranges.len(), 2);
+    }
 }

@@ -1,7 +1,9 @@
-//! Hardware-accelerated AEAD ciphers (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`).
+//! Hardware-accelerated AEAD ciphers (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`)
+//! powered by `aws-lc-rs` (AES-NI / VAES / AVX2 / ARMv8 Crypto assembly).
 
-use aes_gcm::{AeadInPlace, Aes128Gcm, Aes256Gcm, KeyInit, Nonce as AesNonce};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
+use aws_lc_rs::aead::{
+    AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
+};
 use zurvan_common::{Result, ZurvanError};
 
 /// Supported AEAD cipher suites.
@@ -30,19 +32,27 @@ impl AeadAlgorithm {
     pub const fn tag_len(self) -> usize {
         16
     }
+
+    fn aws_algorithm(self) -> &'static aws_lc_rs::aead::Algorithm {
+        match self {
+            Self::Aes128Gcm => &AES_128_GCM,
+            Self::Aes256Gcm => &AES_256_GCM,
+            Self::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+        }
+    }
 }
 
-/// Ready-to-use AEAD cipher instance supporting zero-copy in-place sealing and opening.
-pub enum AeadCipher {
-    Aes128Gcm(Box<Aes128Gcm>),
-    Aes256Gcm(Box<Aes256Gcm>),
-    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+/// Ready-to-use hardware-accelerated AEAD cipher instance supporting zero-copy in-place sealing
+/// and opening via `aws-lc-rs`.
+pub struct AeadCipher {
+    algorithm: AeadAlgorithm,
+    key: LessSafeKey,
 }
 
 impl std::fmt::Debug for AeadCipher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AeadCipher")
-            .field("algorithm", &self.algorithm())
+            .field("algorithm", &self.algorithm)
             .finish_non_exhaustive()
     }
 }
@@ -57,32 +67,17 @@ impl AeadCipher {
                 algorithm.key_len()
             )));
         }
-        match algorithm {
-            AeadAlgorithm::Aes128Gcm => {
-                let c = Aes128Gcm::new_from_slice(key)
-                    .map_err(|err| ZurvanError::Protocol(format!("AES-128-GCM init: {err}")))?;
-                Ok(Self::Aes128Gcm(Box::new(c)))
-            }
-            AeadAlgorithm::Aes256Gcm => {
-                let c = Aes256Gcm::new_from_slice(key)
-                    .map_err(|err| ZurvanError::Protocol(format!("AES-256-GCM init: {err}")))?;
-                Ok(Self::Aes256Gcm(Box::new(c)))
-            }
-            AeadAlgorithm::ChaCha20Poly1305 => {
-                let c = ChaCha20Poly1305::new_from_slice(key)
-                    .map_err(|err| ZurvanError::Protocol(format!("ChaCha20 init: {err}")))?;
-                Ok(Self::ChaCha20Poly1305(Box::new(c)))
-            }
-        }
+        let unbound = UnboundKey::new(algorithm.aws_algorithm(), key)
+            .map_err(|_| ZurvanError::Protocol(format!("{algorithm:?} key init failed")))?;
+        Ok(Self {
+            algorithm,
+            key: LessSafeKey::new(unbound),
+        })
     }
 
     /// Returns the cipher's [`AeadAlgorithm`].
     pub const fn algorithm(&self) -> AeadAlgorithm {
-        match self {
-            Self::Aes128Gcm(_) => AeadAlgorithm::Aes128Gcm,
-            Self::Aes256Gcm(_) => AeadAlgorithm::Aes256Gcm,
-            Self::ChaCha20Poly1305(_) => AeadAlgorithm::ChaCha20Poly1305,
-        }
+        self.algorithm
     }
 
     /// Encrypts `buffer` in-place, appending the 16-byte authentication tag.
@@ -92,14 +87,10 @@ impl AeadCipher {
         aad: &[u8],
         buffer: &mut Vec<u8>,
     ) -> Result<()> {
-        match self {
-            Self::Aes128Gcm(c) => c.encrypt_in_place(AesNonce::from_slice(nonce), aad, buffer),
-            Self::Aes256Gcm(c) => c.encrypt_in_place(AesNonce::from_slice(nonce), aad, buffer),
-            Self::ChaCha20Poly1305(c) => {
-                c.encrypt_in_place(ChaChaNonce::from_slice(nonce), aad, buffer)
-            }
-        }
-        .map_err(|_| ZurvanError::Protocol("AEAD encryption failed".to_owned()))
+        let nonce = Nonce::assume_unique_for_key(*nonce);
+        self.key
+            .seal_in_place_append_tag(nonce, Aad::from(aad), buffer)
+            .map_err(|_| ZurvanError::Protocol("AEAD encryption failed".to_owned()))
     }
 
     /// Decrypts and verifies `buffer` in-place, stripping the trailing 16-byte authentication tag.
@@ -109,13 +100,13 @@ impl AeadCipher {
         aad: &[u8],
         buffer: &mut Vec<u8>,
     ) -> Result<()> {
-        match self {
-            Self::Aes128Gcm(c) => c.decrypt_in_place(AesNonce::from_slice(nonce), aad, buffer),
-            Self::Aes256Gcm(c) => c.decrypt_in_place(AesNonce::from_slice(nonce), aad, buffer),
-            Self::ChaCha20Poly1305(c) => {
-                c.decrypt_in_place(ChaChaNonce::from_slice(nonce), aad, buffer)
-            }
-        }
-        .map_err(|_| ZurvanError::Protocol("AEAD authentication failed".to_owned()))
+        let nonce = Nonce::assume_unique_for_key(*nonce);
+        let plain_len = self
+            .key
+            .open_in_place(nonce, Aad::from(aad), buffer)
+            .map_err(|_| ZurvanError::Protocol("AEAD authentication failed".to_owned()))?
+            .len();
+        buffer.truncate(plain_len);
+        Ok(())
     }
 }

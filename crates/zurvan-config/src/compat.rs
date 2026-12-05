@@ -16,6 +16,7 @@ pub enum CompatSource {
     Auto,
     SingBox,
     XrayCore,
+    ClashYaml,
 }
 
 /// Result of importing a third-party configuration into Zurvan's canonical schema.
@@ -52,8 +53,330 @@ pub fn convert_compat_json(
 
     match detected {
         CompatSource::SingBox => convert_sing_box(&root),
+        CompatSource::ClashYaml => convert_clash_yaml(input),
         CompatSource::XrayCore | CompatSource::Auto => convert_xray(&root),
     }
+}
+
+/// Import a Clash / Mihomo YAML profile (`mixed-port`, `proxies:`, `proxy-groups:`, `rules:`)
+/// into a canonical Zurvan [`Config`].
+#[allow(clippy::too_many_lines)]
+pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> {
+    let root: Value = serde_yaml::from_str(input).map_err(|e| ConfigError::Parse {
+        format: crate::loader::ConfigFormat::Yaml,
+        line: e.location().map(|l| l.line()),
+        column: e.location().map(|l| l.column()),
+        message: e.to_string(),
+    })?;
+
+    let mut cfg = Config::default();
+    let mut warnings = Vec::new();
+
+    if let Some(mp) = root.get("mixed-port").and_then(Value::as_u64)
+        && mp > 0
+    {
+        cfg.inbounds.push(InboundConfig {
+            tag: "mixed-in".to_owned(),
+            listen: "127.0.0.1".to_owned(),
+            listen_port: mp as u16,
+            sniff: true,
+            sniff_override_destination: true,
+            settings: InboundSettings::Mixed { users: Vec::new() },
+        });
+    } else if let Some(sp) = root.get("socks-port").and_then(Value::as_u64)
+        && sp > 0
+    {
+        cfg.inbounds.push(InboundConfig {
+            tag: "socks-in".to_owned(),
+            listen: "127.0.0.1".to_owned(),
+            listen_port: sp as u16,
+            sniff: true,
+            sniff_override_destination: false,
+            settings: InboundSettings::Socks { users: Vec::new() },
+        });
+    }
+
+    if let Some(proxies) = root.get("proxies").and_then(Value::as_array) {
+        for item in proxies {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let server = item
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let port = item.get("port").and_then(Value::as_u64).unwrap_or(443) as u16;
+            let tls_on = item.get("tls").and_then(Value::as_bool).unwrap_or(false);
+            let sni = item
+                .get("servername")
+                .or_else(|| item.get("sni"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let tls_cfg = tls_on.then(|| TlsClientConfig {
+                enabled: true,
+                server_name: sni.clone(),
+                ..TlsClientConfig::default()
+            });
+
+            let settings = match kind {
+                "vless" => OutboundSettings::Vless {
+                    server,
+                    server_port: port,
+                    uuid: SecretString::new(
+                        item.get("uuid").and_then(Value::as_str).unwrap_or_default(),
+                    ),
+                    flow: item
+                        .get("flow")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    encryption: None,
+                    tls: tls_cfg,
+                    transport: None,
+                },
+                "vmess" => OutboundSettings::Vmess {
+                    server,
+                    server_port: port,
+                    uuid: SecretString::new(
+                        item.get("uuid").and_then(Value::as_str).unwrap_or_default(),
+                    ),
+                    security: item
+                        .get("cipher")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    tls: tls_cfg,
+                    transport: None,
+                },
+                "trojan" => OutboundSettings::Trojan {
+                    server,
+                    server_port: port,
+                    password: SecretString::new(
+                        item.get("password")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                    tls: Some(TlsClientConfig {
+                        enabled: true,
+                        server_name: sni,
+                        ..TlsClientConfig::default()
+                    }),
+                    transport: None,
+                },
+                "ss" => OutboundSettings::Shadowsocks {
+                    server,
+                    server_port: port,
+                    method: item
+                        .get("cipher")
+                        .and_then(Value::as_str)
+                        .unwrap_or("aes-256-gcm")
+                        .to_owned(),
+                    password: SecretString::new(
+                        item.get("password")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                },
+                "hysteria2" => OutboundSettings::Hysteria2 {
+                    server,
+                    server_port: port,
+                    password: SecretString::new(
+                        item.get("password")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                    up_mbps: item.get("up").and_then(Value::as_u64),
+                    down_mbps: item.get("down").and_then(Value::as_u64),
+                    obfs: None,
+                    tls: Some(TlsClientConfig {
+                        enabled: true,
+                        server_name: sni,
+                        ..TlsClientConfig::default()
+                    }),
+                },
+                "tuic" => OutboundSettings::Tuic {
+                    server,
+                    server_port: port,
+                    uuid: SecretString::new(
+                        item.get("uuid").and_then(Value::as_str).unwrap_or_default(),
+                    ),
+                    password: SecretString::new(
+                        item.get("password")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                    congestion_control: item
+                        .get("congestion-controller")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    tls: Some(TlsClientConfig {
+                        enabled: true,
+                        server_name: sni,
+                        ..TlsClientConfig::default()
+                    }),
+                },
+                "anytls" => OutboundSettings::AnyTls {
+                    server,
+                    server_port: port,
+                    password: SecretString::new(
+                        item.get("password")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                    tls: Some(TlsClientConfig {
+                        enabled: true,
+                        server_name: sni,
+                        ..TlsClientConfig::default()
+                    }),
+                },
+                other => {
+                    warnings.push(format!(
+                        "Clash proxy '{name}' type '{other}' not mapped; skipped"
+                    ));
+                    continue;
+                }
+            };
+            cfg.outbounds.push(OutboundConfig {
+                tag: name.to_owned(),
+                detour: None,
+                settings,
+            });
+        }
+    }
+
+    // Ensure built-in DIRECT and REJECT outbounds exist for Clash rules.
+    if !cfg.outbounds.iter().any(|o| o.tag == "DIRECT") {
+        cfg.outbounds.push(OutboundConfig {
+            tag: "DIRECT".to_owned(),
+            detour: None,
+            settings: OutboundSettings::Direct {
+                domain_strategy: None,
+                bind_interface: None,
+                routing_mark: None,
+            },
+        });
+    }
+    if !cfg.outbounds.iter().any(|o| o.tag == "REJECT") {
+        cfg.outbounds.push(OutboundConfig {
+            tag: "REJECT".to_owned(),
+            detour: None,
+            settings: OutboundSettings::Block {
+                mode: BlockMode::Silent,
+            },
+        });
+    }
+
+    if let Some(groups) = root.get("proxy-groups").and_then(Value::as_array) {
+        for g in groups {
+            let Some(name) = g.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let gtype = g.get("type").and_then(Value::as_str).unwrap_or("select");
+            let members: Vec<String> = g
+                .get("proxies")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if members.is_empty() {
+                continue;
+            }
+            let settings = match gtype {
+                "url-test" => OutboundSettings::UrlTest {
+                    outbounds: members,
+                    url: g.get("url").and_then(Value::as_str).map(str::to_owned),
+                    interval_secs: g.get("interval").and_then(Value::as_u64),
+                    tolerance_ms: g.get("tolerance").and_then(Value::as_u64),
+                },
+                "fallback" => OutboundSettings::Fallback { outbounds: members },
+                "load-balance" => OutboundSettings::LoadBalance {
+                    outbounds: members,
+                    strategy: g.get("strategy").and_then(Value::as_str).map(str::to_owned),
+                },
+                _ => OutboundSettings::Selector {
+                    default: members.first().cloned(),
+                    outbounds: members,
+                },
+            };
+            cfg.outbounds.push(OutboundConfig {
+                tag: name.to_owned(),
+                detour: None,
+                settings,
+            });
+        }
+    }
+
+    if let Some(rules) = root.get("rules").and_then(Value::as_array) {
+        for r in rules.iter().filter_map(Value::as_str) {
+            let parts: Vec<&str> = r.split(',').map(str::trim).collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            match parts[0].to_ascii_uppercase().as_str() {
+                "MATCH" => {
+                    cfg.route.final_outbound = Some(parts[1].to_owned());
+                }
+                "DOMAIN" if parts.len() >= 3 => {
+                    cfg.route.rules.push(RouteRuleConfig {
+                        domain: vec![parts[1].to_owned()],
+                        outbound: parts[2].to_owned(),
+                        ..RouteRuleConfig::default()
+                    });
+                }
+                "DOMAIN-SUFFIX" if parts.len() >= 3 => {
+                    cfg.route.rules.push(RouteRuleConfig {
+                        domain_suffix: vec![parts[1].to_owned()],
+                        outbound: parts[2].to_owned(),
+                        ..RouteRuleConfig::default()
+                    });
+                }
+                "DOMAIN-KEYWORD" if parts.len() >= 3 => {
+                    cfg.route.rules.push(RouteRuleConfig {
+                        domain_keyword: vec![parts[1].to_owned()],
+                        outbound: parts[2].to_owned(),
+                        ..RouteRuleConfig::default()
+                    });
+                }
+                "IP-CIDR" | "IP-CIDR6" if parts.len() >= 3 => {
+                    if let Ok(net) = parts[1].parse() {
+                        cfg.route.rules.push(RouteRuleConfig {
+                            ip_cidr: vec![net],
+                            outbound: parts[2].to_owned(),
+                            ..RouteRuleConfig::default()
+                        });
+                    }
+                }
+                "DST-PORT" if parts.len() >= 3 => {
+                    if let Ok(port) = parts[1].parse::<u16>() {
+                        cfg.route.rules.push(RouteRuleConfig {
+                            port: vec![port],
+                            outbound: parts[2].to_owned(),
+                            ..RouteRuleConfig::default()
+                        });
+                    }
+                }
+                "PROCESS-NAME" if parts.len() >= 3 => {
+                    cfg.route.rules.push(RouteRuleConfig {
+                        process_name: vec![parts[1].to_owned()],
+                        outbound: parts[2].to_owned(),
+                        ..RouteRuleConfig::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(ConversionResult {
+        config: cfg,
+        detected_source: CompatSource::ClashYaml,
+        warnings,
+    })
 }
 
 fn detect_source(root: &Value) -> CompatSource {

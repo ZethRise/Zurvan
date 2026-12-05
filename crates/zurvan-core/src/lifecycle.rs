@@ -19,7 +19,11 @@ use zurvan_config::{
     RouteRuleConfig, RuleAction as CfgRuleAction, TlsServerConfig, TransportConfig,
     validate_config,
 };
-use zurvan_dns::{FakeIpPool, FakeIpPoolConfig, answer_fakeip_dns_packet};
+use zurvan_dns::{
+    DnsEngine, DnsEngineBuilder, DnsRouteRule, DnsUpstream, DoHUpstream, FakeIpPool,
+    FakeIpPoolConfig, FakeIpUpstream, SystemUpstream, TcpUpstream, UdpUpstream,
+    answer_fakeip_dns_packet,
+};
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
     AnyTlsInbound, AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound,
@@ -119,6 +123,7 @@ pub struct CoreSnapshot {
     pub outbounds: Arc<OutboundManager>,
     pub listeners: Vec<ListenerSpec>,
     pub fakeip: Option<Arc<FakeIpPool>>,
+    pub dns_engine: Option<Arc<DnsEngine>>,
     pub inbound_sniff: BTreeMap<String, (bool, bool)>,
     pub has_process_rules: bool,
 }
@@ -268,10 +273,8 @@ impl SessionHandler for LiveSessionHandler {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
 
-            // 1. Transparent DNS port-53 FakeIP hijack (prevents DNS leaks in TUN mode).
-            if meta.destination.port == 53
-                && let Some(pool) = &snap.fakeip
-            {
+            // 1. Live Split-DNS / FakeIP port-53 hijack (prevents DNS leaks in TUN/UDP mode).
+            if meta.destination.port == 53 && (snap.dns_engine.is_some() || snap.fakeip.is_some()) {
                 let mut dns_buf = vec![0_u8; 4096];
                 loop {
                     tokio::select! {
@@ -279,7 +282,13 @@ impl SessionHandler for LiveSessionHandler {
                         () = cancel.cancelled() => return Ok(()),
                         res = client_pkt.recv_from(&mut dns_buf) => {
                             let (n, target) = res?;
-                            if let Ok(Some(reply)) = answer_fakeip_dns_packet(pool, &dns_buf[..n]) {
+                            if let Some(dns) = &snap.dns_engine {
+                                if let Ok(reply) = dns.answer_raw_packet(&dns_buf[..n]).await {
+                                    let _ = client_pkt.send_to(&reply, &target).await;
+                                }
+                            } else if let Some(pool) = &snap.fakeip
+                                && let Ok(Some(reply)) = answer_fakeip_dns_packet(pool, &dns_buf[..n])
+                            {
                                 let _ = client_pkt.send_to(&reply, &target).await;
                             }
                         }
@@ -394,6 +403,7 @@ impl ZurvanEngine {
             drop(obs.spawn(root_cancel.token()));
         }
         let fakeip = build_fakeip_from_config(&config);
+        let dns_engine = build_dns_engine_from_config(&config, fakeip.clone());
         let inbound_sniff = build_inbound_sniff_map(&config);
         let has_process_rules = config
             .route
@@ -407,6 +417,7 @@ impl ZurvanEngine {
             outbounds,
             listeners: listeners.clone(),
             fakeip,
+            dns_engine,
             inbound_sniff,
             has_process_rules,
         }));
@@ -509,6 +520,7 @@ impl ZurvanEngine {
         }
 
         let fakeip = build_fakeip_from_config(&new_config).or_else(|| old_snap.fakeip.clone());
+        let dns_engine = build_dns_engine_from_config(&new_config, fakeip.clone());
         let inbound_sniff = build_inbound_sniff_map(&new_config);
         let has_process_rules = new_config
             .route
@@ -522,6 +534,7 @@ impl ZurvanEngine {
             outbounds: new_outbounds,
             listeners: new_listeners,
             fakeip,
+            dns_engine,
             inbound_sniff,
             has_process_rules,
         });
@@ -1467,6 +1480,105 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
     }
 
     Router::with_sub_rules(specs, sub_specs, default_tag)
+}
+
+/// Build a live split-DNS [`DnsEngine`] from `[dns]` config (supports UDP, TCP, DoH,
+/// System, and FakeIP upstreams with per-domain routing rules and `moka` caching).
+fn build_dns_engine_from_config(
+    cfg: &Config,
+    fakeip: Option<Arc<FakeIpPool>>,
+) -> Option<Arc<DnsEngine>> {
+    let dns_cfg = cfg.dns.as_ref()?;
+    if dns_cfg.servers.is_empty() {
+        return None;
+    }
+    let mut builder = DnsEngineBuilder::new();
+    let timeout = Duration::from_secs(5);
+    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(zurvan_net::HappyEyeballsDialer::new(
+        zurvan_net::HappyEyeballsConfig::default(),
+    ));
+
+    for srv in &dns_cfg.servers {
+        let addr_str = srv.address.trim();
+        let upstream: Arc<dyn DnsUpstream> = if addr_str.eq_ignore_ascii_case("fakeip") {
+            let Some(pool) = fakeip.as_ref() else {
+                continue;
+            };
+            Arc::new(FakeIpUpstream::new(srv.tag.clone(), Arc::clone(pool)))
+        } else if addr_str.eq_ignore_ascii_case("local") || addr_str.eq_ignore_ascii_case("system")
+        {
+            Arc::new(SystemUpstream::new(srv.tag.clone()))
+        } else if addr_str.starts_with("https://") {
+            let rest = addr_str.trim_start_matches("https://");
+            let (host_port, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, "/dns-query"),
+            };
+            let (host, port) = match host_port.rsplit_once(':') {
+                Some((h, p)) if p.parse::<u16>().is_ok() => {
+                    (h.to_owned(), p.parse::<u16>().unwrap_or(443))
+                }
+                _ => (host_port.to_owned(), 443),
+            };
+            let target = zurvan_common::Address::from_domain(host.clone(), port);
+            Arc::new(DoHUpstream::new(
+                srv.tag.clone(),
+                host,
+                path.to_owned(),
+                target,
+                Arc::clone(&dialer),
+                timeout,
+            ))
+        } else if let Some(tcp_rest) = addr_str.strip_prefix("tcp://") {
+            let (host, port) = match tcp_rest.rsplit_once(':') {
+                Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap_or(53)),
+                _ => (tcp_rest, 53),
+            };
+            let target = if let Ok(ip) = host.parse::<IpAddr>() {
+                zurvan_common::Address::from_socket_addr(SocketAddr::new(ip, port))
+            } else {
+                zurvan_common::Address::from_domain(host.to_owned(), port)
+            };
+            Arc::new(TcpUpstream::new(
+                srv.tag.clone(),
+                target,
+                Arc::clone(&dialer),
+                timeout,
+            ))
+        } else {
+            let clean = addr_str.strip_prefix("udp://").unwrap_or(addr_str);
+            let sock = clean
+                .parse::<SocketAddr>()
+                .or_else(|_| clean.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+                .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+            Arc::new(UdpUpstream::new(srv.tag.clone(), sock, timeout))
+        };
+        builder = builder.add_upstream(upstream);
+    }
+
+    for rule in &dns_cfg.rules {
+        builder = builder.add_rule(DnsRouteRule {
+            exact_domains: rule.domain.clone(),
+            domain_suffixes: rule.domain_suffix.clone(),
+            server_tag: rule.server.clone(),
+            disable_cache: rule.disable_cache,
+        });
+    }
+    if let Some(final_srv) = &dns_cfg.final_server {
+        builder = builder.final_server(final_srv.clone());
+    }
+    if let Some(pool) = fakeip {
+        builder = builder.fakeip_pool(pool);
+    }
+    let strategy = match dns_cfg.strategy {
+        zurvan_config::DomainStrategy::PreferIpv4 => zurvan_net::DomainStrategy::PreferIpv4,
+        zurvan_config::DomainStrategy::PreferIpv6 => zurvan_net::DomainStrategy::PreferIpv6,
+        zurvan_config::DomainStrategy::Ipv4Only => zurvan_net::DomainStrategy::Ipv4Only,
+        zurvan_config::DomainStrategy::Ipv6Only => zurvan_net::DomainStrategy::Ipv6Only,
+        zurvan_config::DomainStrategy::AsIs => zurvan_net::DomainStrategy::AsIs,
+    };
+    builder = builder.strategy(strategy);
+    builder.build().ok()
 }
 
 /// Wait for the next OS lifecycle signal (`SIGHUP` -> Reload, `SIGINT`/`SIGTERM` -> Shutdown).

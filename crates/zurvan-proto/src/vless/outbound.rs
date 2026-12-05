@@ -2,16 +2,18 @@
 //! WebSocket, and HTTPUpgrade transports.
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::sync::Mutex;
 use zurvan_common::{
-    BoxFuture, BoxedPacketConn, BoxedStream, Outbound, ProxyStream, Result, SessionMeta,
-    ZurvanError,
+    Address, BoxFuture, BoxedPacketConn, BoxedStream, Outbound, PacketConn, ProxyStream, Result,
+    SessionMeta, ZurvanError,
 };
 use zurvan_tls::{
     BrowserProfile, RealityClient, RealityClientConfig, UtlsClient, UtlsClientOptions,
@@ -154,8 +156,7 @@ impl VlessOutbound {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+    async fn dial_transport_inner(&self) -> Result<(BoxedStream, Duration, Duration, Duration)> {
         let t0 = std::time::Instant::now();
         let tcp = zurvan_net::connect_tcp_host(
             self.config.server.as_str(),
@@ -171,7 +172,7 @@ impl VlessOutbound {
             Box::new(tcp)
         };
 
-        // 1. Security layer (TLS 1.3 or REALITY)
+        // 1. Security layer (Chrome uTLS 1.3 or REALITY)
         let secured: BoxedStream = match &self.config.security {
             VlessSecurity::None => base_io,
             VlessSecurity::Tls { server_name, .. } => {
@@ -196,7 +197,7 @@ impl VlessOutbound {
         };
         let t_tls = t0.elapsed();
 
-        // 2. Optional L7 transport layer (WS / HTTPUpgrade)
+        // 2. Optional L7 transport layer (WS / HTTPUpgrade / gRPC / XHTTP)
         let transport_stream: BoxedStream = match &self.config.transport {
             VlessTransport::Raw => secured,
             VlessTransport::Ws { path, host } => {
@@ -227,12 +228,17 @@ impl VlessOutbound {
         };
 
         // 2b. Optional Xray-core VLESS Encryption (`mlkem768x25519plus`) layer
-        let mut transport_stream: BoxedStream = if let Some(enc_cfg) = &self.xray_enc {
+        let transport_stream: BoxedStream = if let Some(enc_cfg) = &self.xray_enc {
             Box::new(XrayVlessEncStream::connect(transport_stream, enc_cfg).await?)
         } else {
             transport_stream
         };
         let t_enc = t0.elapsed();
+        Ok((transport_stream, t_tcp, t_tls, t_enc))
+    }
+
+    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+        let (mut transport_stream, t_tcp, t_tls, t_enc) = self.dial_transport_inner().await?;
 
         // 3. Build VLESS v0 request header (coalesced onto the first payload write for
         // non-Vision streams so 0-RTT ClientHello + VLESS header + first HTTP/TLS flight
@@ -251,7 +257,7 @@ impl VlessOutbound {
             tcp_ms = t_tcp.as_millis(),
             tls_ms = t_tls.saturating_sub(t_tcp).as_millis(),
             enc_ms = t_enc.saturating_sub(t_tls).as_millis(),
-            total_dial_ms = t0.elapsed().as_millis(),
+            total_dial_ms = t_enc.as_millis(),
             "VLESS dial_tcp timings"
         );
 
@@ -268,6 +274,23 @@ impl VlessOutbound {
             )))
         }
     }
+
+    async fn dial_udp_inner(&self, meta: &SessionMeta) -> Result<BoxedPacketConn> {
+        let (mut transport_stream, _, _, _) = self.dial_transport_inner().await?;
+        let req = VlessRequest {
+            uuid: self.config.uuid,
+            addons: VlessAddons::default(),
+            command: VlessCommand::Udp,
+            destination: Some(meta.destination.clone()),
+        };
+        write_vless_request(&mut transport_stream, &req).await?;
+        transport_stream.flush().await?;
+        let vless_stream: BoxedStream = Box::new(VlessClientStream::new(transport_stream));
+        Ok(Box::new(VlessUdpPacketConn::new(
+            vless_stream,
+            meta.destination.clone(),
+        )))
+    }
 }
 
 impl Outbound for VlessOutbound {
@@ -279,11 +302,70 @@ impl Outbound for VlessOutbound {
         Box::pin(async move { self.dial_tcp_inner(meta).await })
     }
 
-    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+    fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async move { self.dial_udp_inner(meta).await })
+    }
+}
+
+/// VLESS v0 length-prefixed UDP-over-TCP [`PacketConn`] (`[len_be16][payload]`).
+struct VlessUdpPacketConn {
+    reader: Mutex<ReadHalf<BoxedStream>>,
+    writer: Mutex<WriteHalf<BoxedStream>>,
+    destination: Address,
+}
+
+impl VlessUdpPacketConn {
+    fn new(stream: BoxedStream, destination: Address) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self {
+            reader: Mutex::new(r),
+            writer: Mutex::new(w),
+            destination,
+        }
+    }
+}
+
+impl PacketConn for VlessUdpPacketConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
         Box::pin(async move {
-            Err(ZurvanError::Other(
-                "VLESS UDP-over-TCP outbound is not yet enabled in this handler".to_owned(),
-            ))
+            let mut r = self.reader.lock().await;
+            let mut len_buf = [0_u8; 2];
+            r.read_exact(&mut len_buf).await?;
+            let pkt_len = usize::from(u16::from_be_bytes(len_buf));
+            if pkt_len > buf.len() {
+                let mut tmp = vec![0_u8; pkt_len];
+                r.read_exact(&mut tmp).await?;
+                buf.copy_from_slice(&tmp[..buf.len()]);
+                return Ok((buf.len(), self.destination.clone()));
+            }
+            r.read_exact(&mut buf[..pkt_len]).await?;
+            Ok((pkt_len, self.destination.clone()))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], _target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let len = u16::try_from(buf.len())
+                .map_err(|_| ZurvanError::Protocol("VLESS UDP packet exceeds 64 KiB".to_owned()))?;
+            let mut frame = Vec::with_capacity(2 + buf.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(buf);
+            let mut w = self.writer.lock().await;
+            w.write_all(&frame).await?;
+            w.flush().await?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut w = self.writer.lock().await;
+            let _ = w.shutdown().await;
+            Ok(())
         })
     }
 }

@@ -333,6 +333,58 @@ impl DnsEngine {
 
         Ok(ordered)
     }
+
+    /// Answers a raw RFC 1035 DNS wire query packet using this engine's split-DNS rules,
+    /// `/etc/hosts`, `moka` cache, and configured upstreams (UDP / TCP / DoH / FakeIP / System).
+    pub async fn answer_raw_packet(self: &Arc<Self>, raw_query: &[u8]) -> Result<Vec<u8>> {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::{A, AAAA};
+        use hickory_proto::rr::{RData, Record};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+        let query = Message::from_bytes(raw_query)
+            .map_err(|err| ZurvanError::Protocol(format!("DNS query decode failed: {err}")))?;
+        let mut resp = Message::new();
+        resp.set_id(query.id());
+        resp.set_message_type(MessageType::Response);
+        resp.set_op_code(OpCode::Query);
+        resp.set_recursion_desired(true);
+        resp.set_recursion_available(true);
+
+        let mut any_answer = false;
+        for q in query.queries() {
+            resp.add_query(q.clone());
+            let domain = q.name().to_utf8();
+            if let Ok(ips) = self.resolve_domain(&domain).await {
+                for ip in ips {
+                    match (q.query_type(), ip) {
+                        (RecordType::A, IpAddr::V4(v4)) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(v4)),
+                            ));
+                            any_answer = true;
+                        }
+                        (RecordType::AAAA, IpAddr::V6(v6)) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::AAAA(AAAA(v6)),
+                            ));
+                            any_answer = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !any_answer {
+            resp.set_response_code(ResponseCode::NXDomain);
+        }
+        resp.to_bytes()
+            .map_err(|err| ZurvanError::Protocol(format!("DNS response encode failed: {err}")))
+    }
 }
 
 /// Wrapper implementing [`zurvan_net::DnsResolver`] for `Arc<DnsEngine>`.

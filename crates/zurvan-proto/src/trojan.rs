@@ -401,6 +401,203 @@ impl TrojanOutbound {
         .await?;
         Ok(transport_stream)
     }
+
+    async fn dial_udp_inner(
+        &self,
+        meta: &zurvan_common::SessionMeta,
+    ) -> Result<zurvan_common::BoxedPacketConn> {
+        use crate::vless::{VlessSecurity, VlessTransport};
+        use zurvan_transport::{
+            AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream,
+            XhttpH2Stream, httpupgrade_connect,
+        };
+
+        let tcp = zurvan_net::connect_tcp_host(
+            self.config.server.as_str(),
+            self.config.server_port,
+            self.config.connect_timeout,
+        )
+        .await?;
+        let base_io: zurvan_common::BoxedStream = Box::new(tcp);
+
+        let secured: zurvan_common::BoxedStream = match &self.config.security {
+            VlessSecurity::None => base_io,
+            VlessSecurity::Tls { server_name, .. } => {
+                let client = self
+                    .tls_client
+                    .as_ref()
+                    .ok_or_else(|| ZurvanError::Other("missing Trojan TLS client".to_owned()))?;
+                let sni = if server_name.is_empty() {
+                    self.config.server.as_str()
+                } else {
+                    server_name.as_str()
+                };
+                Box::new(client.connect(base_io, sni).await?)
+            }
+            VlessSecurity::Reality { .. } => {
+                let client = self.reality_client.as_ref().ok_or_else(|| {
+                    ZurvanError::Other("missing Trojan REALITY client".to_owned())
+                })?;
+                client.connect(base_io).await?
+            }
+        };
+
+        let mut transport_stream: zurvan_common::BoxedStream = match &self.config.transport {
+            VlessTransport::Raw => secured,
+            VlessTransport::Ws { path, host } => {
+                let ws_cfg = WsConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                    ..WsConfig::default()
+                };
+                Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+            }
+            VlessTransport::HttpUpgrade { path, host } => {
+                let hu_cfg = HttpUpgradeConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                    ..HttpUpgradeConfig::default()
+                };
+                Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
+            }
+            VlessTransport::Grpc { service_name, host } => {
+                let h = host.as_deref().unwrap_or(&self.config.server);
+                Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
+            }
+            VlessTransport::Xhttp { path, host, .. } => {
+                let h = host.as_deref().unwrap_or(&self.config.server);
+                let pad = AdaptivePaddingProfile::default();
+                Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
+            }
+        };
+
+        write_trojan_request(
+            &mut transport_stream,
+            &self.config.password,
+            TrojanCommand::UdpAssociate,
+            &meta.destination,
+        )
+        .await?;
+        transport_stream.flush().await?;
+        let (r, w) = tokio::io::split(transport_stream);
+        Ok(Box::new(TrojanUdpPacketConn {
+            reader: tokio::sync::Mutex::new(r),
+            writer: tokio::sync::Mutex::new(w),
+        }))
+    }
+}
+
+struct TrojanUdpPacketConn {
+    reader: tokio::sync::Mutex<tokio::io::ReadHalf<zurvan_common::BoxedStream>>,
+    writer: tokio::sync::Mutex<tokio::io::WriteHalf<zurvan_common::BoxedStream>>,
+}
+
+impl zurvan_common::PacketConn for TrojanUdpPacketConn {
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> zurvan_common::BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut r = self.reader.lock().await;
+            let mut atyp = [0_u8; 1];
+            r.read_exact(&mut atyp).await?;
+            let host = match atyp[0] {
+                0x01 => {
+                    let mut ip = [0_u8; 4];
+                    r.read_exact(&mut ip).await?;
+                    Host::Ip(IpAddr::V4(Ipv4Addr::from(ip)))
+                }
+                0x03 => {
+                    let mut dlen = [0_u8; 1];
+                    r.read_exact(&mut dlen).await?;
+                    let mut dom = vec![0_u8; usize::from(dlen[0])];
+                    r.read_exact(&mut dom).await?;
+                    let s = String::from_utf8(dom).map_err(|_| {
+                        ZurvanError::InvalidAddress("non-UTF8 Trojan UDP domain".to_owned())
+                    })?;
+                    Host::Domain(s)
+                }
+                0x04 => {
+                    let mut ip = [0_u8; 16];
+                    r.read_exact(&mut ip).await?;
+                    Host::Ip(IpAddr::V6(Ipv6Addr::from(ip)))
+                }
+                other => {
+                    return Err(ZurvanError::Protocol(format!(
+                        "invalid Trojan UDP atyp: {other:#x}"
+                    )));
+                }
+            };
+            let mut meta_tail = [0_u8; 6]; // port(2) + length(2) + CRLF(2)
+            r.read_exact(&mut meta_tail).await?;
+            let port = u16::from_be_bytes([meta_tail[0], meta_tail[1]]);
+            let plen = usize::from(u16::from_be_bytes([meta_tail[2], meta_tail[3]]));
+            let addr = Address { host, port };
+            if plen > buf.len() {
+                let mut tmp = vec![0_u8; plen];
+                r.read_exact(&mut tmp).await?;
+                buf.copy_from_slice(&tmp[..buf.len()]);
+                return Ok((buf.len(), addr));
+            }
+            r.read_exact(&mut buf[..plen]).await?;
+            Ok((plen, addr))
+        })
+    }
+
+    fn send_to<'a>(
+        &'a self,
+        buf: &'a [u8],
+        target: &'a Address,
+    ) -> zurvan_common::BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let plen = u16::try_from(buf.len()).map_err(|_| {
+                ZurvanError::Protocol("Trojan UDP payload exceeds 64 KiB".to_owned())
+            })?;
+            let mut frame = Vec::with_capacity(64 + buf.len());
+            match &target.host {
+                Host::Ip(IpAddr::V4(v4)) => {
+                    frame.push(0x01);
+                    frame.extend_from_slice(&v4.octets());
+                }
+                Host::Domain(d) => {
+                    let dlen = u8::try_from(d.len()).map_err(|_| {
+                        ZurvanError::InvalidAddress("Trojan UDP domain too long".to_owned())
+                    })?;
+                    frame.push(0x03);
+                    frame.push(dlen);
+                    frame.extend_from_slice(d.as_bytes());
+                }
+                Host::Ip(IpAddr::V6(v6)) => {
+                    frame.push(0x04);
+                    frame.extend_from_slice(&v6.octets());
+                }
+            }
+            frame.extend_from_slice(&target.port.to_be_bytes());
+            frame.extend_from_slice(&plen.to_be_bytes());
+            frame.extend_from_slice(b"\r\n");
+            frame.extend_from_slice(buf);
+
+            let mut w = self.writer.lock().await;
+            w.write_all(&frame).await?;
+            w.flush().await?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(std::net::SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        ))
+    }
+
+    fn close(&self) -> zurvan_common::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut w = self.writer.lock().await;
+            let _ = w.shutdown().await;
+            Ok(())
+        })
+    }
 }
 
 impl zurvan_common::Outbound for TrojanOutbound {
@@ -417,13 +614,9 @@ impl zurvan_common::Outbound for TrojanOutbound {
 
     fn dial_udp<'a>(
         &'a self,
-        _meta: &'a zurvan_common::SessionMeta,
+        meta: &'a zurvan_common::SessionMeta,
     ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
-        Box::pin(async move {
-            Err(ZurvanError::Other(
-                "Trojan UDP associate outbound is not yet enabled".to_owned(),
-            ))
-        })
+        Box::pin(async move { self.dial_udp_inner(meta).await })
     }
 }
 
