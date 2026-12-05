@@ -59,7 +59,7 @@ fn system_proxy_guard_applies_and_restores_gnome_and_kde() {
                 assert_eq!(last.program, "networksetup");
                 assert!(last.args.contains(&"off".to_owned()));
             }
-            SystemProxyBackend::Unsupported => unreachable!(),
+            SystemProxyBackend::Windows | SystemProxyBackend::Unsupported => unreachable!(),
         }
     }
 }

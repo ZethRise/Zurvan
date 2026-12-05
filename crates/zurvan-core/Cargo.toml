@@ -32,6 +32,14 @@ tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinInet",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+] }
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true

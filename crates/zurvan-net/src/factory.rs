@@ -67,6 +67,10 @@ impl TcpListenerFactory {
         }
         if let Some(iface) = &self.options.bind_interface {
             platform::bind_interface(&socket, domain, iface)?;
+        } else if !addr.ip().is_loopback()
+            && let Some(if_idx) = default_outbound_if_index()
+        {
+            platform::bind_interface_index(&socket, domain, if_idx)?;
         }
         if self.options.transparent {
             platform::set_transparent(&socket, domain, true)?;
@@ -137,6 +141,10 @@ impl TcpDialer {
         }
         if let Some(iface) = &self.options.bind_interface {
             platform::bind_interface(&socket, domain, iface)?;
+        } else if !target.ip().is_loopback()
+            && let Some(if_idx) = default_outbound_if_index()
+        {
+            platform::bind_interface_index(&socket, domain, if_idx)?;
         }
         if let Some(algo) = &self.options.congestion_control {
             platform::set_tcp_congestion(&socket, algo)?;
@@ -235,6 +243,10 @@ impl UdpSocketFactory {
         }
         if let Some(iface) = &self.options.bind_interface {
             platform::bind_interface(&socket, domain, iface)?;
+        } else if !addr.ip().is_loopback()
+            && let Some(if_idx) = default_outbound_if_index()
+        {
+            platform::bind_interface_index(&socket, domain, if_idx)?;
         }
         if self.options.transparent {
             platform::set_transparent(&socket, domain, true)?;
@@ -303,6 +315,8 @@ fn tokio_tcp_socket_from_std(stream: std::net::TcpStream) -> tokio::net::TcpSock
 }
 
 static DEFAULT_OUTBOUND_FWMARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static DEFAULT_OUTBOUND_IF_INDEX: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 type DnsCacheMap = std::collections::HashMap<(String, u16), (Vec<SocketAddr>, std::time::Instant)>;
 static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<DnsCacheMap>> = std::sync::OnceLock::new();
@@ -319,6 +333,21 @@ pub fn default_outbound_fwmark() -> Option<u32> {
     match DEFAULT_OUTBOUND_FWMARK.load(std::sync::atomic::Ordering::Acquire) {
         0 => None,
         m => Some(m),
+    }
+}
+
+/// Set a process-wide default outbound interface index (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`)
+/// applied to non-loopback outbound TCP/UDP sockets when Windows TUN mode is active,
+/// preventing routing loops without blocking startup on DNS.
+pub fn set_default_outbound_if_index(if_index: Option<u32>) {
+    DEFAULT_OUTBOUND_IF_INDEX.store(if_index.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+
+/// Read the currently configured process-wide default outbound interface index, if any.
+pub fn default_outbound_if_index() -> Option<u32> {
+    match DEFAULT_OUTBOUND_IF_INDEX.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        idx => Some(idx),
     }
 }
 

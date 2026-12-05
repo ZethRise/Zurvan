@@ -14,7 +14,8 @@ pub mod tproxy;
 pub use backend::{AsyncTcpListener, IoBackend, IoBackendKind, TokioIoBackend};
 pub use factory::{
     TcpDialer, TcpListenerFactory, UdpSocketFactory, connect_tcp_host, default_outbound_fwmark,
-    resolve_host_cached, set_default_outbound_fwmark,
+    default_outbound_if_index, resolve_host_cached, set_default_outbound_fwmark,
+    set_default_outbound_if_index,
 };
 pub use happy_eyeballs::{
     DEFAULT_ATTEMPT_DELAY, DnsResolver, DomainStrategy, HappyEyeballsConfig, HappyEyeballsDialer,
@@ -25,6 +26,7 @@ pub use offload::{
     KtlsDirection, LinuxSpliceFastPath, probe_io_uring_support, probe_ktls_support,
 };
 pub use options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
+pub use platform::{bind_interface_index, detect_default_egress_interface};
 pub use tproxy::{
     TproxyConfig, TproxyGuard, TproxyRollbackExecutor, enable_udp_recv_origdstaddr,
     generate_nftables_ruleset, generate_tproxy_ip_rules, get_original_dst, recv_tproxy_udp,

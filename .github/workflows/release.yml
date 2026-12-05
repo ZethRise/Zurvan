@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-linux:
     strategy:
       matrix:
         include:
@@ -39,3 +39,47 @@ jobs:
         with:
           files: |
             zurvan-*
+
+  build-windows:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch_name: x86_64
+            wintun_arch: amd64
+          - target: aarch64-pc-windows-msvc
+            arch_name: aarch64
+            wintun_arch: arm64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build zurvan.exe (${{ matrix.target }})
+        run: cargo build --release -p zurvan-cli --target ${{ matrix.target }}
+      - name: Download official signed wintun.dll & create release archive
+        shell: pwsh
+        run: |
+          $wintunZip = "wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip
+          Expand-Archive -Path $wintunZip -DestinationPath "wintun-dist" -Force
+
+          $stage = "zurvan-windows-${{ matrix.arch_name }}"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/zurvan.exe" "$stage/zurvan.exe"
+          Copy-Item "wintun-dist/wintun/bin/${{ matrix.wintun_arch }}/wintun.dll" "$stage/wintun.dll"
+          Copy-Item "packaging/install-windows-service.ps1" "$stage/install-windows-service.ps1"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          $archive = "$stage.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
+      - name: Upload Windows Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            zurvan-windows-*.zip
+            zurvan-windows-*.zip.sha256

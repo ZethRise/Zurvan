@@ -92,6 +92,7 @@ impl Inbound for Socks5Inbound {
                     () = cancel.cancelled() => break,
                     accept = listener.accept() => {
                         let (stream, peer) = accept?;
+                        let _ = stream.set_nodelay(true);
                         let tag = self.tag.clone();
                         let auth = Arc::clone(&self.auth);
                         let handler = Arc::clone(&self.handler);

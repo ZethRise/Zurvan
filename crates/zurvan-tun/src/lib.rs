@@ -1,7 +1,7 @@
 //! Native cross-platform TUN engine, userspace L3→L4 packet stack, and RAII route rollback.
 //!
 //! Inherits workspace `deny(unsafe_code)` with narrowly scoped `unsafe` isolated to
-//! Linux `/dev/net/tun` `TUNSETIFF` ioctl and raw fd I/O in [`linux`].
+//! Linux `/dev/net/tun` (`linux`), Windows Wintun FFI (`windows`), and Windows IP Helper (`route`).
 
 pub mod device;
 #[cfg(target_os = "linux")]
@@ -9,6 +9,8 @@ pub mod linux;
 pub mod packet;
 pub mod route;
 pub mod stack;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 pub use device::{
     ChannelTunDevice, ChannelTunPeer, TunConfig, TunDevice, is_tun_local_ip, validate_tun_config,
@@ -23,6 +25,8 @@ pub use route::{RollbackExecutor, RouteAction, RouteGuard, TunRouteConfig, build
 pub use stack::{
     FlowKey, TunNetStack, TunStackChannels, TunStackConfig, TunTcpStream, TunUdpSession,
 };
+#[cfg(target_os = "windows")]
+pub use windows::{WindowsTunDevice, find_wintun_dll, is_elevated};
 
 #[cfg(test)]
 mod tests {

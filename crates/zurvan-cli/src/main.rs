@@ -68,11 +68,11 @@ enum Command {
         #[arg(long = "listen", default_value = "127.0.0.1:1080")]
         listen: String,
 
-        /// Automatically configure the OS desktop System Proxy (GNOME/KDE/macOS) and restore on exit.
+        /// Automatically configure the OS desktop System Proxy (Windows/GNOME/KDE/macOS) and restore on exit.
         #[arg(long = "system-proxy")]
         system_proxy: bool,
 
-        /// Enable full-system TUN mode (`/dev/net/tun` + auto-route; requires root / CAP_NET_ADMIN).
+        /// Enable full-system TUN mode (Linux `/dev/net/tun` or Windows Wintun + auto-route; requires root / Administrator).
         #[arg(long = "tun")]
         tun: bool,
 
@@ -289,6 +289,7 @@ impl From<FormatArg> for ConfigFormat {
 }
 
 fn main() -> ExitCode {
+    zurvan_core::init_console_utf8();
     let cli = Cli::parse();
 
     match cli.command {
@@ -1140,29 +1141,80 @@ fn cmd_geodata(url: &str, output: &std::path::Path, timeout_ms: u64) -> ExitCode
 }
 
 fn cmd_doctor() -> ExitCode {
-    let offload = zurvan_net::KernelOffloadCaps::detect();
     let hw = zurvan_crypto::HardwareCryptoCaps::detect();
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_or_else(|_| std::env::consts::OS.to_owned(), |s| s.trim().to_owned());
-    let bbr = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
-        .is_ok_and(|s| s.split_whitespace().any(|c| c == "bbr"));
-    let tun_exists = std::path::Path::new("/dev/net/tun").exists();
     let ipv6_ready = std::net::TcpListener::bind("[::1]:0").is_ok();
 
     println!("Zurvan System Diagnostics");
-    println!("  kernel      : {kernel}");
-    println!("  arch        : {}", std::env::consts::ARCH);
-    println!("  allocator   : {}", active_allocator());
-    println!("  splice      : {}", offload.splice_supported);
-    println!("  kTLS        : {}", offload.ktls.supported);
-    println!("  io_uring    : {}", offload.io_uring.available);
-    println!("  TCP BBR     : {bbr}");
-    println!("  /dev/net/tun: {tun_exists}");
-    println!("  IPv6 ready  : {ipv6_ready}");
-    println!(
-        "  HW crypto   : aes={}, sha={}, avx2={}",
-        hw.aes, hw.sha, hw.avx2
-    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let os_ver = std::process::Command::new("cmd")
+            .args(["/C", "ver"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Windows".to_owned());
+        let elevated = zurvan_tun::is_elevated();
+        let wintun_status = match zurvan_tun::find_wintun_dll() {
+            Some(path) => format!("found ({})", path.display()),
+            None => "missing (place wintun.dll next to zurvan.exe)".to_owned(),
+        };
+        let egress_status = match zurvan_net::detect_default_egress_interface() {
+            Ok((idx, alias)) => format!("{alias} (if_index={idx})"),
+            Err(err) => format!("unavailable ({err})"),
+        };
+        let sysproxy_status = match zurvan_core::read_windows_system_proxy() {
+            Ok(snap) => {
+                let enabled = snap.proxy_enable.unwrap_or(0) != 0;
+                match (enabled, snap.proxy_server) {
+                    (true, Some(srv)) => format!("enabled ({srv})"),
+                    (true, None) => "enabled (no server set)".to_owned(),
+                    (false, _) => "disabled".to_owned(),
+                }
+            }
+            Err(err) => format!("unavailable ({err})"),
+        };
+
+        println!("  OS          : {os_ver}");
+        println!("  arch        : {}", std::env::consts::ARCH);
+        println!("  allocator   : {}", active_allocator());
+        println!("  Admin/UAC   : {elevated}");
+        println!("  wintun.dll  : {wintun_status}");
+        println!("  default NIC : {egress_status}");
+        println!("  WinINet     : {sysproxy_status}");
+        println!("  IPv6 ready  : {ipv6_ready}");
+        println!(
+            "  HW crypto   : aes={}, sha={}, avx2={}",
+            hw.aes, hw.sha, hw.avx2
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let offload = zurvan_net::KernelOffloadCaps::detect();
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map_or_else(|_| std::env::consts::OS.to_owned(), |s| s.trim().to_owned());
+        let bbr = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+            .is_ok_and(|s| s.split_whitespace().any(|c| c == "bbr"));
+        let tun_exists = std::path::Path::new("/dev/net/tun").exists();
+
+        println!("  kernel      : {kernel}");
+        println!("  arch        : {}", std::env::consts::ARCH);
+        println!("  allocator   : {}", active_allocator());
+        println!("  splice      : {}", offload.splice_supported);
+        println!("  kTLS        : {}", offload.ktls.supported);
+        println!("  io_uring    : {}", offload.io_uring.available);
+        println!("  TCP BBR     : {bbr}");
+        println!("  /dev/net/tun: {tun_exists}");
+        println!("  IPv6 ready  : {ipv6_ready}");
+        println!(
+            "  HW crypto   : aes={}, sha={}, avx2={}",
+            hw.aes, hw.sha, hw.avx2
+        );
+    }
+
     ExitCode::SUCCESS
 }
 

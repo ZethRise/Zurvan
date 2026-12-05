@@ -1,4 +1,4 @@
-//! Desktop OS System Proxy controller (GNOME, KDE Plasma, macOS) with guaranteed RAII restore.
+//! Desktop OS System Proxy controller (GNOME, KDE Plasma, macOS, Windows) with guaranteed RAII restore.
 
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,8 @@ pub enum SystemProxyBackend {
     Kde { plasma6: bool },
     /// macOS (`networksetup`).
     MacOs,
+    /// Windows (`HKCU\...\Internet Settings` + WinINet `InternetSetOptionW`).
+    Windows,
     /// No supported desktop proxy backend detected.
     Unsupported,
 }
@@ -54,6 +56,9 @@ pub enum SystemProxyBackend {
 impl SystemProxyBackend {
     /// Detect the active desktop proxy backend on this host.
     pub fn detect() -> Self {
+        if cfg!(target_os = "windows") {
+            return Self::Windows;
+        }
         if cfg!(target_os = "macos") {
             return Self::MacOs;
         }
@@ -301,18 +306,387 @@ pub fn build_system_proxy_plan(
             ];
             (enable, disable)
         }
-        SystemProxyBackend::Unsupported => (Vec::new(), Vec::new()),
+        SystemProxyBackend::Windows | SystemProxyBackend::Unsupported => (Vec::new(), Vec::new()),
+    }
+}
+
+/// Snapshot of Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+/// proxy values captured before modifying the system proxy so RAII restore is exact.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsProxySnapshot {
+    pub proxy_enable: Option<u32>,
+    pub proxy_server: Option<String>,
+    pub proxy_override: Option<String>,
+}
+
+/// Format the Windows `ProxyServer` registry value for `cfg`.
+///
+/// When HTTP and SOCKS share the same mixed port, returns `"host:port"`.
+/// When they differ, returns `"http=host:http_port;https=host:http_port;socks=host:socks_port"`.
+pub fn format_windows_proxy_server(cfg: &SystemProxyConfig) -> String {
+    if cfg.http_port == cfg.socks_port {
+        format!("{}:{}", cfg.host, cfg.http_port)
+    } else {
+        format!(
+            "http={}:{};https={}:{};socks={}:{}",
+            cfg.host, cfg.http_port, cfg.host, cfg.http_port, cfg.host, cfg.socks_port
+        )
+    }
+}
+
+/// Format a bypass list into Windows WinINet `ProxyOverride` semicolon-delimited syntax,
+/// expanding common RFC1918 CIDRs into WinINet wildcard patterns and appending `<local>`.
+pub fn format_windows_proxy_override(bypass: &[String]) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |item: String| {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(&item)) {
+            entries.push(item);
+        }
+    };
+
+    for raw in bypass {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "::1" {
+            continue;
+        }
+        match trimmed {
+            "127.0.0.0/8" => push_unique("127.*".to_owned()),
+            "10.0.0.0/8" => push_unique("10.*".to_owned()),
+            "172.16.0.0/12" => {
+                for second in 16..=31 {
+                    push_unique(format!("172.{second}.*"));
+                }
+            }
+            "192.168.0.0/16" => push_unique("192.168.*".to_owned()),
+            other => push_unique(other.to_owned()),
+        }
+    }
+    push_unique("<local>".to_owned());
+    entries.join(";")
+}
+
+/// Abstraction over Windows Registry + WinINet operations so snapshot/apply/restore
+/// state transitions can be unit-tested on any OS.
+trait WindowsProxyStore: Send + Sync {
+    #[cfg(any(windows, test))]
+    fn read_snapshot(&self) -> Result<WindowsProxySnapshot>;
+    fn write_snapshot(&self, snap: &WindowsProxySnapshot) -> Result<()>;
+    fn broadcast_refresh(&self) -> Result<()>;
+}
+
+/// Read the current Windows Internet Settings proxy configuration from the registry.
+pub fn read_windows_system_proxy() -> Result<WindowsProxySnapshot> {
+    #[cfg(windows)]
+    {
+        NativeWindowsProxyStore.read_snapshot()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ZurvanError::Other(
+            "Windows system proxy registry is only available on Windows".to_owned(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+struct NativeWindowsProxyStore;
+
+#[cfg(windows)]
+impl NativeWindowsProxyStore {
+    const SUBKEY: &'static str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn open_key(
+        sam: windows_sys::Win32::System::Registry::REG_SAM_FLAGS,
+    ) -> Result<windows_sys::Win32::System::Registry::HKEY> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, RegOpenKeyExW};
+
+        let subkey_w = Self::to_wide_nul(Self::SUBKEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `hkey` is a valid out-pointer.
+        #[allow(unsafe_code)]
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, sam, &raw mut hkey) };
+        if rc != ERROR_SUCCESS {
+            return Err(ZurvanError::Other(format!(
+                "RegOpenKeyExW('{}') failed with Win32 error {rc}",
+                Self::SUBKEY
+            )));
+        }
+        Ok(hkey)
+    }
+
+    fn read_dword(
+        hkey: windows_sys::Win32::System::Registry::HKEY,
+        name: &str,
+    ) -> Result<Option<u32>> {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{REG_DWORD, REG_VALUE_TYPE, RegQueryValueExW};
+
+        let name_w = Self::to_wide_nul(name);
+        let mut val_type: REG_VALUE_TYPE = 0;
+        let mut val: u32 = 0;
+        let mut size: u32 = 4;
+        // SAFETY: `val` is 4 bytes and `size` matches its capacity.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &raw mut val_type,
+                (&raw mut val).cast::<u8>(),
+                &raw mut size,
+            )
+        };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(ZurvanError::Other(format!(
+                "RegQueryValueExW('{name}') failed with Win32 error {rc}"
+            )));
+        }
+        if val_type != REG_DWORD {
+            return Ok(None);
+        }
+        Ok(Some(val))
+    }
+
+    fn read_sz(
+        hkey: windows_sys::Win32::System::Registry::HKEY,
+        name: &str,
+    ) -> Result<Option<String>> {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegQueryValueExW,
+        };
+
+        let name_w = Self::to_wide_nul(name);
+        let mut val_type: REG_VALUE_TYPE = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: Querying required byte length with null data pointer.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &raw mut val_type,
+                std::ptr::null_mut(),
+                &raw mut byte_len,
+            )
+        };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(ZurvanError::Other(format!(
+                "RegQueryValueExW('{name}') size query failed with Win32 error {rc}"
+            )));
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            return Ok(None);
+        }
+        if byte_len == 0 {
+            return Ok(Some(String::new()));
+        }
+
+        let mut buf = vec![0_u8; byte_len as usize];
+        // SAFETY: `buf` has `byte_len` writable bytes.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &raw mut val_type,
+                buf.as_mut_ptr(),
+                &raw mut byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(ZurvanError::Other(format!(
+                "RegQueryValueExW('{name}') read failed with Win32 error {rc}"
+            )));
+        }
+
+        let wide: Vec<u16> = buf[..byte_len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        let trimmed_len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        Ok(Some(String::from_utf16_lossy(&wide[..trimmed_len])))
+    }
+
+    fn set_or_delete_dword(
+        hkey: windows_sys::Win32::System::Registry::HKEY,
+        name: &str,
+        value: Option<u32>,
+    ) -> Result<()> {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{REG_DWORD, RegDeleteValueW, RegSetValueExW};
+
+        let name_w = Self::to_wide_nul(name);
+        match value {
+            Some(v) => {
+                let bytes = v.to_ne_bytes();
+                // SAFETY: `bytes` is a 4-byte aligned buffer for `REG_DWORD`.
+                #[allow(unsafe_code)]
+                let rc = unsafe {
+                    RegSetValueExW(hkey, name_w.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4)
+                };
+                if rc != ERROR_SUCCESS {
+                    return Err(ZurvanError::Other(format!(
+                        "RegSetValueExW('{name}') failed with Win32 error {rc}"
+                    )));
+                }
+            }
+            None => {
+                // SAFETY: `name_w` is a valid NUL-terminated UTF-16 string.
+                #[allow(unsafe_code)]
+                let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                    return Err(ZurvanError::Other(format!(
+                        "RegDeleteValueW('{name}') failed with Win32 error {rc}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_or_delete_sz(
+        hkey: windows_sys::Win32::System::Registry::HKEY,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<()> {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{REG_SZ, RegDeleteValueW, RegSetValueExW};
+
+        let name_w = Self::to_wide_nul(name);
+        match value {
+            Some(s) => {
+                let wide = Self::to_wide_nul(s);
+                let byte_len = u32::try_from(wide.len() * 2).map_err(|_| {
+                    ZurvanError::Other(format!("registry value '{name}' exceeds u32 length"))
+                })?;
+                // SAFETY: `wide` is NUL-terminated UTF-16 readable for `byte_len` bytes.
+                #[allow(unsafe_code)]
+                let rc = unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        name_w.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide.as_ptr().cast::<u8>(),
+                        byte_len,
+                    )
+                };
+                if rc != ERROR_SUCCESS {
+                    return Err(ZurvanError::Other(format!(
+                        "RegSetValueExW('{name}') failed with Win32 error {rc}"
+                    )));
+                }
+            }
+            None => {
+                // SAFETY: `name_w` is a valid NUL-terminated UTF-16 string.
+                #[allow(unsafe_code)]
+                let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                    return Err(ZurvanError::Other(format!(
+                        "RegDeleteValueW('{name}') failed with Win32 error {rc}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl WindowsProxyStore for NativeWindowsProxyStore {
+    fn read_snapshot(&self) -> Result<WindowsProxySnapshot> {
+        use windows_sys::Win32::System::Registry::{KEY_READ, RegCloseKey};
+
+        let hkey = Self::open_key(KEY_READ)?;
+        let res = (|| {
+            Ok(WindowsProxySnapshot {
+                proxy_enable: Self::read_dword(hkey, "ProxyEnable")?,
+                proxy_server: Self::read_sz(hkey, "ProxyServer")?,
+                proxy_override: Self::read_sz(hkey, "ProxyOverride")?,
+            })
+        })();
+        // SAFETY: `hkey` was opened by `RegOpenKeyExW` and is closed exactly once.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        res
+    }
+
+    fn write_snapshot(&self, snap: &WindowsProxySnapshot) -> Result<()> {
+        use windows_sys::Win32::System::Registry::{KEY_WRITE, RegCloseKey};
+
+        let hkey = Self::open_key(KEY_WRITE)?;
+        let res = (|| {
+            Self::set_or_delete_dword(hkey, "ProxyEnable", snap.proxy_enable)?;
+            Self::set_or_delete_sz(hkey, "ProxyServer", snap.proxy_server.as_deref())?;
+            Self::set_or_delete_sz(hkey, "ProxyOverride", snap.proxy_override.as_deref())?;
+            Ok(())
+        })();
+        // SAFETY: `hkey` was opened by `RegOpenKeyExW` and is closed exactly once.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        res
+    }
+
+    fn broadcast_refresh(&self) -> Result<()> {
+        use windows_sys::Win32::Networking::WinInet::{
+            INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+        };
+
+        // SAFETY: Passing NULL HINTERNET + NULL buffer + 0 length is the documented WinINet
+        // invocation for broadcasting system-wide proxy setting changes.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = InternetSetOptionW(
+                std::ptr::null(),
+                INTERNET_OPTION_SETTINGS_CHANGED,
+                std::ptr::null(),
+                0,
+            );
+            let _ = InternetSetOptionW(
+                std::ptr::null(),
+                INTERNET_OPTION_REFRESH,
+                std::ptr::null(),
+                0,
+            );
+        }
+        Ok(())
     }
 }
 
 /// Callback executing a [`SysProxyCommand`].
 pub type SysProxyExecutor = Arc<dyn Fn(&SysProxyCommand) -> Result<()> + Send + Sync>;
 
+struct WindowsRestoreState {
+    store: Arc<dyn WindowsProxyStore>,
+    previous: WindowsProxySnapshot,
+}
+
 /// RAII guard that enables the OS system proxy and guarantees restoration on drop.
 pub struct SystemProxyGuard {
     backend: SystemProxyBackend,
     disable_cmds: Mutex<Vec<SysProxyCommand>>,
     executor: SysProxyExecutor,
+    windows_restore: Mutex<Option<WindowsRestoreState>>,
 }
 
 impl std::fmt::Debug for SystemProxyGuard {
@@ -329,9 +703,23 @@ impl SystemProxyGuard {
         let backend = SystemProxyBackend::detect();
         if backend == SystemProxyBackend::Unsupported {
             return Err(ZurvanError::Other(
-                "no supported desktop system proxy backend detected (expected GNOME gsettings, KDE kwriteconfig, or macOS networksetup)".into(),
+                "no supported desktop system proxy backend detected (expected Windows WinINet, GNOME gsettings, KDE kwriteconfig, or macOS networksetup)".into(),
             ));
         }
+
+        #[cfg(windows)]
+        if backend == SystemProxyBackend::Windows {
+            let guard = Self::enable_windows_with_store(cfg, Arc::new(NativeWindowsProxyStore))?;
+            info!(
+                ?backend,
+                host = %cfg.host,
+                http_port = cfg.http_port,
+                socks_port = cfg.socks_port,
+                "Windows system proxy enabled"
+            );
+            return Ok(guard);
+        }
+
         let exec: SysProxyExecutor = Arc::new(run_sysproxy_command);
         let guard = Self::enable_with(backend, cfg, exec)?;
         info!(
@@ -342,6 +730,33 @@ impl SystemProxyGuard {
             "system proxy enabled"
         );
         Ok(guard)
+    }
+
+    #[cfg(any(windows, test))]
+    fn enable_windows_with_store(
+        cfg: &SystemProxyConfig,
+        store: Arc<dyn WindowsProxyStore>,
+    ) -> Result<Self> {
+        let previous = store.read_snapshot()?;
+        let desired = WindowsProxySnapshot {
+            proxy_enable: Some(1),
+            proxy_server: Some(format_windows_proxy_server(cfg)),
+            proxy_override: Some(format_windows_proxy_override(&cfg.bypass)),
+        };
+        if let Err(err) = store.write_snapshot(&desired) {
+            warn!(error = %err, "Windows system proxy registry write failed; rolling back");
+            let _ = store.write_snapshot(&previous);
+            let _ = store.broadcast_refresh();
+            return Err(err);
+        }
+        let _ = store.broadcast_refresh();
+
+        Ok(Self {
+            backend: SystemProxyBackend::Windows,
+            disable_cmds: Mutex::new(Vec::new()),
+            executor: Arc::new(|_| Ok(())),
+            windows_restore: Mutex::new(Some(WindowsRestoreState { store, previous })),
+        })
     }
 
     /// Enable the system proxy using a custom backend and command executor (for testing).
@@ -365,6 +780,7 @@ impl SystemProxyGuard {
             backend,
             disable_cmds: Mutex::new(disable_cmds),
             executor,
+            windows_restore: Mutex::new(None),
         })
     }
 
@@ -375,6 +791,18 @@ impl SystemProxyGuard {
 
     /// Restore the OS system proxy immediately (idempotent).
     pub fn restore_now(&self) {
+        if let Ok(mut win_slot) = self.windows_restore.lock()
+            && let Some(state) = win_slot.take()
+        {
+            debug!("restoring Windows system proxy registry snapshot");
+            if let Err(err) = state.store.write_snapshot(&state.previous) {
+                warn!(error = %err, "failed to restore Windows system proxy registry values");
+            }
+            if let Err(err) = state.store.broadcast_refresh() {
+                warn!(error = %err, "failed to broadcast WinINet proxy refresh");
+            }
+        }
+
         if let Ok(mut cmds) = self.disable_cmds.lock() {
             for cmd in cmds.drain(..) {
                 debug!(program = %cmd.program, args = ?cmd.args, "restoring system proxy");
@@ -407,4 +835,101 @@ fn run_sysproxy_command(cmd: &SysProxyCommand) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct MockWindowsStore {
+        state: Mutex<WindowsProxySnapshot>,
+        refreshes: AtomicUsize,
+    }
+
+    impl MockWindowsStore {
+        fn new(initial: WindowsProxySnapshot) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(initial),
+                refreshes: AtomicUsize::new(0),
+            })
+        }
+
+        fn current(&self) -> WindowsProxySnapshot {
+            self.state.lock().unwrap().clone()
+        }
+    }
+
+    impl WindowsProxyStore for MockWindowsStore {
+        fn read_snapshot(&self) -> Result<WindowsProxySnapshot> {
+            Ok(self.current())
+        }
+
+        fn write_snapshot(&self, snap: &WindowsProxySnapshot) -> Result<()> {
+            *self.state.lock().unwrap() = snap.clone();
+            Ok(())
+        }
+
+        fn broadcast_refresh(&self) -> Result<()> {
+            self.refreshes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn windows_proxy_server_and_override_formatting() {
+        let mixed = SystemProxyConfig::local_mixed("127.0.0.1", 1080);
+        assert_eq!(format_windows_proxy_server(&mixed), "127.0.0.1:1080");
+
+        let split = SystemProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 8080,
+            socks_port: 1080,
+            bypass: mixed.bypass.clone(),
+        };
+        assert_eq!(
+            format_windows_proxy_server(&split),
+            "http=127.0.0.1:8080;https=127.0.0.1:8080;socks=127.0.0.1:1080"
+        );
+
+        let override_str = format_windows_proxy_override(&mixed.bypass);
+        assert!(override_str.starts_with("localhost;127.*;10.*;172.16.*;"));
+        assert!(override_str.contains("172.31.*"));
+        assert!(override_str.contains("192.168.*"));
+        assert!(override_str.ends_with(";<local>"));
+        assert!(!override_str.contains("::1"));
+    }
+
+    #[test]
+    fn windows_sysproxy_guard_snapshots_applies_and_restores_exact_state() {
+        let initial = WindowsProxySnapshot {
+            proxy_enable: Some(0),
+            proxy_server: None,
+            proxy_override: Some("corp.internal;<local>".to_owned()),
+        };
+        let store = MockWindowsStore::new(initial.clone());
+        let cfg = SystemProxyConfig::local_mixed("127.0.0.1", 1080);
+
+        {
+            let guard =
+                SystemProxyGuard::enable_windows_with_store(&cfg, Arc::clone(&store) as _).unwrap();
+            assert_eq!(guard.backend(), SystemProxyBackend::Windows);
+            let active = store.current();
+            assert_eq!(active.proxy_enable, Some(1));
+            assert_eq!(active.proxy_server.as_deref(), Some("127.0.0.1:1080"));
+            assert!(
+                active
+                    .proxy_override
+                    .as_deref()
+                    .unwrap()
+                    .contains("<local>")
+            );
+            assert_eq!(store.refreshes.load(Ordering::Relaxed), 1);
+        }
+
+        // Drop restores exact initial state (including deleting ProxyServer = None) and broadcasts refresh.
+        assert_eq!(store.current(), initial);
+        assert_eq!(store.refreshes.load(Ordering::Relaxed), 2);
+    }
 }

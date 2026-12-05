@@ -1,6 +1,8 @@
 //! Linux transparent proxying (`TPROXY` TCP+UDP, `REDIRECT` `SO_ORIGINAL_DST`, and auto-`nftables`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 

@@ -435,7 +435,7 @@ impl ZurvanEngine {
                     InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
                 )
             });
-            zurvan_net::set_default_outbound_fwmark(needs_bypass.then_some(0xFF));
+            configure_tun_egress_bypass(needs_bypass);
             for inbound_cfg in &config.inbounds {
                 if let Some(spec) = ListenerSpec::from_inbound(inbound_cfg) {
                     let active = spawn_live_inbound(
@@ -504,7 +504,7 @@ impl ZurvanEngine {
                     InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
                 )
             });
-            zurvan_net::set_default_outbound_fwmark(needs_bypass.then_some(0xFF));
+            configure_tun_egress_bypass(needs_bypass);
             for spec in &diff.added {
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
                     let active = spawn_live_inbound(
@@ -600,7 +600,36 @@ impl ZurvanEngine {
                 "graceful shutdown deadline expired with active sessions"
             );
         }
+        configure_tun_egress_bypass(false);
         remaining
+    }
+}
+
+fn configure_tun_egress_bypass(enabled: bool) {
+    zurvan_net::set_default_outbound_fwmark(enabled.then_some(0xFF));
+    #[cfg(windows)]
+    {
+        if enabled {
+            match zurvan_net::detect_default_egress_interface() {
+                Ok((if_idx, alias)) => {
+                    info!(
+                        if_index = if_idx,
+                        interface = %alias,
+                        "detected Windows physical egress NIC for TUN loop prevention"
+                    );
+                    zurvan_net::set_default_outbound_if_index(Some(if_idx));
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to detect Windows physical egress NIC; outbound sockets will not bind IP_UNICAST_IF"
+                    );
+                    zurvan_net::set_default_outbound_if_index(None);
+                }
+            }
+        } else {
+            zurvan_net::set_default_outbound_if_index(None);
+        }
     }
 }
 
@@ -1581,6 +1610,24 @@ fn build_dns_engine_from_config(
     builder.build().ok()
 }
 
+/// Configure Windows console output/input code pages to UTF-8 (`CP_UTF8` = 65001)
+/// so Unicode and emoji outbound names render cleanly in PowerShell and Windows Terminal.
+/// No-op on non-Windows platforms.
+pub fn init_console_utf8() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+        const CP_UTF8: u32 = 65001;
+        // SAFETY: `SetConsoleOutputCP` and `SetConsoleCP` are safe Win32 console API calls
+        // that take a plain code page integer and return a BOOL status.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = SetConsoleOutputCP(CP_UTF8);
+            let _ = SetConsoleCP(CP_UTF8);
+        }
+    }
+}
+
 /// Wait for the next OS lifecycle signal (`SIGHUP` -> Reload, `SIGINT`/`SIGTERM` -> Shutdown).
 #[cfg(unix)]
 pub async fn wait_for_signal() -> Result<SignalEvent> {
@@ -1597,8 +1644,63 @@ pub async fn wait_for_signal() -> Result<SignalEvent> {
     }
 }
 
-/// Non-Unix fallback signal waiter (`Ctrl-C` -> Shutdown).
-#[cfg(not(unix))]
+/// Windows console signal waiter catching `CTRL_C_EVENT`, `CTRL_BREAK_EVENT`,
+/// `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, and `CTRL_SHUTDOWN_EVENT` via
+/// `SetConsoleCtrlHandler` so closing the terminal window still executes full RAII teardown.
+#[cfg(windows)]
+pub async fn wait_for_signal() -> Result<SignalEvent> {
+    use std::sync::OnceLock;
+    use tokio::sync::Notify;
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        SetConsoleCtrlHandler,
+    };
+
+    static WIN_SHUTDOWN_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+    static HANDLER_REGISTERED: OnceLock<()> = OnceLock::new();
+
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT => {
+                if let Some(notify) = WIN_SHUTDOWN_NOTIFY.get() {
+                    notify.notify_waiters();
+                }
+                // Give the async runtime a brief window to execute RAII teardown on window close
+                // before Windows forcibly terminates the process (~5s OS budget for CTRL_CLOSE_EVENT).
+                if matches!(
+                    ctrl_type,
+                    CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+                ) {
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    let notify = Arc::clone(WIN_SHUTDOWN_NOTIFY.get_or_init(|| Arc::new(Notify::new())));
+    HANDLER_REGISTERED.get_or_init(|| {
+        // SAFETY: `console_ctrl_handler` is a valid `extern "system"` callback with static lifetime.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+    });
+
+    tokio::select! {
+        () = notify.notified() => Ok(SignalEvent::Shutdown),
+        res = tokio::signal::ctrl_c() => {
+            res.map_err(ZurvanError::Io)?;
+            Ok(SignalEvent::Shutdown)
+        }
+    }
+}
+
+/// Non-Unix, non-Windows fallback signal waiter (`Ctrl-C` -> Shutdown).
+#[cfg(not(any(unix, windows)))]
 pub async fn wait_for_signal() -> Result<SignalEvent> {
     tokio::signal::ctrl_c().await.map_err(ZurvanError::Io)?;
     Ok(SignalEvent::Shutdown)

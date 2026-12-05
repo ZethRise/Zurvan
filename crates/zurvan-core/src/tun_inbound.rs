@@ -140,11 +140,49 @@ impl Inbound for TunInbound {
                 // `_route_guard` drops here, rolling back all routes cleanly.
                 res
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            {
+                let device = zurvan_tun::WindowsTunDevice::open(&self.tun_cfg)?;
+                let mut route_cfg = self.route_cfg.clone();
+                route_cfg.interface = device.name().to_owned();
+                route_cfg.interface_luid = Some(device.adapter_luid());
+                route_cfg.inet4_address = self.tun_cfg.inet4_address;
+                route_cfg.inet6_address = self.tun_cfg.inet6_address;
+                route_cfg.mtu = self.tun_cfg.mtu;
+                if route_cfg.egress_if_index.is_none() {
+                    route_cfg.egress_if_index = zurvan_net::default_outbound_if_index();
+                }
+
+                let _route_guard: Option<RouteGuard> = if route_cfg.auto_route {
+                    info!(
+                        tag = %self.tag,
+                        interface = %route_cfg.interface,
+                        luid = device.adapter_luid(),
+                        egress_if = ?route_cfg.egress_if_index,
+                        "installing Windows Wintun IP, DNS, and split-default routes"
+                    );
+                    Some(RouteGuard::apply_system(&route_cfg)?)
+                } else {
+                    None
+                };
+
+                let res = run_tun_device_loop(
+                    &self.tag,
+                    Arc::new(device),
+                    self.stack_cfg,
+                    Arc::clone(&self.handler),
+                    cancel,
+                )
+                .await;
+                // `_route_guard` drops here first (deleting routes & clearing DNS),
+                // then `device` drops (stopping reader thread & closing Wintun adapter).
+                res
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             {
                 let _ = cancel;
                 Err(ZurvanError::Other(
-                    "live TUN device opening is currently implemented for Linux (/dev/net/tun)"
+                    "live TUN device opening is currently implemented for Linux (/dev/net/tun) and Windows (Wintun)"
                         .into(),
                 ))
             }

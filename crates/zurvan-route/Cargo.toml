@@ -28,6 +28,14 @@ tokio.workspace = true
 tracing.workspace = true
 zurvan-common.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 criterion.workspace = true
 tempfile.workspace = true

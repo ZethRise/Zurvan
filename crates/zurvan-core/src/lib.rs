@@ -1,6 +1,8 @@
-#![forbid(unsafe_code)]
 //! Unified Zurvan proxy engine: outbound chaining, groups, circuit breakers,
 //! zero-downtime `arc-swap` hot reload, and graceful lifecycle orchestration.
+//!
+//! Inherits workspace `deny(unsafe_code)` with narrowly scoped `unsafe` isolated to
+//! Windows console signal/UTF-8 and Win32 Registry/WinINet system proxy FFI.
 
 pub mod lifecycle;
 pub mod observatory;
@@ -14,7 +16,8 @@ pub mod tun_inbound;
 
 pub use lifecycle::{
     CoreSnapshot, ListenerDiff, ListenerSpec, SignalEvent, ZurvanEngine,
-    build_outbounds_from_config, build_outbounds_with_observatory, diff_listeners, wait_for_signal,
+    build_outbounds_from_config, build_outbounds_with_observatory, diff_listeners,
+    init_console_utf8, wait_for_signal,
 };
 pub use observatory::{Observatory, ObservatoryGroupSpec, ObservatoryNodeStatus};
 pub use outbound::{
@@ -35,7 +38,8 @@ pub use subscription::{
 };
 pub use sysproxy::{
     SysProxyCommand, SysProxyExecutor, SystemProxyBackend, SystemProxyConfig, SystemProxyGuard,
-    build_system_proxy_plan,
+    WindowsProxySnapshot, build_system_proxy_plan, format_windows_proxy_override,
+    format_windows_proxy_server, read_windows_system_proxy,
 };
 pub use tproxy_inbound::{TproxyInbound, TransparentMode};
 pub use tun_inbound::{TunInbound, run_tun_device_loop};

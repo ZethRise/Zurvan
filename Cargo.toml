@@ -53,6 +53,7 @@ quinn-proto = { version = "0.11", default-features = false }
 tokio-tungstenite = "0.26"
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
+windows-sys = "0.61"
 
 # Concurrency & data structures
 arc-swap = "1"
