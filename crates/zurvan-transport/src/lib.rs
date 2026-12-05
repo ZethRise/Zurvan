@@ -14,7 +14,10 @@ pub use grpc::{GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame};
 pub use httpupgrade::{
     HttpUpgradeConfig, HttpUpgradeStream, httpupgrade_accept, httpupgrade_connect,
 };
-pub use mask::{FragmentedStream, TcpFragmentConfig, UdpWireMask, write_fragmented_tcp};
+pub use mask::{
+    FragmentedStream, TcpFragmentConfig, UdpWireMask, default_tcp_fragment, send_udp_noise,
+    set_default_tcp_fragment, write_fragmented_tcp,
+};
 pub use mux::{MuxConfig, MuxSession, MuxStream};
 pub use quic::{
     BrutalConfig, BrutalController, QuicBiStream, QuicCongestionControl, QuicOptions,
@@ -22,8 +25,8 @@ pub use quic::{
 };
 pub use ws::{WsConfig, WsStream};
 pub use xhttp::{
-    AdaptivePaddingProfile, DownloadSettings, XhttpConfig, XhttpMode, XhttpReorderBuffer,
-    XhttpSession, XhttpSessionRegistry,
+    AdaptivePaddingProfile, DownloadSettings, XhttpConfig, XhttpH2Stream, XhttpMode,
+    XhttpReorderBuffer, XhttpSession, XhttpSessionRegistry,
 };
 
 #[cfg(test)]

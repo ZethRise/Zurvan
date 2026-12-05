@@ -10,6 +10,7 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub uid: u32,
     pub name: String,
+    pub exe_path: Option<String>,
 }
 
 /// Resolves the owning local process (`pid`, `uid`, `name`) for `local_addr` on Linux via `/proc`.
@@ -87,10 +88,14 @@ fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
                     .unwrap_or_default()
                     .trim()
                     .to_owned();
+                let exe_path = std::fs::read_link(entry.path().join("exe"))
+                    .ok()
+                    .and_then(|p| p.to_str().map(str::to_owned));
                 return Some(ProcessInfo {
                     pid,
                     uid,
                     name: comm,
+                    exe_path,
                 });
             }
         }

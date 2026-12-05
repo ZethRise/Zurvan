@@ -353,3 +353,190 @@ impl XhttpSessionRegistry {
         self.sessions.is_empty()
     }
 }
+
+/// Bidirectional [`zurvan_common::ProxyStream`] running XHTTP `stream-one` over HTTP/2 (`h2`).
+///
+/// Sends a streaming `POST <path>` with non-uniform `X-Padding` (matching Xray-core v25/v26
+/// XHTTP `stream-one` / `auto` over TLS+H2) and streams raw proxy bytes as HTTP/2 `DATA` frames.
+#[derive(Debug)]
+pub struct XhttpH2Stream {
+    send: h2::SendStream<Bytes>,
+    recv: h2::RecvStream,
+    buffered_in: Bytes,
+}
+
+impl XhttpH2Stream {
+    /// Open a client-side XHTTP `stream-one` HTTP/2 stream over `io`.
+    pub async fn connect<S: zurvan_common::ProxyStream>(
+        io: S,
+        host: &str,
+        path: &str,
+        padding: &AdaptivePaddingProfile,
+    ) -> Result<Self> {
+        let (mut client, conn) = h2::client::handshake(io)
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 handshake: {err}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let norm_path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let x_pad = padding.generate_header_value();
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(format!("https://{host}{norm_path}"))
+            .header("x-padding", x_pad)
+            .header("content-type", "application/octet-stream")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            )
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp request build: {err}")))?;
+
+        let (resp_fut, send) = client
+            .send_request(req, false)
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp send_request: {err}")))?;
+        let resp = resp_fut
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp response: {err}")))?;
+        if !resp.status().is_success() {
+            return Err(ZurvanError::Protocol(format!(
+                "xhttp server returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        Ok(Self {
+            send,
+            recv: resp.into_body(),
+            buffered_in: Bytes::new(),
+        })
+    }
+
+    /// Accept a single server-side XHTTP `stream-one` HTTP/2 stream on `io`.
+    pub async fn accept_one<S: zurvan_common::ProxyStream>(io: S) -> Result<(String, Self)> {
+        let mut server = h2::server::handshake(io)
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 server handshake: {err}")))?;
+        let Some(next) = server.accept().await else {
+            return Err(ZurvanError::Closed(
+                "xhttp h2 connection closed before request",
+            ));
+        };
+        let (req, mut respond) =
+            next.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?;
+        let path = req.uri().path().to_owned();
+        let recv = req.into_body();
+
+        let resp = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .header("cache-control", "no-store")
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp response build: {err}")))?;
+        let send = respond
+            .send_response(resp, false)
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp send_response: {err}")))?;
+
+        tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+
+        Ok((
+            path,
+            Self {
+                send,
+                recv,
+                buffered_in: Bytes::new(),
+            },
+        ))
+    }
+}
+
+impl tokio::io::AsyncRead for XhttpH2Stream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.buffered_in.is_empty() {
+            let take = self.buffered_in.len().min(buf.remaining());
+            let chunk = self.buffered_in.split_to(take);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match self.recv.poll_data(cx) {
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    let _ = self.recv.flow_control().release_capacity(chunk.len());
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        self.buffered_in = chunk.slice(take..);
+                    }
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::other(err.to_string())));
+                }
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for XhttpH2Stream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let max_chunk = buf.len().min(16 * 1024);
+        self.send.reserve_capacity(max_chunk);
+        match self.send.poll_capacity(cx) {
+            std::task::Poll::Ready(Some(Ok(cap))) => {
+                let send_len = cap.min(max_chunk);
+                self.send
+                    .send_data(Bytes::copy_from_slice(&buf[..send_len]), false)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                std::task::Poll::Ready(Ok(send_len))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                std::task::Poll::Ready(Err(std::io::Error::other(err.to_string())))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "xhttp h2 send stream closed",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let _ = self.send.send_data(Bytes::new(), true);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl zurvan_common::ProxyStream for XhttpH2Stream {}

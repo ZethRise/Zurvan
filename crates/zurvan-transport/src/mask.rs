@@ -39,6 +39,83 @@ impl Default for TcpFragmentConfig {
     }
 }
 
+impl TcpFragmentConfig {
+    /// Parse a compact CLI/config spec like `"10-40:5-15"` (`min_len-max_len:min_ms-max_ms`)
+    /// or `"10-40"` (default 1–5 ms delay).
+    pub fn parse_spec(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::default());
+        }
+        let (len_part, delay_part) = match trimmed.split_once(':') {
+            Some((l, d)) => (l, Some(d)),
+            None => (trimmed, None),
+        };
+        let (min_len, max_len) = parse_u64_range(len_part)?;
+        let (min_ms, max_ms) = match delay_part {
+            Some(d) => parse_u64_range(d)?,
+            None => (1, 5),
+        };
+        Ok(Self {
+            min_len: usize::try_from(min_len.max(1)).unwrap_or(16),
+            max_len: usize::try_from(max_len.max(min_len).max(1)).unwrap_or(64),
+            min_delay: Duration::from_millis(min_ms),
+            max_delay: Duration::from_millis(max_ms.max(min_ms)),
+            max_initial_bytes: 512,
+        })
+    }
+}
+
+fn parse_u64_range(part: &str) -> Result<(u64, u64)> {
+    if let Some((a, b)) = part.split_once('-') {
+        let lo = a.trim().parse::<u64>().map_err(|e| {
+            zurvan_common::ZurvanError::Other(format!("invalid range '{part}': {e}"))
+        })?;
+        let hi = b.trim().parse::<u64>().map_err(|e| {
+            zurvan_common::ZurvanError::Other(format!("invalid range '{part}': {e}"))
+        })?;
+        Ok((lo.min(hi), lo.max(hi)))
+    } else {
+        let v = part.trim().parse::<u64>().map_err(|e| {
+            zurvan_common::ZurvanError::Other(format!("invalid number '{part}': {e}"))
+        })?;
+        Ok((v, v))
+    }
+}
+
+static DEFAULT_TCP_FRAGMENT: std::sync::OnceLock<std::sync::Mutex<Option<TcpFragmentConfig>>> =
+    std::sync::OnceLock::new();
+
+/// Configure a process-wide default [`TcpFragmentConfig`] applied to outbound TLS/REALITY
+/// ClientHello handshakes to defeat SNI-based DPI.
+pub fn set_default_tcp_fragment(cfg: Option<TcpFragmentConfig>) {
+    let cell = DEFAULT_TCP_FRAGMENT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = cfg;
+    }
+}
+
+/// Read the active process-wide [`TcpFragmentConfig`], if enabled.
+pub fn default_tcp_fragment() -> Option<TcpFragmentConfig> {
+    let cell = DEFAULT_TCP_FRAGMENT.get_or_init(|| std::sync::Mutex::new(None));
+    cell.lock().ok().and_then(|g| *g)
+}
+
+/// Send `count` randomized UDP decoy/noise packets to `target` before a QUIC/WG handshake.
+pub async fn send_udp_noise(
+    socket: &tokio::net::UdpSocket,
+    target: std::net::SocketAddr,
+    count: usize,
+    min_len: usize,
+    max_len: usize,
+) -> Result<()> {
+    let mask = UdpWireMask::new(b"zurvan-udp-noise", count, min_len, max_len);
+    for pkt in mask.generate_noise_packets() {
+        let _ = socket.send_to(&pkt, target).await;
+    }
+    Ok(())
+}
+
 /// Splits `payload` into jittered TCP segments and writes them sequentially to `stream`.
 pub async fn write_fragmented_tcp<W: AsyncWrite + Unpin>(
     stream: &mut W,

@@ -39,6 +39,7 @@ zurvan-crypto.workspace = true
 zurvan-net.workspace = true
 zurvan-route.workspace = true
 zurvan-tls.workspace = true
+zurvan-transport.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }

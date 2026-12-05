@@ -17,7 +17,10 @@ use zurvan_tls::{
     BrowserProfile, RealityClient, RealityClientConfig, TlsClient, TlsClientOptions,
     parse_short_id_hex,
 };
-use zurvan_transport::{GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect};
+use zurvan_transport::{
+    AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, XhttpH2Stream,
+    httpupgrade_connect,
+};
 
 use crate::vless::codec::{VlessAddons, VlessCommand, VlessRequest, write_vless_request};
 use crate::vless::vision::VisionStream;
@@ -53,6 +56,11 @@ pub enum VlessTransport {
     Grpc {
         service_name: String,
         host: Option<String>,
+    },
+    Xhttp {
+        path: String,
+        host: Option<String>,
+        mode: Option<String>,
     },
 }
 
@@ -149,10 +157,16 @@ impl VlessOutbound {
             self.config.connect_timeout,
         )
         .await?;
+        let base_io: BoxedStream = if let Some(frag_cfg) = zurvan_transport::default_tcp_fragment()
+        {
+            Box::new(zurvan_transport::FragmentedStream::new(tcp, frag_cfg))
+        } else {
+            Box::new(tcp)
+        };
 
         // 1. Security layer (TLS 1.3 or REALITY)
         let secured: BoxedStream = match &self.config.security {
-            VlessSecurity::None => Box::new(tcp),
+            VlessSecurity::None => base_io,
             VlessSecurity::Tls { server_name, .. } => {
                 let client = self
                     .tls_client
@@ -163,14 +177,14 @@ impl VlessOutbound {
                 } else {
                     server_name.as_str()
                 };
-                Box::new(client.connect(tcp, sni).await?)
+                Box::new(client.connect(base_io, sni).await?)
             }
             VlessSecurity::Reality { .. } => {
                 let client = self
                     .reality_client
                     .as_ref()
                     .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
-                client.connect(tcp).await?
+                client.connect(base_io).await?
             }
         };
 
@@ -196,6 +210,11 @@ impl VlessOutbound {
             VlessTransport::Grpc { service_name, host } => {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
+            }
+            VlessTransport::Xhttp { path, host, .. } => {
+                let h = host.as_deref().unwrap_or(&self.config.server);
+                let pad = AdaptivePaddingProfile::default();
+                Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
             }
         };
 

@@ -628,6 +628,10 @@ pub struct RouteRuleConfig {
     #[serde(default)]
     pub user: Vec<String>,
     #[serde(default)]
+    pub process_name: Vec<String>,
+    #[serde(default)]
+    pub process_uid: Vec<u32>,
+    #[serde(default)]
     pub rule_set: Vec<String>,
     pub outbound: String,
 }

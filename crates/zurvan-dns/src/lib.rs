@@ -13,7 +13,7 @@ pub use fakeip::{FakeIpPool, FakeIpPoolConfig};
 pub use hosts::HostsTable;
 pub use upstream::{
     DnsUpstream, DoHUpstream, FakeIpUpstream, SystemUpstream, TcpUpstream, UdpUpstream,
-    build_query, extract_ips_and_ttl,
+    answer_fakeip_dns_packet, build_query, extract_ips_and_ttl,
 };
 
 #[cfg(test)]

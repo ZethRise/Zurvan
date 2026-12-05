@@ -324,7 +324,8 @@ impl TrojanOutbound {
     ) -> Result<zurvan_common::BoxedStream> {
         use crate::vless::{VlessSecurity, VlessTransport};
         use zurvan_transport::{
-            GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, httpupgrade_connect,
+            AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig, WsConfig,
+            WsStream, XhttpH2Stream, default_tcp_fragment, httpupgrade_connect,
         };
 
         let tcp = zurvan_net::connect_tcp_host(
@@ -333,9 +334,14 @@ impl TrojanOutbound {
             self.config.connect_timeout,
         )
         .await?;
+        let base_io: zurvan_common::BoxedStream = if let Some(frag_cfg) = default_tcp_fragment() {
+            Box::new(FragmentedStream::new(tcp, frag_cfg))
+        } else {
+            Box::new(tcp)
+        };
 
         let secured: zurvan_common::BoxedStream = match &self.config.security {
-            VlessSecurity::None => Box::new(tcp),
+            VlessSecurity::None => base_io,
             VlessSecurity::Tls { server_name, .. } => {
                 let client = self
                     .tls_client
@@ -346,14 +352,14 @@ impl TrojanOutbound {
                 } else {
                     server_name.as_str()
                 };
-                Box::new(client.connect(tcp, sni).await?)
+                Box::new(client.connect(base_io, sni).await?)
             }
             VlessSecurity::Reality { .. } => {
                 let client = self
                     .reality_client
                     .as_ref()
                     .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
-                client.connect(tcp).await?
+                client.connect(base_io).await?
             }
         };
 
@@ -378,6 +384,11 @@ impl TrojanOutbound {
             VlessTransport::Grpc { service_name, host } => {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
+            }
+            VlessTransport::Xhttp { path, host, .. } => {
+                let h = host.as_deref().unwrap_or(&self.config.server);
+                let pad = AdaptivePaddingProfile::default();
+                Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
             }
         };
 

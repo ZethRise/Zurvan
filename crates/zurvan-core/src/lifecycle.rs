@@ -18,6 +18,7 @@ use zurvan_config::{
     BlockMode as CfgBlockMode, Config, InboundConfig, InboundSettings, OutboundSettings,
     TransportConfig, validate_config,
 };
+use zurvan_dns::{FakeIpPool, FakeIpPoolConfig, answer_fakeip_dns_packet};
 use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
     AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound, DirectOutbound,
@@ -27,7 +28,9 @@ use zurvan_proto::{
     VlessInbound, VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessServerSecurity,
     VlessTransport, VlessUserTable,
 };
-use zurvan_route::{RouteContext, Router, RuleSpec};
+use zurvan_route::{
+    RouteContext, Router, RuleSpec, SniffConfig, lookup_process_by_socket, sniff_stream,
+};
 use zurvan_tun::{TunConfig, TunRouteConfig};
 
 use crate::outbound::{CircuitBreakerConfig, GenerationCounter, OutboundManager};
@@ -105,6 +108,9 @@ pub struct CoreSnapshot {
     pub router: Arc<Router>,
     pub outbounds: Arc<OutboundManager>,
     pub listeners: Vec<ListenerSpec>,
+    pub fakeip: Option<Arc<FakeIpPool>>,
+    pub inbound_sniff: BTreeMap<String, (bool, bool)>,
+    pub has_process_rules: bool,
 }
 
 impl std::fmt::Debug for CoreSnapshot {
@@ -139,14 +145,49 @@ struct LiveSessionHandler {
 }
 
 impl SessionHandler for LiveSessionHandler {
+    #[allow(clippy::too_many_lines)]
     fn handle_tcp(
         &self,
-        meta: SessionMeta,
+        mut meta: SessionMeta,
         mut inbound_stream: BoxedStream,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
+
+            // 1. Reverse-lookup FakeIP destination to restore the real domain name.
+            if let Host::Ip(ip) = meta.destination.host
+                && let Some(pool) = &snap.fakeip
+                && let Some(domain) = pool.lookup_domain(ip)
+            {
+                meta.destination.host = Host::Domain(domain.to_string());
+            }
+
+            // 2. Live protocol sniffer (TLS SNI / HTTP Host / BitTorrent) when enabled on inbound.
+            if let Some(&(sniff_enabled, override_dst)) =
+                snap.inbound_sniff.get(meta.inbound_tag.as_ref())
+                && sniff_enabled
+            {
+                let (maybe_sniff, peeked) =
+                    sniff_stream(inbound_stream, SniffConfig::default()).await?;
+                inbound_stream = Box::new(peeked);
+                if let Some(sniff_res) = maybe_sniff {
+                    meta.sniffed_protocol = Some(sniff_res.protocol.as_str().to_owned());
+                    if let Some(sniffed_domain) = sniff_res.domain
+                        && (override_dst || matches!(meta.destination.host, Host::Ip(_)))
+                    {
+                        meta.destination.host = Host::Domain(sniffed_domain);
+                    }
+                }
+            }
+
+            // 3. Optional Linux process-name / UID attribution when rules reference processes.
+            let proc_info = if snap.has_process_rules {
+                lookup_process_by_socket(meta.source, meta.network)
+            } else {
+                None
+            };
+
             let (domain, dest_ip) = match &meta.destination.host {
                 Host::Domain(d) => (Some(d.as_str()), None),
                 Host::Ip(ip) => (None, Some(*ip)),
@@ -159,14 +200,15 @@ impl SessionHandler for LiveSessionHandler {
                 dest_ip,
                 dest_port: meta.destination.port,
                 user_id: meta.user_id.as_deref(),
-                process_name: None,
-                process_uid: None,
+                process_name: proc_info.as_ref().map(|p| p.name.as_str()),
+                process_uid: proc_info.as_ref().map(|p| p.uid),
             };
             let decision = snap.router.route(&ctx);
             debug!(
                 inbound = %meta.inbound_tag,
                 dest = %meta.destination,
                 outbound = %decision.outbound,
+                process = ?proc_info.as_ref().map(|p| p.name.as_str()),
                 "routing TCP session"
             );
 
@@ -195,22 +237,60 @@ impl SessionHandler for LiveSessionHandler {
 
     fn handle_udp(
         &self,
-        meta: SessionMeta,
+        mut meta: SessionMeta,
         client_pkt: BoxedPacketConn,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
+
+            // 1. Transparent DNS port-53 FakeIP hijack (prevents DNS leaks in TUN mode).
+            if meta.destination.port == 53
+                && let Some(pool) = &snap.fakeip
+            {
+                let mut dns_buf = vec![0_u8; 4096];
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Ok(()),
+                        res = client_pkt.recv_from(&mut dns_buf) => {
+                            let (n, target) = res?;
+                            if let Ok(Some(reply)) = answer_fakeip_dns_packet(pool, &dns_buf[..n]) {
+                                let _ = client_pkt.send_to(&reply, &target).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Reverse-lookup FakeIP destination for UDP flows.
+            if let Host::Ip(ip) = meta.destination.host
+                && let Some(pool) = &snap.fakeip
+                && let Some(domain) = pool.lookup_domain(ip)
+            {
+                meta.destination.host = Host::Domain(domain.to_string());
+            }
+
+            let proc_info = if snap.has_process_rules {
+                lookup_process_by_socket(meta.source, meta.network)
+            } else {
+                None
+            };
+
+            let (domain, dest_ip) = match &meta.destination.host {
+                Host::Domain(d) => (Some(d.as_str()), None),
+                Host::Ip(ip) => (None, Some(*ip)),
+            };
             let ctx = RouteContext {
                 inbound_tag: &meta.inbound_tag,
                 network: meta.network,
                 protocol: None,
-                domain: None,
-                dest_ip: None,
+                domain,
+                dest_ip,
                 dest_port: meta.destination.port,
                 user_id: meta.user_id.as_deref(),
-                process_name: None,
-                process_uid: None,
+                process_name: proc_info.as_ref().map(|p| p.name.as_str()),
+                process_uid: proc_info.as_ref().map(|p| p.uid),
             };
             let decision = snap.router.route(&ctx);
             let outbound = snap.outbounds.get(&decision.outbound).ok_or_else(|| {
@@ -285,12 +365,22 @@ impl ZurvanEngine {
             .collect();
 
         let root_cancel = RootCancellation::new();
+        let fakeip = build_fakeip_from_config(&config);
+        let inbound_sniff = build_inbound_sniff_map(&config);
+        let has_process_rules = config
+            .route
+            .rules
+            .iter()
+            .any(|r| !r.process_name.is_empty() || !r.process_uid.is_empty());
         let snap = Arc::new(ArcSwap::from_pointee(CoreSnapshot {
             generation: gen_id,
             config: config.clone(),
             router,
             outbounds,
             listeners: listeners.clone(),
+            fakeip,
+            inbound_sniff,
+            has_process_rules,
         }));
 
         let mut active_map = BTreeMap::new();
@@ -386,12 +476,22 @@ impl ZurvanEngine {
             }
         }
 
+        let fakeip = build_fakeip_from_config(&new_config).or_else(|| old_snap.fakeip.clone());
+        let inbound_sniff = build_inbound_sniff_map(&new_config);
+        let has_process_rules = new_config
+            .route
+            .rules
+            .iter()
+            .any(|r| !r.process_name.is_empty() || !r.process_uid.is_empty());
         let new_snap = Arc::new(CoreSnapshot {
             generation: gen_id,
             config: new_config,
             router: new_router,
             outbounds: new_outbounds,
             listeners: new_listeners,
+            fakeip,
+            inbound_sniff,
+            has_process_rules,
         });
 
         self.snapshot.store(new_snap);
@@ -701,6 +801,11 @@ pub fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
                             .unwrap_or_else(|| "GunService".to_owned()),
                         host: None,
                     },
+                    Some(TransportConfig::Xhttp { path, host, mode }) => VlessTransport::Xhttp {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: host.clone(),
+                        mode: mode.clone(),
+                    },
                     _ => VlessTransport::Raw,
                 };
                 let vless_ob = VlessOutbound::new(VlessOutboundConfig {
@@ -771,6 +876,11 @@ pub fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
                             .clone()
                             .unwrap_or_else(|| "GunService".to_owned()),
                         host: None,
+                    },
+                    Some(TransportConfig::Xhttp { path, host, mode }) => VlessTransport::Xhttp {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: host.clone(),
+                        mode: mode.clone(),
                     },
                     _ => VlessTransport::Raw,
                 };
@@ -867,6 +977,29 @@ pub fn build_outbounds_from_config(cfg: &Config) -> Result<OutboundManager> {
     Ok(mgr)
 }
 
+fn build_fakeip_from_config(cfg: &Config) -> Option<Arc<FakeIpPool>> {
+    let fake_cfg = cfg
+        .dns
+        .as_ref()
+        .and_then(|d| d.fakeip.as_ref())
+        .filter(|f| f.enabled)?;
+    let mut pool_cfg = FakeIpPoolConfig::default();
+    if let IpNet::V4(v4) = fake_cfg.inet4_range {
+        pool_cfg.inet4_range = v4;
+    }
+    if let Some(IpNet::V6(v6)) = fake_cfg.inet6_range {
+        pool_cfg.inet6_range = Some(v6);
+    }
+    Some(Arc::new(FakeIpPool::new(pool_cfg)))
+}
+
+fn build_inbound_sniff_map(cfg: &Config) -> BTreeMap<String, (bool, bool)> {
+    cfg.inbounds
+        .iter()
+        .map(|ib| (ib.tag.clone(), (ib.sniff, ib.sniff_override_destination)))
+        .collect()
+}
+
 fn build_router_from_config(cfg: &Config) -> Result<Router> {
     let default_tag = cfg
         .route
@@ -880,11 +1013,15 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
         .map(|rule| RuleSpec {
             outbound: rule.outbound.clone(),
             inbounds: rule.inbound.clone(),
+            protocols: rule.protocol.clone(),
             domains: rule.domain.clone(),
             domain_suffixes: rule.domain_suffix.clone(),
             domain_keywords: rule.domain_keyword.clone(),
             ip_cidrs: rule.ip_cidr.clone(),
             ports: rule.port.clone(),
+            users: rule.user.clone(),
+            process_names: rule.process_name.clone(),
+            process_uids: rule.process_uid.clone(),
             ..RuleSpec::default()
         })
         .collect();

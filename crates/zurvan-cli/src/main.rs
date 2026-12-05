@@ -88,6 +88,14 @@ enum Command {
         #[arg(long = "tproxy-port", default_value_t = 12345)]
         tproxy_port: u16,
 
+        /// Enable client-side TLS ClientHello fragmentation to defeat SNI DPI (optional `min-max:min_ms-max_ms`, e.g. `10-40:5-15`).
+        #[arg(long = "fragment", num_args = 0..=1, default_missing_value = "auto")]
+        fragment: Option<String>,
+
+        /// Enable transparent FakeIP (`198.18.0.0/15`) DNS port-53 hijacking in TUN mode.
+        #[arg(long = "fakeip")]
+        fakeip: bool,
+
         /// Explicitly override config format auto-detection.
         #[arg(long = "format", value_enum)]
         format: Option<FormatArg>,
@@ -261,6 +269,8 @@ fn main() -> ExitCode {
             tun_name,
             tproxy,
             tproxy_port,
+            fragment,
+            fakeip,
             format,
         } => cmd_run(RunOptions {
             config_path: config.as_ref(),
@@ -271,6 +281,8 @@ fn main() -> ExitCode {
             tun_name: &tun_name,
             tproxy,
             tproxy_port,
+            fragment: fragment.as_deref(),
+            fakeip,
             format,
         }),
         Command::Check {
@@ -337,6 +349,8 @@ struct RunOptions<'a> {
     tun_name: &'a str,
     tproxy: bool,
     tproxy_port: u16,
+    fragment: Option<&'a str>,
+    fakeip: bool,
     format: Option<FormatArg>,
 }
 
@@ -351,6 +365,8 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         tun_name,
         tproxy,
         tproxy_port,
+        fragment,
+        fakeip,
         format,
     } = opts;
     let _ = tracing_subscriber::fmt()
@@ -415,6 +431,43 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         eprintln!("error: pass either `-c <config>` or `--uri <share-uri>`");
         return ExitCode::FAILURE;
     };
+
+    if let Some(frag_spec) = fragment {
+        match zurvan_transport::TcpFragmentConfig::parse_spec(frag_spec) {
+            Ok(fcfg) => {
+                zurvan_transport::set_default_tcp_fragment(Some(fcfg));
+                println!(
+                    "TLS ClientHello fragmentation enabled ({}-{} B, {}-{} ms)",
+                    fcfg.min_len,
+                    fcfg.max_len,
+                    fcfg.min_delay.as_millis(),
+                    fcfg.max_delay.as_millis()
+                );
+            }
+            Err(err) => {
+                eprintln!("error: invalid --fragment spec '{frag_spec}': {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if fakeip {
+        let dns = cfg.dns.get_or_insert_with(|| zurvan_config::DnsConfig {
+            servers: Vec::new(),
+            rules: Vec::new(),
+            final_server: None,
+            strategy: zurvan_config::DomainStrategy::default(),
+            cache_capacity: 8192,
+            fakeip: None,
+        });
+        if dns.fakeip.is_none() {
+            dns.fakeip = Some(zurvan_config::FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".parse().unwrap_or_else(|_| unreachable!()),
+                inet6_range: "fc00::/18".parse().ok(),
+            });
+        }
+    }
 
     if tun
         && !cfg

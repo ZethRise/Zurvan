@@ -345,6 +345,50 @@ impl DnsUpstream for FakeIpUpstream {
     }
 }
 
+/// Decode a raw wire UDP DNS query packet and synthesize a FakeIP DNS response wire packet
+/// using `pool` (returns `Ok(None)` if the query contains no `A`/`AAAA` questions).
+pub fn answer_fakeip_dns_packet(pool: &FakeIpPool, raw_query: &[u8]) -> Result<Option<Vec<u8>>> {
+    let query = Message::from_bytes(raw_query)
+        .map_err(|err| ZurvanError::Protocol(format!("DNS query decode failed: {err}")))?;
+    let mut resp = Message::new();
+    resp.set_id(query.id());
+    resp.set_message_type(MessageType::Response);
+    resp.set_op_code(OpCode::Query);
+    resp.set_recursion_desired(true);
+    resp.set_recursion_available(true);
+
+    let mut answered = false;
+    for q in query.queries() {
+        resp.add_query(q.clone());
+        let domain = q.name().to_utf8();
+        match q.query_type() {
+            RecordType::A => {
+                let ip = pool.assign_v4(&domain);
+                resp.add_answer(Record::from_rdata(q.name().clone(), 1, RData::A(A(ip))));
+                answered = true;
+            }
+            RecordType::AAAA => {
+                if let Some(ip) = pool.assign_v6(&domain) {
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        1,
+                        RData::AAAA(AAAA(ip)),
+                    ));
+                    answered = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !answered {
+        return Ok(None);
+    }
+    let bytes = resp
+        .to_bytes()
+        .map_err(|err| ZurvanError::Protocol(format!("DNS response encode failed: {err}")))?;
+    Ok(Some(bytes))
+}
+
 /// OS system resolver wrapped as a [`DnsUpstream`].
 #[derive(Debug, Clone)]
 pub struct SystemUpstream {
