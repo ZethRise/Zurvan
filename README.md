@@ -49,15 +49,28 @@ Clients / TUN / TPROXY / SOCKS5 / HTTP / Mixed
   - **TCP & CDN**: VLESS v0 + `xtls-rprx-vision` + `mlkem768x25519plus` (0-RTT), anti-leak XHTTP, AnyTLS, Trojan, Shadowsocks 2022 (SIP022/023), VMess AEAD, WebSocket (0-RTT Early Data), HTTPUpgrade, gRPC, Mux, SOCKS5, HTTP/1.1, Tunnel, and Mixed.
   - **UDP, QUIC & VPN**: Live UDP relay across VLESS, Trojan, and Shadowsocks; `quinn` QUIC with UDP GSO/GRO, Brutal congestion control, and live connection migration; Hysteria 2 (Salamander + port hopping); TUIC v5 (0-RTT TLS exporter); WireGuard / Cloudflare WARP / AmneziaWG; and FinalMask TCP ClientHello fragmentation + UDP wire masking.
 - **Zero-Copy Routing & Split-DNS**: Zero-copy memory-mapped `.zrs` rule-sets (`rkyv` + `bytecheck`), native Xray `.dat` (GeoSite/GeoIP), sing-box `.srs`, and Clash/Mihomo YAML importers, RFC 9001 QUIC Initial SNI sniffer, live split-DNS (`DoH`/`UDP`/`TCP`/`FakeIP`) with `moka` SWR cache, and lock-free persistent FakeIP pool.
-- **TUN, TPROXY & Zero-Downtime Reloads**: Cross-platform userspace TUN stack with RAII route rollback, Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
+- **TUN, TPROXY & Zero-Downtime Reloads**: Full native TUN on **Linux** (`/dev/net/tun` + `ip -batch`) and **Windows** (**Wintun** 4 MiB ring + IP Helper API) with RAII route/DNS rollback, OS System Proxy (Windows WinINet, GNOME, KDE, macOS), per-application process routing, Linux `TPROXY`/`REDIRECT` + auto-`nftables`, outbound `detour` chaining, circuit breakers, and `arc-swap` transactional hot reload (`SIGHUP`) with 0 dropped active sessions.
 - **Control Plane, Mobile FFI & Embedded**: Clash-compatible REST/WebSocket API, zero-restart user/billing API, Prometheus `/metrics`, `zurvan-ffi` C ABI (`--features mobile` tuned for iOS 50 MB ceiling), and `zurvan-lite` embedded builds.
+
+## Cross-Platform Support
+
+| Capability | Linux (`x86_64` / `aarch64`) | Windows (`x86_64` / `aarch64`) | macOS / Android |
+| --- | --- | --- | --- |
+| **SOCKS5 / HTTP / Mixed Proxy** | Full (`tokio` epoll) | Full (`tokio` IOCP, `TCP_NODELAY`) | Full (`tokio` kqueue / epoll) |
+| **System Proxy (`--system-proxy`)** | GNOME (`gsettings`) & KDE (`kwriteconfig5/6`) + RAII restore | Native Registry (`HKCU\...\Internet Settings`) + WinINet instant refresh + RAII restore | macOS `networksetup` (Android: VPN API) |
+| **Full-System TUN (`--tun`)** | Native `/dev/net/tun` + `ip -batch` (`table 2026`) | Native **Wintun** (`wintun.dll`, 4 MiB ring) + IP Helper API (`CreateIpForwardEntry2`, `SetInterfaceDnsSettings`) | Planned (`utun` / `VpnService` FD handoff) |
+| **Loop Prevention** | `SO_MARK = 0xFF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` via `GetBestInterfaceEx` | `IP_BOUND_IF` / `VpnService.protect` |
+| **Process Routing (`process_name`)** | `/proc/net/{tcp,udp}` + `/proc/<pid>/comm` | `GetExtendedTcpTable` / `GetExtendedUdpTable` + `QueryFullProcessImageNameW` | Planned |
+| **Graceful Shutdown** | `SIGINT` / `SIGTERM` / `SIGHUP` (hot reload) | `Ctrl+C` + `SetConsoleCtrlHandler` (`CTRL_CLOSE` / `CTRL_SHUTDOWN`) + UTF-8 console | `SIGINT` / `SIGTERM` |
+| **Service / Packaging** | `packaging/zurvan.service` (`systemd`) | `packaging/install-windows-service.ps1` + release `.zip` with signed `wintun.dll` | `zurvan-ffi` C ABI (`--features mobile`) |
 
 ## Quick start
 
 ### Requirements
 
 - Rust `1.90+` (workspace uses Rust Edition 2024; `rust-toolchain.toml` pins the exact toolchain)
-- Linux, macOS, or Windows (`splice`, `TPROXY`, and `io_uring` offloads activate automatically on Linux)
+- **Linux**: `splice`, `TPROXY`, and `io_uring` offloads activate automatically
+- **Windows**: Windows 10/11 (`x86_64` or `aarch64`); place official signed `wintun.dll` alongside `zurvan.exe` (included in Windows release `.zip` archives) and run an elevated PowerShell/Terminal for `--tun`
 
 ### Build
 
@@ -89,6 +102,22 @@ cargo build --profile embedded -p zurvan-cli --no-default-features --features li
 
 # Probe a REALITY camouflage target for TLS 1.3, H2, and key-exchange parity
 ./target/release/zurvan reality-check www.example.com:443
+```
+
+### Windows quick start (PowerShell)
+
+```powershell
+# Start local Mixed SOCKS5 + HTTP proxy on 127.0.0.1:1080 and enable Windows System Proxy
+.\zurvan.exe run --uri "vless://..." --system-proxy
+
+# Full-system Wintun TUN mode with FakeIP Split-DNS (run PowerShell as Administrator)
+.\zurvan.exe run --uri "vless://..." --tun --fakeip
+
+# Inspect Windows diagnostics (OS version, Admin/UAC, wintun.dll, default NIC, WinINet proxy, HW crypto)
+.\zurvan.exe doctor
+
+# Optional: install as an always-on background SYSTEM service task (NSSM-free, Administrator)
+.\packaging\install-windows-service.ps1 -Action Install -ConfigPath "C:\ProgramData\Zurvan\config.toml" -EnableTun
 ```
 
 ### Minimal configuration (`config.toml`)
@@ -177,7 +206,7 @@ crates/zurvan-ffi/        C ABI & mobile SDK (cdylib/staticlib, --features mobil
 crates/zurvan-cli/        Unified zurvan CLI binary (full & lite profiles)
 benchmarks/               Criterion baseline docs and reproduction commands
 logo/                     Code-generated 2D/3D SVG & PNG brand assets, lockups, and backgrounds
-packaging/                Hardened systemd service unit
+packaging/                Hardened systemd service unit & Windows background service installer
 scripts/                  Linux tc netem chaos lab and 72h soak monitor
 tests/interop/            Docker Compose cross-core interoperability lab
 ```
