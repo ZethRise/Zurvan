@@ -5,8 +5,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 
 use crate::error::{ConfigError, ValidationIssue};
 use crate::schema::{
-    Hysteria2ObfsConfig, OutboundConfig, OutboundSettings, RealityClientConfig, TlsClientConfig,
-    TransportConfig,
+    DnsTunnelProtocol, Hysteria2ObfsConfig, OutboundConfig, OutboundSettings, RealityClientConfig,
+    TlsClientConfig, TransportConfig,
 };
 use crate::secret::SecretString;
 
@@ -91,6 +91,9 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
 
     if scheme_lc == "vmess" {
         return parse_vmess_uri(rest);
+    }
+    if scheme_lc == "dnst" {
+        return parse_dnst_uri(rest);
     }
 
     let (before_frag, frag) = match rest.split_once('#') {
@@ -561,6 +564,72 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 outbound.tag
             ))
         }
+        OutboundSettings::DnsTunnel {
+            protocol,
+            domain,
+            resolvers,
+            pubkey,
+            record_type,
+            clientid_size,
+            max_qname_len,
+            dnstt_compat,
+            cert,
+            alpn,
+            sni,
+            mkey,
+            encryption,
+            schedule,
+            backend,
+        } => {
+            let mut q = Vec::new();
+            if let Some(pk) = pubkey {
+                q.push(format!("pubkey={pk}"));
+            }
+            if !resolvers.is_empty() {
+                q.push(format!("resolvers={}", resolvers.join(",")));
+            }
+            if let Some(rt) = record_type {
+                q.push(format!("record-type={rt}"));
+            }
+            if let Some(cid) = clientid_size {
+                q.push(format!("clientid-size={cid}"));
+            }
+            if let Some(ql) = max_qname_len {
+                q.push(format!("qname-len={ql}"));
+            }
+            if *dnstt_compat {
+                q.push("dnstt-compat=1".to_owned());
+            }
+            if let Some(c) = cert {
+                q.push(format!("cert={c}"));
+            }
+            if let Some(a) = alpn {
+                q.push(format!("alpn={a}"));
+            }
+            if let Some(s) = sni {
+                q.push(format!("sni={s}"));
+            }
+            if let Some(mk) = mkey {
+                q.push(format!("mkey={}", mk.expose()));
+            }
+            if let Some(enc) = encryption {
+                q.push(format!("encryption={enc}"));
+            }
+            if let Some(sc) = schedule {
+                q.push(format!("schedule={sc}"));
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            let be = backend.as_deref().unwrap_or("custom");
+            Ok(format!(
+                "dnst://{domain}/{}/{be}{qs}#{}",
+                protocol.as_str(),
+                outbound.tag
+            ))
+        }
         _ => Err(uri_err(format!(
             "outbound '{}' does not have a standard share URI format",
             outbound.tag
@@ -586,4 +655,157 @@ pub fn parse_subscription(input: &str) -> Result<Vec<OutboundConfig>, ConfigErro
         outbounds.push(parse_share_uri(l)?);
     }
     Ok(outbounds)
+}
+
+fn parse_dnst_uri(rest: &str) -> Result<OutboundConfig, ConfigError> {
+    let chain = parse_dnst_uri_chain(&format!("dnst://{rest}"))?;
+    chain
+        .into_iter()
+        .next()
+        .ok_or_else(|| uri_err("empty dnst:// chain"))
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigError> {
+    let trimmed = uri.trim();
+    let rest = trimmed
+        .strip_prefix("dnst://")
+        .or_else(|| trimmed.strip_prefix("DNST://"))
+        .ok_or_else(|| uri_err("expected dnst:// scheme"))?;
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((a, b)) => (a, Some(percent_decode(b))),
+        None => (rest, None),
+    };
+    let (path_part, query_str) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (before_frag, ""),
+    };
+    let mut parts = path_part.split('/').filter(|s| !s.is_empty());
+    let domain = parts
+        .next()
+        .ok_or_else(|| uri_err("dnst:// missing tunnel domain"))?
+        .to_owned();
+    let transport_str = parts.next().ok_or_else(|| {
+        uri_err("dnst:// missing transport (dnstt/vaydns/noizdns/slipstream/masterdns)")
+    })?;
+    let protocol = DnsTunnelProtocol::parse(transport_str).map_err(uri_err)?;
+    let backend = parts.next().map(str::to_ascii_lowercase);
+    let params = parse_query(query_str);
+
+    let tag = frag
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}-{domain}", protocol.as_str()));
+
+    let resolvers = params
+        .get("resolvers")
+        .or_else(|| params.get("resolver"))
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let dnstt_compat = params
+        .get("dnstt-compat")
+        .or_else(|| params.get("dnstt_compat"))
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+
+    let tunnel_tag = if backend
+        .as_deref()
+        .is_some_and(|b| matches!(b, "shadowsocks" | "ss" | "ssh"))
+    {
+        format!("{tag}-dns")
+    } else {
+        tag.clone()
+    };
+
+    let tunnel_outbound = OutboundConfig {
+        tag: tunnel_tag.clone(),
+        detour: None,
+        settings: OutboundSettings::DnsTunnel {
+            protocol,
+            domain,
+            resolvers,
+            pubkey: params.get("pubkey").cloned(),
+            record_type: params
+                .get("record-type")
+                .or_else(|| params.get("record_type"))
+                .cloned(),
+            clientid_size: params
+                .get("clientid-size")
+                .or_else(|| params.get("clientid_size"))
+                .and_then(|v| v.parse().ok()),
+            max_qname_len: params
+                .get("qname-len")
+                .or_else(|| params.get("max_qname_len"))
+                .and_then(|v| v.parse().ok()),
+            dnstt_compat,
+            cert: params.get("cert").cloned(),
+            alpn: params.get("alpn").cloned(),
+            sni: params.get("sni").cloned(),
+            mkey: params.get("mkey").cloned().map(SecretString::new),
+            encryption: params.get("encryption").cloned(),
+            schedule: params.get("schedule").cloned(),
+            backend: backend.clone(),
+        },
+    };
+
+    let mut out = vec![tunnel_outbound];
+
+    if let Some(be) = backend.as_deref() {
+        match be {
+            "shadowsocks" | "ss" => {
+                let method = params
+                    .get("method")
+                    .cloned()
+                    .unwrap_or_else(|| "aes-256-gcm".to_owned());
+                let password = params
+                    .get("password")
+                    .cloned()
+                    .ok_or_else(|| uri_err("dnst:// shadowsocks backend missing password"))?;
+                let port = params
+                    .get("port")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8388);
+                out.push(OutboundConfig {
+                    tag,
+                    detour: Some(tunnel_tag),
+                    settings: OutboundSettings::Shadowsocks {
+                        server: "127.0.0.1".to_owned(),
+                        server_port: port,
+                        method,
+                        password: SecretString::new(password),
+                    },
+                });
+            }
+            "ssh" => {
+                let user = params
+                    .get("user")
+                    .cloned()
+                    .unwrap_or_else(|| "root".to_owned());
+                let port = params
+                    .get("port")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(22);
+                out.push(OutboundConfig {
+                    tag,
+                    detour: Some(tunnel_tag),
+                    settings: OutboundSettings::Ssh {
+                        server: "127.0.0.1".to_owned(),
+                        server_port: port,
+                        user,
+                        password: params.get("password").cloned().map(SecretString::new),
+                        private_key: params.get("pk").cloned().map(SecretString::new),
+                        client_version: None,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
 }

@@ -12,9 +12,9 @@ use zurvan_common::{
     RootCancellation, SessionMeta, ZurvanError, copy_bidirectional_with_hook,
 };
 use zurvan_config::{
-    BlockMode as CfgBlockMode, Config, InboundConfig, InboundSettings, OutboundSettings,
-    RouteRuleConfig, RuleAction as CfgRuleAction, TlsServerConfig, TransportConfig,
-    validate_config,
+    BlockMode as CfgBlockMode, Config, DnsTunnelProtocol, InboundConfig, InboundSettings,
+    OutboundSettings, RouteRuleConfig, RuleAction as CfgRuleAction, TlsServerConfig,
+    TransportConfig, validate_config,
 };
 use zurvan_dns::{
     DnsEngine, DnsEngineBuilder, DnsRouteRule, DnsUpstream, DoH3Upstream, DoHUpstream, DoQUpstream,
@@ -880,6 +880,73 @@ fn spawn_live_inbound(
             };
             Arc::new(TunnelInbound::new(tag.clone(), bind_addr, target, handler))
         }
+        InboundSettings::DnsTunnel {
+            protocol,
+            domain,
+            private_key,
+            record_type,
+            clientid_size,
+            max_qname_len,
+            dnstt_compat,
+            mkey,
+            encryption,
+            alpn,
+            tls,
+        } => {
+            let kind = match protocol {
+                DnsTunnelProtocol::Dnstt => zurvan_proto::DnsTunnelKind::Dnstt,
+                DnsTunnelProtocol::Vaydns => zurvan_proto::DnsTunnelKind::Vaydns,
+                DnsTunnelProtocol::Noizdns => zurvan_proto::DnsTunnelKind::Noizdns,
+                DnsTunnelProtocol::Slipstream => zurvan_proto::DnsTunnelKind::Slipstream,
+                DnsTunnelProtocol::Masterdns => zurvan_proto::DnsTunnelKind::Masterdns,
+                DnsTunnelProtocol::Iodine => {
+                    return Err(ZurvanError::Other(
+                        "iodine L3 inbound is handled via zurvan-transport::dns_tunnel::iodine"
+                            .into(),
+                    ));
+                }
+            };
+            let rr = match record_type.as_deref() {
+                Some(rt) => zurvan_transport::dns_tunnel::DnsRecordType::parse(rt)?,
+                None => zurvan_transport::dns_tunnel::DnsRecordType::Txt,
+            };
+            let enc = match encryption.as_deref() {
+                Some(e) => zurvan_transport::dns_tunnel::MasterDnsEncryption::parse(e)?,
+                None => zurvan_transport::dns_tunnel::MasterDnsEncryption::ChaCha20Poly1305,
+            };
+            let (cert_pem, key_pem) = match tls.as_ref() {
+                Some(t) => match (&t.certificate_path, &t.key_path) {
+                    (Some(cp), Some(kp)) => (
+                        Some(std::fs::read_to_string(cp)?),
+                        Some(std::fs::read_to_string(kp)?),
+                    ),
+                    _ => (None, None),
+                },
+                None => (None, None),
+            };
+            Arc::new(zurvan_proto::DnsTunnelInbound::new(
+                zurvan_proto::DnsTunnelInboundConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    kind,
+                    domain: domain.clone(),
+                    privkey_hex: private_key.as_ref().map(|s| s.expose().to_owned()),
+                    record_type: rr,
+                    clientid_size: clientid_size.unwrap_or(2),
+                    max_qname_len: max_qname_len.unwrap_or(match protocol {
+                        DnsTunnelProtocol::Vaydns => 101,
+                        _ => 253,
+                    }),
+                    dnstt_compat: *dnstt_compat,
+                    mkey: mkey.as_ref().map(|s| s.expose().to_owned()),
+                    encryption: enc,
+                    alpn: alpn.clone(),
+                    cert_pem,
+                    key_pem,
+                },
+                handler,
+            ))
+        }
     };
 
     let handle = tokio::spawn(async move {
@@ -1347,6 +1414,75 @@ pub fn build_outbounds_with_observatory(
                     .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.0".to_owned()),
                 connect_timeout: Duration::from_secs(10),
             })),
+            OutboundSettings::DnsTunnel {
+                protocol,
+                domain,
+                resolvers,
+                pubkey,
+                record_type,
+                clientid_size,
+                max_qname_len,
+                dnstt_compat,
+                cert,
+                alpn,
+                sni,
+                mkey,
+                encryption,
+                schedule,
+                ..
+            } => {
+                let kind = match protocol {
+                    DnsTunnelProtocol::Dnstt => zurvan_proto::DnsTunnelKind::Dnstt,
+                    DnsTunnelProtocol::Vaydns => zurvan_proto::DnsTunnelKind::Vaydns,
+                    DnsTunnelProtocol::Noizdns => zurvan_proto::DnsTunnelKind::Noizdns,
+                    DnsTunnelProtocol::Slipstream => zurvan_proto::DnsTunnelKind::Slipstream,
+                    DnsTunnelProtocol::Masterdns => zurvan_proto::DnsTunnelKind::Masterdns,
+                    DnsTunnelProtocol::Iodine => {
+                        return Err(ZurvanError::Other(
+                            "iodine operates at L3 IP-over-DNS via zurvan-transport::dns_tunnel::iodine".into(),
+                        ));
+                    }
+                };
+                let rr = match record_type.as_deref() {
+                    Some(rt) => zurvan_transport::dns_tunnel::DnsRecordType::parse(rt)?,
+                    None => zurvan_transport::dns_tunnel::DnsRecordType::Txt,
+                };
+                let enc = match encryption.as_deref() {
+                    Some(e) => zurvan_transport::dns_tunnel::MasterDnsEncryption::parse(e)?,
+                    None => zurvan_transport::dns_tunnel::MasterDnsEncryption::ChaCha20Poly1305,
+                };
+                let sched = match schedule.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("round-robin" | "rr") => {
+                        zurvan_transport::dns_tunnel::ResolverSchedule::RoundRobin
+                    }
+                    Some("multipath") => zurvan_transport::dns_tunnel::ResolverSchedule::Multipath,
+                    Some("duplicate") => zurvan_transport::dns_tunnel::ResolverSchedule::Duplicate,
+                    _ => zurvan_transport::dns_tunnel::ResolverSchedule::LowestRtt,
+                };
+                Arc::new(zurvan_proto::DnsTunnelOutbound::new(
+                    zurvan_proto::DnsTunnelOutboundConfig {
+                        tag: ob.tag.clone(),
+                        kind,
+                        domain: domain.clone(),
+                        resolvers: resolvers.clone(),
+                        pubkey_hex: pubkey.clone(),
+                        record_type: rr,
+                        clientid_size: clientid_size.unwrap_or(2),
+                        max_qname_len: max_qname_len.unwrap_or(match protocol {
+                            DnsTunnelProtocol::Vaydns => 101,
+                            _ => 253,
+                        }),
+                        dnstt_compat: *dnstt_compat,
+                        cert_pem: cert.clone(),
+                        alpn: alpn.clone(),
+                        sni: sni.clone(),
+                        mkey: mkey.as_ref().map(|s| s.expose().to_owned()),
+                        encryption: enc,
+                        schedule: sched,
+                        timeout: Duration::from_secs(5),
+                    },
+                )?)
+            }
             OutboundSettings::AnyTls {
                 server,
                 server_port,

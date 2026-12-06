@@ -185,6 +185,16 @@ enum Command {
         #[arg(value_enum, default_value = "all")]
         kind: KeygenKind,
     },
+
+    DnsProbe {
+        domain: String,
+
+        #[arg(long = "resolvers", default_value = "1.1.1.1:53,8.8.8.8:53,9.9.9.9:53")]
+        resolvers: String,
+
+        #[arg(long = "timeout-ms", default_value_t = 3000)]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -202,6 +212,7 @@ enum KeygenKind {
     Reality,
     Mlkem768,
     Ss2022,
+    Dnstt,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -330,6 +341,11 @@ fn main() -> ExitCode {
         }
         Command::Doctor => cmd_doctor(),
         Command::Keygen { kind } => cmd_keygen(kind),
+        Command::DnsProbe {
+            domain,
+            resolvers,
+            timeout_ms,
+        } => cmd_dns_probe(&domain, &resolvers, timeout_ms),
     }
 }
 
@@ -1314,5 +1330,62 @@ fn cmd_keygen(kind: KeygenKind) -> ExitCode {
         println!("ss2022_128_psk  : {}", STANDARD.encode(psk16));
         println!("ss2022_256_psk  : {}", STANDARD.encode(psk32));
     }
+    if matches!(kind, KeygenKind::All | KeygenKind::Dnstt) {
+        let (priv_hex, pub_hex) = zurvan_crypto::generate_noise_keypair();
+        println!("dnstt_private   : {priv_hex}");
+        println!("dnstt_public    : {pub_hex}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_dns_probe(domain: &str, resolvers_csv: &str, timeout_ms: u64) -> ExitCode {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("failed to build tokio runtime");
+        return ExitCode::FAILURE;
+    };
+    let timeout = std::time::Duration::from_millis(timeout_ms.max(200));
+    let raw_list: Vec<&str> = resolvers_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_list.is_empty() {
+        eprintln!("no resolvers provided");
+        return ExitCode::FAILURE;
+    }
+    rt.block_on(async move {
+        println!(
+            "Probing DNS tunnel zone '{domain}' across {} resolver(s)...",
+            raw_list.len()
+        );
+        for raw in raw_list {
+            match zurvan_transport::dns_tunnel::DnsResolverEndpoint::parse(raw) {
+                Ok(ep) => {
+                    let report =
+                        zurvan_transport::dns_tunnel::ResolverPool::probe_resolver_capabilities(
+                            &ep, domain, timeout,
+                        )
+                        .await;
+                    let rrs: Vec<&str> = report.supported_rr.iter().map(|r| r.as_str()).collect();
+                    let rtt = report
+                        .rtt_ms
+                        .map_or_else(|| "timeout".to_owned(), |ms| format!("{ms:.1} ms"));
+                    println!(
+                        "  {:<32} | rtt={:<10} | max_qname={:<3} | rr=[{}]",
+                        report.endpoint,
+                        rtt,
+                        report.max_qname_len,
+                        rrs.join(",")
+                    );
+                }
+                Err(e) => {
+                    eprintln!("  {raw:<32} | invalid resolver: {e}");
+                }
+            }
+        }
+    });
     ExitCode::SUCCESS
 }

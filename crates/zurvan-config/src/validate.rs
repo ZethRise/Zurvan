@@ -204,6 +204,35 @@ fn validate_inbound_settings(
         } => {
             validate_remote_endpoint(prefix, target_host, *target_port, issues);
         }
+        InboundSettings::DnsTunnel {
+            domain,
+            clientid_size,
+            max_qname_len,
+            ..
+        } => {
+            if domain.trim().is_empty() || domain.len() > 200 {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.domain"),
+                    "DNS tunnel domain must be 1..=200 characters",
+                ));
+            }
+            if let Some(cid) = clientid_size
+                && !(1..=8).contains(cid)
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.clientid_size"),
+                    "clientid_size must be within 1..=8",
+                ));
+            }
+            if let Some(ql) = max_qname_len
+                && !(64..=253).contains(ql)
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.max_qname_len"),
+                    "max_qname_len must be within 64..=253",
+                ));
+            }
+        }
     }
 }
 
@@ -528,6 +557,45 @@ fn validate_outbound_settings(
         } => {
             validate_remote_endpoint(prefix, server, *server_port, issues);
             validate_non_empty(format!("{prefix}.user"), user, "SSH user", issues);
+        }
+        OutboundSettings::DnsTunnel {
+            domain,
+            pubkey,
+            clientid_size,
+            max_qname_len,
+            ..
+        } => {
+            if domain.trim().is_empty() || domain.len() > 200 {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.domain"),
+                    "DNS tunnel domain must be 1..=200 characters",
+                ));
+            }
+            if let Some(pk) = pubkey {
+                let t = pk.trim();
+                if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.pubkey"),
+                        "DNS tunnel pubkey must be a 64-character hex Curve25519 key",
+                    ));
+                }
+            }
+            if let Some(cid) = clientid_size
+                && !(1..=8).contains(cid)
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.clientid_size"),
+                    "clientid_size must be within 1..=8",
+                ));
+            }
+            if let Some(ql) = max_qname_len
+                && !(64..=253).contains(ql)
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.max_qname_len"),
+                    "max_qname_len must be within 64..=253",
+                ));
+            }
         }
         OutboundSettings::Direct { .. }
         | OutboundSettings::Block { .. }

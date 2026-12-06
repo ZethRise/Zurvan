@@ -254,6 +254,28 @@ pub enum InboundSettings {
         #[serde(default)]
         tls: Option<TlsServerConfig>,
     },
+    DnsTunnel {
+        protocol: DnsTunnelProtocol,
+        domain: String,
+        #[serde(default)]
+        private_key: Option<SecretString>,
+        #[serde(default)]
+        record_type: Option<String>,
+        #[serde(default)]
+        clientid_size: Option<usize>,
+        #[serde(default)]
+        max_qname_len: Option<usize>,
+        #[serde(default)]
+        dnstt_compat: bool,
+        #[serde(default)]
+        mkey: Option<SecretString>,
+        #[serde(default)]
+        encryption: Option<String>,
+        #[serde(default)]
+        alpn: Option<String>,
+        #[serde(default)]
+        tls: Option<TlsServerConfig>,
+    },
     Tun {
         #[serde(default)]
         interface_name: Option<String>,
@@ -498,6 +520,36 @@ pub enum OutboundSettings {
         #[serde(default)]
         mtu: Option<u16>,
     },
+    DnsTunnel {
+        protocol: DnsTunnelProtocol,
+        domain: String,
+        #[serde(default)]
+        resolvers: Vec<String>,
+        #[serde(default)]
+        pubkey: Option<String>,
+        #[serde(default)]
+        record_type: Option<String>,
+        #[serde(default)]
+        clientid_size: Option<usize>,
+        #[serde(default)]
+        max_qname_len: Option<usize>,
+        #[serde(default)]
+        dnstt_compat: bool,
+        #[serde(default)]
+        cert: Option<String>,
+        #[serde(default)]
+        alpn: Option<String>,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        mkey: Option<SecretString>,
+        #[serde(default)]
+        encryption: Option<String>,
+        #[serde(default)]
+        schedule: Option<String>,
+        #[serde(default)]
+        backend: Option<String>,
+    },
     Selector {
         outbounds: Vec<String>,
         #[serde(default)]
@@ -520,6 +572,42 @@ pub enum OutboundSettings {
         #[serde(default)]
         strategy: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsTunnelProtocol {
+    Dnstt,
+    Vaydns,
+    Noizdns,
+    Slipstream,
+    Masterdns,
+    Iodine,
+}
+
+impl DnsTunnelProtocol {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dnstt" => Ok(Self::Dnstt),
+            "vaydns" => Ok(Self::Vaydns),
+            "noizdns" => Ok(Self::Noizdns),
+            "slipstream" => Ok(Self::Slipstream),
+            "masterdns" | "masterdnsvpn" => Ok(Self::Masterdns),
+            "iodine" => Ok(Self::Iodine),
+            other => Err(format!("unsupported dns tunnel protocol '{other}'")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dnstt => "dnstt",
+            Self::Vaydns => "vaydns",
+            Self::Noizdns => "noizdns",
+            Self::Slipstream => "slipstream",
+            Self::Masterdns => "masterdns",
+            Self::Iodine => "iodine",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

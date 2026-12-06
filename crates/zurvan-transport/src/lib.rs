@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod dns_tunnel;
 pub mod grpc;
 pub mod httpupgrade;
 pub mod mask;

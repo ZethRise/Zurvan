@@ -13,7 +13,7 @@ pub use error::{ConfigError, ValidationIssue};
 pub use loader::{ConfigFormat, load_from_file, load_from_str, parse_from_str};
 pub use schema::*;
 pub use secret::SecretString;
-pub use share_uri::{parse_share_uri, parse_subscription, to_share_uri};
+pub use share_uri::{parse_dnst_uri_chain, parse_share_uri, parse_subscription, to_share_uri};
 pub use validate::validate_config;
 
 pub fn serialize_config(config: &Config, format: ConfigFormat) -> Result<String, ConfigError> {

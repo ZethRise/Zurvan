@@ -1,0 +1,400 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use zurvan_common::{
+    Address, BoxFuture, BoxedPacketConn, BoxedStream, Inbound, Network, Outbound, Result,
+    SessionMeta, ZurvanError,
+};
+use zurvan_crypto::decode_hex_key;
+use zurvan_transport::dns_tunnel::{
+    DnsRecordType, DnsResolverEndpoint, DnsttClient, DnsttClientConfig, DnsttServer,
+    DnsttServerConfig, MasterDnsConfig, MasterDnsEncryption, MasterDnsServer, MasterDnsStream,
+    NoizDnsConfig, ResolverPool, ResolverSchedule, SLIPSTREAM_DEFAULT_ALPN, SlipstreamClient,
+    SlipstreamClientConfig, SlipstreamServer, SlipstreamServerConfig, VayDnsConfig,
+};
+
+use crate::inbound::SessionHandler;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsTunnelKind {
+    Dnstt,
+    Vaydns,
+    Noizdns,
+    Slipstream,
+    Masterdns,
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsTunnelOutboundConfig {
+    pub tag: String,
+    pub kind: DnsTunnelKind,
+    pub domain: String,
+    pub resolvers: Vec<String>,
+    pub pubkey_hex: Option<String>,
+    pub record_type: DnsRecordType,
+    pub clientid_size: usize,
+    pub max_qname_len: usize,
+    pub dnstt_compat: bool,
+    pub cert_pem: Option<String>,
+    pub alpn: Option<String>,
+    pub sni: Option<String>,
+    pub mkey: Option<String>,
+    pub encryption: MasterDnsEncryption,
+    pub schedule: ResolverSchedule,
+    pub timeout: Duration,
+}
+
+enum ActiveClient {
+    Dnstt(DnsttClient),
+    Slipstream(SlipstreamClient),
+}
+
+pub struct DnsTunnelOutbound {
+    cfg: DnsTunnelOutboundConfig,
+    resolvers: Arc<ResolverPool>,
+    active: Mutex<Option<ActiveClient>>,
+    cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for DnsTunnelOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsTunnelOutbound")
+            .field("tag", &self.cfg.tag)
+            .field("kind", &self.cfg.kind)
+            .field("domain", &self.cfg.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DnsTunnelOutbound {
+    pub fn new(cfg: DnsTunnelOutboundConfig) -> Result<Self> {
+        let raw_resolvers = if cfg.resolvers.is_empty() {
+            vec!["1.1.1.1:53".to_owned(), "8.8.8.8:53".to_owned()]
+        } else {
+            cfg.resolvers.clone()
+        };
+        let mut endpoints = Vec::with_capacity(raw_resolvers.len());
+        for r in &raw_resolvers {
+            endpoints.push(DnsResolverEndpoint::parse(r)?);
+        }
+        let resolvers = Arc::new(ResolverPool::new(endpoints, cfg.schedule, cfg.timeout)?);
+        Ok(Self {
+            cfg,
+            resolvers,
+            active: Mutex::new(None),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    pub fn with_resolver_pool(cfg: DnsTunnelOutboundConfig, resolvers: Arc<ResolverPool>) -> Self {
+        Self {
+            cfg,
+            resolvers,
+            active: Mutex::new(None),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    async fn connect_client(&self) -> Result<ActiveClient> {
+        match self.cfg.kind {
+            DnsTunnelKind::Dnstt => {
+                let pubkey = decode_hex_key(
+                    self.cfg
+                        .pubkey_hex
+                        .as_deref()
+                        .ok_or_else(|| ZurvanError::Other("dnstt missing pubkey".into()))?,
+                )?;
+                let mut c = DnsttClientConfig::new(self.cfg.domain.clone(), pubkey);
+                c.poll_interval = Duration::from_millis(20);
+                let cli =
+                    DnsttClient::connect(c, Arc::clone(&self.resolvers), &self.cancel).await?;
+                Ok(ActiveClient::Dnstt(cli))
+            }
+            DnsTunnelKind::Vaydns => {
+                let pubkey = decode_hex_key(
+                    self.cfg
+                        .pubkey_hex
+                        .as_deref()
+                        .ok_or_else(|| ZurvanError::Other("vaydns missing pubkey".into()))?,
+                )?;
+                let mut v = VayDnsConfig::new(self.cfg.domain.clone(), pubkey);
+                v.record_type = self.cfg.record_type;
+                v.client_id_size = self.cfg.clientid_size;
+                v.max_qname_len = self.cfg.max_qname_len;
+                v.dnstt_compat = self.cfg.dnstt_compat;
+                let cli = DnsttClient::connect(
+                    v.into_client_config(),
+                    Arc::clone(&self.resolvers),
+                    &self.cancel,
+                )
+                .await?;
+                Ok(ActiveClient::Dnstt(cli))
+            }
+            DnsTunnelKind::Noizdns => {
+                let pubkey = decode_hex_key(
+                    self.cfg
+                        .pubkey_hex
+                        .as_deref()
+                        .ok_or_else(|| ZurvanError::Other("noizdns missing pubkey".into()))?,
+                )?;
+                let n = NoizDnsConfig::new(self.cfg.domain.clone(), pubkey);
+                let cli = DnsttClient::connect(
+                    n.into_client_config(),
+                    Arc::clone(&self.resolvers),
+                    &self.cancel,
+                )
+                .await?;
+                Ok(ActiveClient::Dnstt(cli))
+            }
+            DnsTunnelKind::Slipstream => {
+                let mut s = SlipstreamClientConfig::new(self.cfg.domain.clone());
+                if let Some(sni) = &self.cfg.sni {
+                    s.sni.clone_from(sni);
+                }
+                s.alpn = self
+                    .cfg
+                    .alpn
+                    .clone()
+                    .unwrap_or_else(|| SLIPSTREAM_DEFAULT_ALPN.to_owned());
+                s.cert_pem.clone_from(&self.cfg.cert_pem);
+                s.max_qname_len = self.cfg.max_qname_len;
+                let cli =
+                    SlipstreamClient::connect(s, Arc::clone(&self.resolvers), &self.cancel).await?;
+                Ok(ActiveClient::Slipstream(cli))
+            }
+            DnsTunnelKind::Masterdns => Err(ZurvanError::Other(
+                "masterdns uses per-stream MasterDnsStream".into(),
+            )),
+        }
+    }
+}
+
+impl Drop for DnsTunnelOutbound {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Outbound for DnsTunnelOutbound {
+    fn tag(&self) -> &str {
+        &self.cfg.tag
+    }
+
+    fn dial_tcp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(async move {
+            if self.cfg.kind == DnsTunnelKind::Masterdns {
+                let mkey = self
+                    .cfg
+                    .mkey
+                    .clone()
+                    .ok_or_else(|| ZurvanError::Other("masterdns missing mkey".into()))?;
+                let mut m = MasterDnsConfig::new(self.cfg.domain.clone(), mkey);
+                m.encryption = self.cfg.encryption;
+                m.max_qname_len = self.cfg.max_qname_len;
+                let stream = MasterDnsStream::connect(m, Arc::clone(&self.resolvers), &self.cancel);
+                return Ok(Box::new(stream) as BoxedStream);
+            }
+
+            let mut guard = self.active.lock().await;
+            if guard.is_none() {
+                *guard = Some(self.connect_client().await?);
+            }
+            let open_res: Result<BoxedStream> = match guard.as_ref() {
+                Some(ActiveClient::Dnstt(c)) => {
+                    c.open_stream().await.map(|s| Box::new(s) as BoxedStream)
+                }
+                Some(ActiveClient::Slipstream(c)) => {
+                    c.open_stream().await.map(|s| Box::new(s) as BoxedStream)
+                }
+                None => Err(ZurvanError::Closed("dns tunnel client not connected")),
+            };
+            if open_res.is_ok() {
+                return open_res;
+            }
+            *guard = Some(self.connect_client().await?);
+            match guard.as_ref() {
+                Some(ActiveClient::Dnstt(c)) => {
+                    c.open_stream().await.map(|s| Box::new(s) as BoxedStream)
+                }
+                Some(ActiveClient::Slipstream(c)) => {
+                    c.open_stream().await.map(|s| Box::new(s) as BoxedStream)
+                }
+                None => Err(ZurvanError::Closed("dns tunnel reconnect failed")),
+            }
+        })
+    }
+
+    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async move {
+            Err(ZurvanError::Protocol(
+                "DNS tunnel outbound carries TCP streams; wrap a UDP-capable proxy (SOCKS5/SS/VLESS) via detour".into(),
+            ))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsTunnelInboundConfig {
+    pub tag: String,
+    pub bind_addr: SocketAddr,
+    pub kind: DnsTunnelKind,
+    pub domain: String,
+    pub privkey_hex: Option<String>,
+    pub record_type: DnsRecordType,
+    pub clientid_size: usize,
+    pub max_qname_len: usize,
+    pub dnstt_compat: bool,
+    pub mkey: Option<String>,
+    pub encryption: MasterDnsEncryption,
+    pub alpn: Option<String>,
+    pub cert_pem: Option<String>,
+    pub key_pem: Option<String>,
+}
+
+pub struct DnsTunnelInbound {
+    cfg: DnsTunnelInboundConfig,
+    handler: Arc<dyn SessionHandler>,
+}
+
+impl std::fmt::Debug for DnsTunnelInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsTunnelInbound")
+            .field("tag", &self.cfg.tag)
+            .field("bind_addr", &self.cfg.bind_addr)
+            .field("kind", &self.cfg.kind)
+            .field("domain", &self.cfg.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DnsTunnelInbound {
+    pub fn new(cfg: DnsTunnelInboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
+        Self { cfg, handler }
+    }
+
+    fn make_meta(&self) -> SessionMeta {
+        let mut meta = SessionMeta::new(
+            Network::Tcp,
+            self.cfg.bind_addr,
+            Address::from_domain(self.cfg.domain.clone(), 443),
+            self.cfg.tag.clone(),
+        );
+        meta.sniffed_protocol = Some("dns-tunnel".to_owned());
+        meta
+    }
+}
+
+impl Inbound for DnsTunnelInbound {
+    fn tag(&self) -> &str {
+        &self.cfg.tag
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match self.cfg.kind {
+                DnsTunnelKind::Dnstt | DnsTunnelKind::Vaydns | DnsTunnelKind::Noizdns => {
+                    let privkey =
+                        decode_hex_key(self.cfg.privkey_hex.as_deref().ok_or_else(|| {
+                            ZurvanError::Other("dns tunnel inbound missing private_key".into())
+                        })?)?;
+                    let srv_cfg = match self.cfg.kind {
+                        DnsTunnelKind::Dnstt => {
+                            DnsttServerConfig::new(self.cfg.domain.clone(), privkey)
+                        }
+                        DnsTunnelKind::Vaydns => {
+                            let mut v = VayDnsConfig::new(self.cfg.domain.clone(), privkey);
+                            v.record_type = self.cfg.record_type;
+                            v.client_id_size = self.cfg.clientid_size;
+                            v.max_qname_len = self.cfg.max_qname_len;
+                            v.dnstt_compat = self.cfg.dnstt_compat;
+                            v.into_server_config()
+                        }
+                        DnsTunnelKind::Noizdns => {
+                            NoizDnsConfig::new(self.cfg.domain.clone(), privkey)
+                                .into_server_config()
+                        }
+                        DnsTunnelKind::Slipstream | DnsTunnelKind::Masterdns => unreachable!(),
+                    };
+                    let srv = DnsttServer::new(srv_cfg, &cancel);
+                    let accept_srv = Arc::clone(&srv);
+                    let handler = Arc::clone(&self.handler);
+                    let meta = self.make_meta();
+                    let acc_cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        while let Ok(stream) = accept_srv.accept_stream().await {
+                            let h = Arc::clone(&handler);
+                            let m = meta.clone();
+                            let c = acc_cancel.child_token();
+                            tokio::spawn(async move {
+                                let _ = h.handle_tcp(m, Box::new(stream), c).await;
+                            });
+                        }
+                    });
+                    srv.serve_udp(self.cfg.bind_addr).await
+                }
+                DnsTunnelKind::Slipstream => {
+                    let (cert_pem, key_pem) = if let (Some(c), Some(k)) =
+                        (&self.cfg.cert_pem, &self.cfg.key_pem)
+                    {
+                        (c.clone(), k.clone())
+                    } else {
+                        let (c_bytes, k_bytes) =
+                            zurvan_tls::generate_self_signed_pem(vec![self.cfg.domain.clone()])?;
+                        (
+                            String::from_utf8_lossy(&c_bytes).into_owned(),
+                            String::from_utf8_lossy(&k_bytes).into_owned(),
+                        )
+                    };
+                    let mut scfg =
+                        SlipstreamServerConfig::new(self.cfg.domain.clone(), cert_pem, key_pem);
+                    if let Some(a) = &self.cfg.alpn {
+                        scfg.alpn.clone_from(a);
+                    }
+                    let srv = SlipstreamServer::new(scfg, &cancel)?;
+                    let accept_srv = Arc::clone(&srv);
+                    let handler = Arc::clone(&self.handler);
+                    let meta = self.make_meta();
+                    let acc_cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        while let Ok(stream) = accept_srv.accept_stream().await {
+                            let h = Arc::clone(&handler);
+                            let m = meta.clone();
+                            let c = acc_cancel.child_token();
+                            tokio::spawn(async move {
+                                let _ = h.handle_tcp(m, Box::new(stream), c).await;
+                            });
+                        }
+                    });
+                    srv.serve_udp(self.cfg.bind_addr).await
+                }
+                DnsTunnelKind::Masterdns => {
+                    let mkey = self.cfg.mkey.clone().ok_or_else(|| {
+                        ZurvanError::Other("masterdns inbound missing mkey".into())
+                    })?;
+                    let mut mcfg = MasterDnsConfig::new(self.cfg.domain.clone(), mkey);
+                    mcfg.encryption = self.cfg.encryption;
+                    let srv = MasterDnsServer::new(mcfg, &cancel);
+                    let accept_srv = Arc::clone(&srv);
+                    let handler = Arc::clone(&self.handler);
+                    let meta = self.make_meta();
+                    let acc_cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        while let Ok(stream) = accept_srv.accept_stream().await {
+                            let h = Arc::clone(&handler);
+                            let m = meta.clone();
+                            let c = acc_cancel.child_token();
+                            tokio::spawn(async move {
+                                let _ = h.handle_tcp(m, Box::new(stream), c).await;
+                            });
+                        }
+                    });
+                    srv.serve_udp(self.cfg.bind_addr).await
+                }
+            }
+        })
+    }
+}

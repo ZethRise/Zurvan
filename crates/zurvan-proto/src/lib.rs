@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anytls;
+pub mod dns_tunnel_outbound;
 pub mod hysteria2;
 pub mod inbound;
 pub mod outbound;
@@ -21,6 +22,10 @@ pub use anytls::{
     AnyTlsCommand, AnyTlsFrame, AnyTlsOutbound, AnyTlsOutboundConfig, AnyTlsPaddingScheme,
     anytls_client_auth, anytls_password_hash, anytls_server_auth, read_anytls_frame,
     write_anytls_frame,
+};
+pub use dns_tunnel_outbound::{
+    DnsTunnelInbound, DnsTunnelInboundConfig, DnsTunnelKind, DnsTunnelOutbound,
+    DnsTunnelOutboundConfig,
 };
 pub use hysteria2::{
     HY2_AUTH_STATUS_OK, HY2_TCP_REQUEST_TYPE, Hy2UdpFragment, Hy2UdpReassembler,

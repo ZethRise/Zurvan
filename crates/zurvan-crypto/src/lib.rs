@@ -4,6 +4,7 @@ pub mod aead;
 pub mod hw;
 pub mod kdf;
 pub mod kex;
+pub mod noise;
 pub mod replay;
 pub mod secret;
 
@@ -14,6 +15,11 @@ pub use kdf::{
     hmac_sha256_verify, hmac_sha512,
 };
 pub use kex::{HybridKeyExchange, MlKem768Keypair, X25519Keypair};
+pub use noise::{
+    DNSTT_NOISE_PROLOGUE, NOISE_NK_PROTOCOL_NAME, NoiseCipherState, NoiseNkInitiator,
+    NoiseNkResponder, NoiseStream, NoiseTransport, blake2s_256, decode_hex_key, encode_hex_key,
+    generate_noise_keypair,
+};
 pub use replay::ReplayFilter;
 pub use secret::{SecretBytes, SecretKey};
 
