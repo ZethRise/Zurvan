@@ -681,17 +681,18 @@ impl ZurvanEngine {
                 Vec::new()
             };
 
-        let deadline = Instant::now() + drain_timeout;
+        let listener_deadline = Instant::now() + drain_timeout.max(Duration::from_secs(5));
 
         for handle in handles {
-            let rem = deadline.saturating_duration_since(Instant::now());
+            let rem = listener_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
             }
             let _ = tokio::time::timeout(rem, handle).await;
         }
 
-        while self.tracker.snapshot().active_connections > 0 && Instant::now() < deadline {
+        let session_deadline = Instant::now() + drain_timeout;
+        while self.tracker.snapshot().active_connections > 0 && Instant::now() < session_deadline {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let remaining = self.tracker.snapshot().active_connections;

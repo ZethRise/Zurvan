@@ -160,7 +160,16 @@ impl Inbound for TunInbound {
             }
             #[cfg(target_os = "windows")]
             {
-                let device = zurvan_tun::WindowsTunDevice::open(&self.tun_cfg)?;
+                let tun_cfg = self.tun_cfg.clone();
+                let device = tokio::task::spawn_blocking(move || {
+                    zurvan_tun::WindowsTunDevice::open(&tun_cfg)
+                })
+                .await
+                .map_err(|err| ZurvanError::Other(format!("Windows TUN open task failed: {err}")))??;
+                if cancel.is_cancelled() {
+                    drop(device);
+                    return Ok(());
+                }
                 let mut route_cfg = self.route_cfg.clone();
                 route_cfg.interface = device.name().to_owned();
                 route_cfg.interface_luid = Some(device.adapter_luid());

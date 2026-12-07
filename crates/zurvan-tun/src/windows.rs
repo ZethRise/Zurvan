@@ -36,6 +36,7 @@ type WintunSessionHandle = *mut c_void;
 
 type FnCreateAdapter =
     unsafe extern "system" fn(*const u16, *const u16, *const GUID) -> WintunAdapterHandle;
+type FnOpenAdapter = unsafe extern "system" fn(*const u16) -> WintunAdapterHandle;
 type FnCloseAdapter = unsafe extern "system" fn(WintunAdapterHandle);
 type FnGetAdapterLuid = unsafe extern "system" fn(WintunAdapterHandle, *mut u64);
 type FnStartSession = unsafe extern "system" fn(WintunAdapterHandle, u32) -> WintunSessionHandle;
@@ -49,6 +50,7 @@ type FnSendPacket = unsafe extern "system" fn(WintunSessionHandle, *const u8);
 struct WintunApi {
     module: HMODULE,
     create_adapter: FnCreateAdapter,
+    open_adapter: FnOpenAdapter,
     close_adapter: FnCloseAdapter,
     get_adapter_luid: FnGetAdapterLuid,
     start_session: FnStartSession,
@@ -163,6 +165,7 @@ impl WintunApi {
         Ok(Self {
             module,
             create_adapter: load_sym!("WintunCreateAdapter", FnCreateAdapter),
+            open_adapter: load_sym!("WintunOpenAdapter", FnOpenAdapter),
             close_adapter: load_sym!("WintunCloseAdapter", FnCloseAdapter),
             get_adapter_luid: load_sym!("WintunGetAdapterLUID", FnGetAdapterLuid),
             start_session: load_sym!("WintunStartSession", FnStartSession),
@@ -365,9 +368,35 @@ impl WindowsTunDevice {
         let guid = deterministic_adapter_guid(&adapter_name);
 
         #[allow(unsafe_code)]
-        let adapter = unsafe {
+        let existing = unsafe { (api.open_adapter)(name_w.as_ptr()) };
+        if !existing.is_null() {
+            debug!(adapter = %adapter_name, "closing stale Wintun adapter before recreating");
+            #[allow(unsafe_code)]
+            unsafe {
+                (api.close_adapter)(existing);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+
+        #[allow(unsafe_code)]
+        let mut adapter = unsafe {
             (api.create_adapter)(name_w.as_ptr(), tunnel_type_w.as_ptr(), &raw const guid)
         };
+        if adapter.is_null() {
+            #[allow(unsafe_code)]
+            let first_err = unsafe { GetLastError() };
+            debug!(
+                adapter = %adapter_name,
+                win32_err = first_err,
+                "WintunCreateAdapter with deterministic GUID failed; retrying with OS-assigned GUID"
+            );
+            #[allow(unsafe_code)]
+            {
+                adapter = unsafe {
+                    (api.create_adapter)(name_w.as_ptr(), tunnel_type_w.as_ptr(), std::ptr::null())
+                };
+            }
+        }
         if adapter.is_null() {
             #[allow(unsafe_code)]
             let err = unsafe { GetLastError() };
