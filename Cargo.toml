@@ -43,6 +43,7 @@ zurvan-ffi = { path = "crates/zurvan-ffi" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["io", "codec", "net", "rt"] }
 bytes = "1"
+flate2 = "1"
 futures-util = "0.3"
 h2 = "0.4"
 http = "1"

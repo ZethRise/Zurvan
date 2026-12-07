@@ -169,6 +169,191 @@ impl Socks5Outbound {
 
         Ok(Box::new(tcp))
     }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dial_udp_inner(&self) -> Result<BoxedPacketConn> {
+        let mut tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
+            self.config.server.as_str(),
+            self.config.server_port,
+            self.config.connect_timeout,
+        )
+        .await?;
+
+        let has_auth = self.config.username.is_some();
+        if has_auth {
+            tcp.write_all(&[0x05, 0x02, 0x00, 0x02])
+                .await
+                .map_err(ZurvanError::Io)?;
+        } else {
+            tcp.write_all(&[0x05, 0x01, 0x00])
+                .await
+                .map_err(ZurvanError::Io)?;
+        }
+
+        let mut method_resp = [0_u8; 2];
+        tcp.read_exact(&mut method_resp)
+            .await
+            .map_err(ZurvanError::Io)?;
+        if method_resp[0] != 0x05 {
+            return Err(ZurvanError::Protocol("invalid SOCKS5 version reply".into()));
+        }
+        match method_resp[1] {
+            0x00 => {}
+            0x02 => {
+                let user = self.config.username.as_deref().unwrap_or("");
+                let pass = self.config.password.as_deref().unwrap_or("");
+                let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+                auth_req.push(0x01);
+                auth_req.push(user.len().min(255) as u8);
+                auth_req.extend_from_slice(&user.as_bytes()[..user.len().min(255)]);
+                auth_req.push(pass.len().min(255) as u8);
+                auth_req.extend_from_slice(&pass.as_bytes()[..pass.len().min(255)]);
+                tcp.write_all(&auth_req).await.map_err(ZurvanError::Io)?;
+                let mut auth_resp = [0_u8; 2];
+                tcp.read_exact(&mut auth_resp)
+                    .await
+                    .map_err(ZurvanError::Io)?;
+                if auth_resp[1] != 0x00 {
+                    return Err(ZurvanError::Protocol(
+                        "SOCKS5 UDP ASSOCIATE authentication rejected".into(),
+                    ));
+                }
+            }
+            m => {
+                return Err(ZurvanError::Protocol(format!(
+                    "SOCKS5 upstream selected unsupported auth method 0x{m:02x}"
+                )));
+            }
+        }
+
+        let req = [0x05_u8, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        tcp.write_all(&req).await.map_err(ZurvanError::Io)?;
+        tcp.flush().await.map_err(ZurvanError::Io)?;
+
+        let mut hdr = [0_u8; 4];
+        tcp.read_exact(&mut hdr).await.map_err(ZurvanError::Io)?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            return Err(ZurvanError::Protocol(format!(
+                "SOCKS5 UDP ASSOCIATE rejected (REP=0x{:02x})",
+                hdr[1]
+            )));
+        }
+
+        let relay_addr = match hdr[3] {
+            0x01 => {
+                let mut b = [0_u8; 6];
+                tcp.read_exact(&mut b).await.map_err(ZurvanError::Io)?;
+                let ip = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                let port = u16::from_be_bytes([b[4], b[5]]);
+                let resolved_ip = if ip.is_unspecified() {
+                    self.config
+                        .server
+                        .parse::<std::net::IpAddr>()
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                } else {
+                    std::net::IpAddr::V4(ip)
+                };
+                SocketAddr::new(resolved_ip, port)
+            }
+            0x04 => {
+                let mut b = [0_u8; 18];
+                tcp.read_exact(&mut b).await.map_err(ZurvanError::Io)?;
+                let mut oct = [0_u8; 16];
+                oct.copy_from_slice(&b[..16]);
+                let ip = std::net::Ipv6Addr::from(oct);
+                let port = u16::from_be_bytes([b[16], b[17]]);
+                SocketAddr::new(std::net::IpAddr::V6(ip), port)
+            }
+            0x03 => {
+                let mut len = [0_u8; 1];
+                tcp.read_exact(&mut len).await.map_err(ZurvanError::Io)?;
+                let mut d = vec![0_u8; usize::from(len[0]) + 2];
+                tcp.read_exact(&mut d).await.map_err(ZurvanError::Io)?;
+                let domain = String::from_utf8_lossy(&d[..usize::from(len[0])]);
+                let port = u16::from_be_bytes([
+                    d[usize::from(len[0])],
+                    d[usize::from(len[0]) + 1],
+                ]);
+                let addrs = zurvan_net::resolve_host_cached(
+                    &domain,
+                    port,
+                    self.config.connect_timeout,
+                )
+                .await?;
+                addrs[0]
+            }
+            atyp => {
+                return Err(ZurvanError::Protocol(format!(
+                    "SOCKS5 UDP ASSOCIATE invalid ATYP 0x{atyp:02x}"
+                )));
+            }
+        };
+
+        let bind_addr = if relay_addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let udp = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .map_err(ZurvanError::Io)?;
+        Ok(Box::new(Socks5UdpPacketConn {
+            control: tokio::sync::Mutex::new(tcp),
+            udp,
+            relay_addr,
+        }))
+    }
+}
+
+pub struct Socks5UdpPacketConn {
+    control: tokio::sync::Mutex<BoxedStream>,
+    udp: tokio::net::UdpSocket,
+    relay_addr: SocketAddr,
+}
+
+impl std::fmt::Debug for Socks5UdpPacketConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Socks5UdpPacketConn")
+            .field("relay_addr", &self.relay_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl zurvan_common::PacketConn for Socks5UdpPacketConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut raw = vec![0_u8; 65_535];
+            let (n, _) = self.udp.recv_from(&mut raw).await.map_err(ZurvanError::Io)?;
+            let (addr, payload) = crate::inbound::socks5::decode_socks5_udp_packet(&raw[..n])?;
+            let take = payload.len().min(buf.len());
+            buf[..take].copy_from_slice(&payload[..take]);
+            Ok((take, addr))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let pkt = crate::inbound::socks5::encode_socks5_udp_packet(target, buf)?;
+            self.udp
+                .send_to(&pkt, self.relay_addr)
+                .await
+                .map_err(ZurvanError::Io)?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        self.udp.local_addr().map_err(ZurvanError::Io)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut ctrl = self.control.lock().await;
+            let _ = ctrl.shutdown().await;
+            Ok(())
+        })
+    }
 }
 
 impl Outbound for Socks5Outbound {
@@ -181,11 +366,7 @@ impl Outbound for Socks5Outbound {
     }
 
     fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
-        Box::pin(async {
-            Err(ZurvanError::Protocol(
-                "SOCKS5 outbound UDP associate not implemented".into(),
-            ))
-        })
+        Box::pin(self.dial_udp_inner())
     }
 }
 

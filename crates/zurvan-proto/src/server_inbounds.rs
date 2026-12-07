@@ -10,16 +10,27 @@ use zurvan_common::{
 use zurvan_tls::{SniCertResolver, TlsServer};
 use zurvan_transport::{QuicBiStream, QuicCongestionControl, QuicOptions, bind_quic_server};
 
-use crate::anytls::{AnyTlsCommand, anytls_server_auth, read_anytls_frame};
-use crate::hysteria2::{read_hy2_tcp_request, write_hy2_tcp_response};
+use crate::anytls::{
+    AnyTlsCommand, AnyTlsPaddingScheme, AnyTlsStream, anytls_server_auth, read_anytls_frame,
+};
+use crate::hysteria2::{
+    Hy2UdpReassembler, decode_hy2_udp_fragment, encode_hy2_h3_auth_response, fragment_hy2_udp,
+    read_hy2_tcp_request, write_hy2_tcp_response,
+};
 use crate::inbound::SessionHandler;
 use crate::server_transport::{ServerTransport, accept_server_transport};
 use crate::ss_outbound::{
     ShadowsocksMethod, ShadowsocksTcpStream, derive_classic_subkey, evp_bytes_to_key,
 };
 use crate::ss2022::decode_psk;
-use crate::tuic::decode_tuic_connect;
-use crate::wireguard::{AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_TRANSPORT_DATA};
+use crate::tuic::{
+    TuicPacket, TuicUdpAssocTable, decode_tuic_connect, decode_tuic_packet,
+    derive_tuic_exporter_token, encode_tuic_packet, verify_tuic_auth,
+};
+use crate::wireguard::{
+    AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_HANDSHAKE_INIT, WG_TYPE_TRANSPORT_DATA,
+    WgHandshakeResponder, WgTransportSession,
+};
 
 pub struct ShadowsocksInbound {
     tag: String,
@@ -212,11 +223,22 @@ impl Inbound for AnyTlsInbound {
                             if frame.command != AnyTlsCommand::Syn {
                                 return;
                             }
-                            let Ok((dest, _)) = crate::ss_outbound::decode_ss_address(&frame.data) else {
+                            let dest = if let Ok((d, _)) = crate::ss_outbound::decode_ss_address(&frame.data) {
+                                d
+                            } else if let Ok(s) = std::str::from_utf8(&frame.data)
+                                && let Ok(d) = s.parse::<Address>()
+                            {
+                                d
+                            } else {
                                 return;
                             };
+                            let framed: BoxedStream = Box::new(AnyTlsStream::new(
+                                io,
+                                frame.stream_id,
+                                AnyTlsPaddingScheme::default(),
+                            ));
                             let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
-                            if let Err(err) = handler.handle_tcp(meta, io, conn_cancel).await {
+                            if let Err(err) = handler.handle_tcp(meta, framed, conn_cancel).await {
                                 debug!(tag = %tag, error = %err, "AnyTLS session ended");
                             }
                         });
@@ -228,11 +250,67 @@ impl Inbound for AnyTlsInbound {
     }
 }
 
+struct Hy2InboundUdpConn {
+    conn: quinn::Connection,
+    session_id: u32,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, Address)>>,
+    next_pkt_id: std::sync::atomic::AtomicU16,
+    local_addr: SocketAddr,
+}
+
+impl std::fmt::Debug for Hy2InboundUdpConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hy2InboundUdpConn")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl zurvan_common::PacketConn for Hy2InboundUdpConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            let (payload, addr) = rx
+                .recv()
+                .await
+                .ok_or(ZurvanError::Closed("Hysteria2 inbound UDP closed"))?;
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok((n, addr))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let pkt_id = self
+                .next_pkt_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
+            let frags = fragment_hy2_udp(self.session_id, pkt_id, &target.to_string(), buf, max_dgram)?;
+            for frag in frags {
+                self.conn
+                    .send_datagram(frag)
+                    .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 inbound UDP send: {e}")))?;
+            }
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub struct Hysteria2Inbound {
     tag: String,
     bind_addr: SocketAddr,
     cert_resolver: Arc<SniCertResolver>,
     up_mbps: Option<u64>,
+    passwords: Vec<String>,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -258,8 +336,15 @@ impl Hysteria2Inbound {
             bind_addr,
             cert_resolver,
             up_mbps,
+            passwords: Vec::new(),
             handler,
         }
+    }
+
+    #[must_use]
+    pub fn with_passwords(mut self, passwords: Vec<String>) -> Self {
+        self.passwords = passwords;
+        self
     }
 }
 
@@ -268,6 +353,7 @@ impl Inbound for Hysteria2Inbound {
         &self.tag
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let cc = self.up_mbps.map_or(QuicCongestionControl::Bbr, |mbps| {
@@ -295,24 +381,101 @@ impl Inbound for Hysteria2Inbound {
                         let Some(incoming) = maybe_incoming else { break };
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
+                        let passwords = self.passwords.clone();
+                        let up_mbps = self.up_mbps;
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
                             let Ok(conn) = incoming.await else { return };
                             let peer = conn.remote_address();
-                            while let Ok((send, recv)) = conn.accept_bi().await {
-                                let mut bi = QuicBiStream::new(send, recv);
+
+                            let udp_conn = conn.clone();
+                            let udp_handler = Arc::clone(&handler);
+                            let udp_tag = tag.clone();
+                            let udp_cancel = conn_cancel.child_token();
+                            tokio::spawn(async move {
+                                let reassembler = Hy2UdpReassembler::new(256);
+                                let sessions: dashmap::DashMap<u32, tokio::sync::mpsc::Sender<(Vec<u8>, Address)>> =
+                                    dashmap::DashMap::new();
+                                loop {
+                                    tokio::select! {
+                                        () = udp_cancel.cancelled() => break,
+                                        d = udp_conn.read_datagram() => {
+                                            let Ok(raw) = d else { break };
+                                            let Ok(frag) = decode_hy2_udp_fragment(&raw) else { continue };
+                                            let sid = frag.session_id;
+                                            if let Some((addr_str, payload)) = reassembler.push(frag) {
+                                                let dest = addr_str.parse::<Address>().unwrap_or_else(|_| {
+                                                    Address::from_domain(addr_str, 53)
+                                                });
+                                                let tx = if let Some(existing) = sessions.get(&sid) {
+                                                    existing.clone()
+                                                } else {
+                                                    let (tx, rx) = tokio::sync::mpsc::channel(64);
+                                                    sessions.insert(sid, tx.clone());
+                                                    let pkt_conn = Box::new(Hy2InboundUdpConn {
+                                                        conn: udp_conn.clone(),
+                                                        session_id: sid,
+                                                        rx: tokio::sync::Mutex::new(rx),
+                                                        next_pkt_id: std::sync::atomic::AtomicU16::new(1),
+                                                        local_addr: peer,
+                                                    });
+                                                    let h = Arc::clone(&udp_handler);
+                                                    let meta = SessionMeta::new(Network::Udp, peer, dest.clone(), udp_tag.as_str());
+                                                    let sc = udp_cancel.child_token();
+                                                    tokio::spawn(async move {
+                                                        let _ = h.handle_udp(meta, pkt_conn, sc).await;
+                                                    });
+                                                    tx
+                                                };
+                                                let _ = tx.try_send((payload.to_vec(), dest));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                                 let h = Arc::clone(&handler);
                                 let t = tag.clone();
+                                let pws = passwords.clone();
                                 let sc = conn_cancel.child_token();
                                 tokio::spawn(async move {
-                                    match read_hy2_tcp_request(&mut bi).await {
+                                    let mut first = [0_u8; 1];
+                                    if recv.read_exact(&mut first).await.is_err() {
+                                        return;
+                                    }
+                                    if first[0] == 0x01 {
+                                        let mut rest = recv.read_to_end(8192).await.unwrap_or_default();
+                                        let mut full = Vec::with_capacity(1 + rest.len());
+                                        full.push(first[0]);
+                                        full.append(&mut rest);
+                                        let authed = pws.is_empty()
+                                            || pws.iter().any(|p| {
+                                                !p.is_empty()
+                                                    && full
+                                                        .windows(p.len())
+                                                        .any(|w| w == p.as_bytes())
+                                            });
+                                        let rx_bps = up_mbps.unwrap_or(0).saturating_mul(125_000);
+                                        let reply_frame = if authed {
+                                            encode_hy2_h3_auth_response(233, true, rx_bps)
+                                        } else {
+                                            encode_hy2_h3_auth_response(404, false, 0)
+                                        };
+                                        let _ = send.write_all(&reply_frame).await;
+                                        let _ = send.finish();
+                                        return;
+                                    }
+                                    let bi = QuicBiStream::new(send, recv);
+                                    let mut prefixed = crate::inbound::PrefixedStream::new(first.to_vec(), bi);
+                                    match read_hy2_tcp_request(&mut prefixed).await {
                                         Ok(addr_str) => {
                                             let dest = addr_str.parse::<Address>().unwrap_or_else(|_| {
                                                 Address::from_domain(addr_str, 443)
                                             });
-                                            if write_hy2_tcp_response(&mut bi, true, "").await.is_ok() {
+                                            if write_hy2_tcp_response(&mut prefixed, true, "").await.is_ok() {
                                                 let meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
-                                                let _ = h.handle_tcp(meta, Box::new(bi), sc).await;
+                                                let _ = h.handle_tcp(meta, Box::new(prefixed), sc).await;
                                             }
                                         }
                                         Err(err) => {
@@ -330,10 +493,71 @@ impl Inbound for Hysteria2Inbound {
     }
 }
 
+struct TuicInboundUdpConn {
+    conn: quinn::Connection,
+    assoc_id: u16,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, Address)>>,
+    next_pkt_id: std::sync::atomic::AtomicU16,
+    local_addr: SocketAddr,
+}
+
+impl std::fmt::Debug for TuicInboundUdpConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuicInboundUdpConn")
+            .field("assoc_id", &self.assoc_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl zurvan_common::PacketConn for TuicInboundUdpConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            let (payload, addr) = rx
+                .recv()
+                .await
+                .ok_or(ZurvanError::Closed("TUIC inbound UDP closed"))?;
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok((n, addr))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let pkt_id = self
+                .next_pkt_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pkt = TuicPacket {
+                assoc_id: self.assoc_id,
+                pkt_id,
+                frag_total: 1,
+                frag_id: 0,
+                address: target.clone(),
+                payload: bytes::Bytes::copy_from_slice(buf),
+            };
+            let wire = encode_tuic_packet(&pkt)?;
+            self.conn
+                .send_datagram(wire)
+                .map_err(|e| ZurvanError::Protocol(format!("TUIC inbound UDP send: {e}")))?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub struct TuicInbound {
     tag: String,
     bind_addr: SocketAddr,
     cert_resolver: Arc<SniCertResolver>,
+    users: Vec<([u8; 16], String)>,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -357,8 +581,15 @@ impl TuicInbound {
             tag,
             bind_addr,
             cert_resolver,
+            users: Vec::new(),
             handler,
         }
+    }
+
+    #[must_use]
+    pub fn with_users(mut self, users: Vec<([u8; 16], String)>) -> Self {
+        self.users = users;
+        self
     }
 }
 
@@ -367,6 +598,7 @@ impl Inbound for TuicInbound {
         &self.tag
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let opts = QuicOptions {
@@ -388,10 +620,87 @@ impl Inbound for TuicInbound {
                         let Some(incoming) = maybe_incoming else { break };
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
+                        let users = self.users.clone();
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
                             let Ok(conn) = incoming.await else { return };
                             let peer = conn.remote_address();
+                            let assoc_table = Arc::new(TuicUdpAssocTable::new(
+                                1024,
+                                std::time::Duration::from_secs(60),
+                            ));
+
+                            let auth_conn = conn.clone();
+                            let auth_users = users.clone();
+                            let auth_table = Arc::clone(&assoc_table);
+                            let auth_cancel = conn_cancel.child_token();
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::select! {
+                                        () = auth_cancel.cancelled() => break,
+                                        uni = auth_conn.accept_uni() => {
+                                            let Ok(mut recv) = uni else { break };
+                                            let Ok(buf) = recv.read_to_end(128).await else { continue };
+                                            if buf.len() >= 50 && buf[1] == 0x00 && !auth_users.is_empty() {
+                                                let ok = auth_users.iter().any(|(uuid, pw)| {
+                                                    derive_tuic_exporter_token(&auth_conn, uuid, pw.as_bytes())
+                                                        .is_ok_and(|tok| verify_tuic_auth(&buf, uuid, &tok).is_ok())
+                                                });
+                                                if !ok {
+                                                    auth_conn.close(1u32.into(), b"tuic auth failed");
+                                                    break;
+                                                }
+                                            } else if buf.len() >= 4 && buf[1] == 0x03 {
+                                                let aid = u16::from_be_bytes([buf[2], buf[3]]);
+                                                auth_table.dissociate(aid);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            let udp_conn = conn.clone();
+                            let udp_handler = Arc::clone(&handler);
+                            let udp_tag = tag.clone();
+                            let udp_table = Arc::clone(&assoc_table);
+                            let udp_cancel = conn_cancel.child_token();
+                            tokio::spawn(async move {
+                                let sessions: dashmap::DashMap<u16, tokio::sync::mpsc::Sender<(Vec<u8>, Address)>> =
+                                    dashmap::DashMap::new();
+                                loop {
+                                    tokio::select! {
+                                        () = udp_cancel.cancelled() => break,
+                                        d = udp_conn.read_datagram() => {
+                                            let Ok(raw) = d else { break };
+                                            let Ok(pkt) = decode_tuic_packet(&raw) else { continue };
+                                            let _ = udp_table.touch(pkt.assoc_id);
+                                            let aid = pkt.assoc_id;
+                                            let tx = if let Some(existing) = sessions.get(&aid) {
+                                                existing.clone()
+                                            } else {
+                                                let (tx, rx) = tokio::sync::mpsc::channel(64);
+                                                sessions.insert(aid, tx.clone());
+                                                let pkt_conn = Box::new(TuicInboundUdpConn {
+                                                    conn: udp_conn.clone(),
+                                                    assoc_id: aid,
+                                                    rx: tokio::sync::Mutex::new(rx),
+                                                    next_pkt_id: std::sync::atomic::AtomicU16::new(1),
+                                                    local_addr: peer,
+                                                });
+                                                let h = Arc::clone(&udp_handler);
+                                                let meta = SessionMeta::new(Network::Udp, peer, pkt.address.clone(), udp_tag.as_str());
+                                                let sc = udp_cancel.child_token();
+                                                tokio::spawn(async move {
+                                                    let _ = h.handle_udp(meta, pkt_conn, sc).await;
+                                                });
+                                                tx
+                                            };
+                                            let _ = tx.try_send((pkt.payload.to_vec(), pkt.address));
+                                        }
+                                    }
+                                }
+                            });
+
                             while let Ok((send, mut recv)) = conn.accept_bi().await {
                                 let h = Arc::clone(&handler);
                                 let t = tag.clone();
@@ -399,10 +708,18 @@ impl Inbound for TuicInbound {
                                 tokio::spawn(async move {
                                     let mut hdr = vec![0_u8; 512];
                                     let Ok(Some(n)) = recv.read(&mut hdr).await else { return };
-                                    if let Ok((dest, _consumed)) = decode_tuic_connect(&hdr[..n]) {
+                                    if let Ok((dest, consumed)) = decode_tuic_connect(&hdr[..n]) {
                                         let bi = QuicBiStream::new(send, recv);
+                                        let stream: BoxedStream = if consumed < n {
+                                            Box::new(crate::inbound::PrefixedStream::new(
+                                                hdr[consumed..n].to_vec(),
+                                                bi,
+                                            ))
+                                        } else {
+                                            Box::new(bi)
+                                        };
                                         let meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
-                                        let _ = h.handle_tcp(meta, Box::new(bi), sc).await;
+                                        let _ = h.handle_tcp(meta, stream, sc).await;
                                     }
                                 });
                             }
@@ -582,10 +899,76 @@ async fn vmess_accept_header(
     ))
 }
 
+type UdpFlowTx = tokio::sync::mpsc::Sender<(Vec<u8>, Address)>;
+
+struct WgInboundUdpConn {
+    sock: Arc<tokio::net::UdpSocket>,
+    peer: SocketAddr,
+    session: Arc<WgTransportSession>,
+    client_ip: std::net::Ipv4Addr,
+    client_port: u16,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Vec<u8>, Address)>>,
+}
+
+impl std::fmt::Debug for WgInboundUdpConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgInboundUdpConn")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl zurvan_common::PacketConn for WgInboundUdpConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            let (payload, addr) = rx
+                .recv()
+                .await
+                .ok_or(ZurvanError::Closed("WireGuard inbound UDP closed"))?;
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok((n, addr))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let src_ip = match target.host {
+                zurvan_common::Host::Ip(std::net::IpAddr::V4(v4)) => v4,
+                _ => std::net::Ipv4Addr::new(10, 0, 0, 1),
+            };
+            let ip_pkt = crate::wireguard::build_ipv4_udp_packet_pub(
+                src_ip,
+                target.port,
+                self.client_ip,
+                self.client_port,
+                buf,
+            );
+            let wire = self.session.encrypt_transport_packet(&ip_pkt)?;
+            self.sock
+                .send_to(&wire, self.peer)
+                .await
+                .map_err(ZurvanError::Io)?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.peer)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub struct WireGuardInbound {
     tag: String,
     bind_addr: SocketAddr,
     peer_public_keys: Vec<[u8; 32]>,
+    private_key: Option<[u8; 32]>,
+    preshared_key: Option<[u8; 32]>,
     amnezia: Option<AmneziaWgConfig>,
     handler: Arc<dyn SessionHandler>,
 }
@@ -612,9 +995,22 @@ impl WireGuardInbound {
             tag,
             bind_addr,
             peer_public_keys,
+            private_key: None,
+            preshared_key: None,
             amnezia,
             handler,
         }
+    }
+
+    #[must_use]
+    pub const fn with_private_key(
+        mut self,
+        private_key: [u8; 32],
+        preshared_key: Option<[u8; 32]>,
+    ) -> Self {
+        self.private_key = Some(private_key);
+        self.preshared_key = preshared_key;
+        self
     }
 }
 
@@ -623,11 +1019,14 @@ impl Inbound for WireGuardInbound {
         &self.tag
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let sock = tokio::net::UdpSocket::bind(self.bind_addr)
-                .await
-                .map_err(ZurvanError::Io)?;
+            let sock = Arc::new(
+                tokio::net::UdpSocket::bind(self.bind_addr)
+                    .await
+                    .map_err(ZurvanError::Io)?,
+            );
             info!(
                 tag = %self.tag,
                 addr = %self.bind_addr,
@@ -635,8 +1034,17 @@ impl Inbound for WireGuardInbound {
                 amnezia = self.amnezia.is_some(),
                 "WireGuard server inbound listening"
             );
+            let responder = self.private_key.and_then(|pk| {
+                WgHandshakeResponder::new(pk, self.preshared_key, [0, 0, 0], self.amnezia).ok()
+            });
+            let obfs = self
+                .amnezia
+                .and_then(|awg| AmneziaWgObfuscator::new(awg).ok());
+            let sessions: dashmap::DashMap<u32, Arc<WgTransportSession>> = dashmap::DashMap::new();
+            let udp_flows: dashmap::DashMap<(SocketAddr, u16), UdpFlowTx> =
+                dashmap::DashMap::new();
+            let next_idx = std::sync::atomic::AtomicU32::new(1);
             let mut buf = vec![0_u8; 65_535];
-            let _ = &self.handler;
             loop {
                 tokio::select! {
                     biased;
@@ -644,16 +1052,63 @@ impl Inbound for WireGuardInbound {
                     res = sock.recv_from(&mut buf) => {
                         let Ok((n, peer)) = res else { continue };
                         let pkt = &buf[..n];
-                        let deobf = if let Some(awg) = self.amnezia {
-                            AmneziaWgObfuscator::new(awg)
-                                .ok()
-                                .and_then(|o| o.deobfuscate_inbound(pkt))
+                        let deobf = if let Some(o) = obfs {
+                            o.deobfuscate_inbound(pkt)
                         } else {
                             Some(pkt.to_vec())
                         };
-                        if let Some(raw) = deobf && raw.len() >= 4 {
-                            let pkt_type = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                            if pkt_type == WG_TYPE_TRANSPORT_DATA {
+                        let Some(raw) = deobf else { continue };
+                        if raw.len() < 4 {
+                            continue;
+                        }
+                        let pkt_type = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        if pkt_type == WG_TYPE_HANDSHAKE_INIT
+                            && let Some(ref resp_handler) = responder
+                        {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok((resp_raw, sess)) = resp_handler.handle_initiation(&raw, idx) {
+                                let wire = if let Some(o) = obfs {
+                                    o.obfuscate_outbound(&resp_raw).unwrap_or_else(|_| resp_raw.to_vec())
+                                } else {
+                                    resp_raw.to_vec()
+                                };
+                                let _ = sock.send_to(&wire, peer).await;
+                                sessions.insert(idx, Arc::new(sess));
+                            }
+                        } else if pkt_type == WG_TYPE_TRANSPORT_DATA && raw.len() >= 8 {
+                            let recv_idx = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                            if let Some(sess_ref) = sessions.get(&recv_idx) {
+                                let sess = Arc::clone(sess_ref.value());
+                                if let Ok(plain) = sess.decrypt_transport_packet(pkt)
+                                    && let Some((src_ip, src_port, dst_ip, dst_port, payload)) =
+                                        crate::wireguard::parse_ipv4_udp_packet_pub(&plain)
+                                {
+                                    let dest = Address::from_ip(std::net::IpAddr::V4(dst_ip), dst_port);
+                                    let key = (peer, src_port);
+                                    let tx = if let Some(existing) = udp_flows.get(&key) {
+                                        existing.clone()
+                                    } else {
+                                        let (tx, rx) = tokio::sync::mpsc::channel(64);
+                                        udp_flows.insert(key, tx.clone());
+                                        let pkt_conn = Box::new(WgInboundUdpConn {
+                                            sock: Arc::clone(&sock),
+                                            peer,
+                                            session: sess,
+                                            client_ip: src_ip,
+                                            client_port: src_port,
+                                            rx: tokio::sync::Mutex::new(rx),
+                                        });
+                                        let h = Arc::clone(&self.handler);
+                                        let meta = SessionMeta::new(Network::Udp, peer, dest.clone(), self.tag.as_str());
+                                        let sc = cancel.child_token();
+                                        tokio::spawn(async move {
+                                            let _ = h.handle_udp(meta, pkt_conn, sc).await;
+                                        });
+                                        tx
+                                    };
+                                    let _ = tx.try_send((payload.to_vec(), dest));
+                                }
+                            } else {
                                 debug!(tag = %self.tag, %peer, bytes = raw.len(), "received WireGuard transport frame");
                             }
                         }

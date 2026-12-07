@@ -718,7 +718,9 @@ fn spawn_live_inbound(
                 handler,
             ))
         }
-        InboundSettings::WireGuard { peers, .. } => {
+        InboundSettings::WireGuard {
+            private_key, peers, ..
+        } => {
             use base64::Engine;
             let mut peer_keys = Vec::new();
             for pk in peers {
@@ -730,13 +732,20 @@ fn spawn_live_inbound(
                     peer_keys.push(arr);
                 }
             }
-            Arc::new(WireGuardInbound::new(
+            let mut wg_in = WireGuardInbound::new(
                 tag.clone(),
                 bind_addr,
                 peer_keys,
                 None,
                 handler,
-            ))
+            );
+            if let Ok(raw_pk) =
+                base64::engine::general_purpose::STANDARD.decode(private_key.expose().trim())
+                && let Ok(pk_arr) = <[u8; 32]>::try_from(raw_pk)
+            {
+                wg_in = wg_in.with_private_key(pk_arr, None);
+            }
+            Arc::new(wg_in)
         }
         InboundSettings::Trojan { users, tls, .. } => {
             let mut srv = TrojanServer::new(None);
@@ -778,19 +787,35 @@ fn spawn_live_inbound(
                 handler,
             ))
         }
-        InboundSettings::Hysteria2 { up_mbps, tls, .. } => {
+        InboundSettings::Hysteria2 {
+            users,
+            up_mbps,
+            tls,
+            ..
+        } => {
             let resolver = build_sni_cert_resolver(tls.as_ref(), "hy2.zurvan.local")?;
-            Arc::new(Hysteria2Inbound::new(
-                tag.clone(),
-                bind_addr,
-                resolver,
-                *up_mbps,
-                handler,
-            ))
+            let passwords: Vec<String> = users
+                .iter()
+                .map(|u| u.password.expose().to_owned())
+                .collect();
+            Arc::new(
+                Hysteria2Inbound::new(tag.clone(), bind_addr, resolver, *up_mbps, handler)
+                    .with_passwords(passwords),
+            )
         }
-        InboundSettings::Tuic { tls, .. } => {
+        InboundSettings::Tuic { users, tls, .. } => {
             let resolver = build_sni_cert_resolver(tls.as_ref(), "tuic.zurvan.local")?;
-            Arc::new(TuicInbound::new(tag.clone(), bind_addr, resolver, handler))
+            let tuic_users: Vec<([u8; 16], String)> = users
+                .iter()
+                .filter_map(|u| {
+                    uuid::Uuid::parse_str(u.uuid.expose())
+                        .ok()
+                        .map(|id| (*id.as_bytes(), u.password.expose().to_owned()))
+                })
+                .collect();
+            Arc::new(
+                TuicInbound::new(tag.clone(), bind_addr, resolver, handler).with_users(tuic_users),
+            )
         }
         InboundSettings::Tun {
             interface_name,

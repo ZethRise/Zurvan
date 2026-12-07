@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -744,6 +744,131 @@ fn parse_ipv4_tcp_packet(pkt: &[u8]) -> Option<ParsedTcpSegment<'_>> {
     })
 }
 
+pub fn build_ipv4_udp_packet_pub(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    build_ipv4_udp_packet(src_ip, src_port, dst_ip, dst_port, payload)
+}
+
+pub fn parse_ipv4_udp_packet_pub(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, &[u8])> {
+    parse_ipv4_udp_packet(pkt)
+}
+
+fn ipv6_transport_checksum(src: Ipv6Addr, dst: Ipv6Addr, next_hdr: u8, segment: &[u8]) -> u16 {
+    let mut pseudo = Vec::with_capacity(40 + segment.len());
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
+    pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, next_hdr]);
+    pseudo.extend_from_slice(segment);
+    ipv4_checksum(&pseudo)
+}
+
+pub fn build_ipv6_udp_packet(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let mut pkt = vec![0_u8; 40 + usize::from(udp_len)];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[6] = 17;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+    let csum = ipv6_transport_checksum(src_ip, dst_ip, 17, &pkt[40..]);
+    pkt[46..48].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+pub fn parse_ipv6_udp_packet(pkt: &[u8]) -> Option<(Ipv6Addr, u16, Ipv6Addr, u16, &[u8])> {
+    if pkt.len() < 48 || (pkt[0] >> 4) != 6 || pkt[6] != 17 {
+        return None;
+    }
+    let mut s = [0_u8; 16];
+    let mut d = [0_u8; 16];
+    s.copy_from_slice(&pkt[8..24]);
+    d.copy_from_slice(&pkt[24..40]);
+    let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
+    let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+    let udp_len = usize::from(u16::from_be_bytes([pkt[44], pkt[45]]));
+    if udp_len < 8 || 40 + udp_len > pkt.len() {
+        return None;
+    }
+    Some((
+        Ipv6Addr::from(s),
+        src_port,
+        Ipv6Addr::from(d),
+        dst_port,
+        &pkt[48..40 + udp_len],
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ipv6_tcp_packet(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_len = (20 + payload.len()) as u16;
+    let mut pkt = vec![0_u8; 40 + usize::from(tcp_len)];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&tcp_len.to_be_bytes());
+    pkt[6] = 6;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..48].copy_from_slice(&seq.to_be_bytes());
+    pkt[48..52].copy_from_slice(&ack.to_be_bytes());
+    pkt[52] = 0x50;
+    pkt[53] = flags;
+    pkt[54..56].copy_from_slice(&65535_u16.to_be_bytes());
+    pkt[60..].copy_from_slice(payload);
+    let csum = ipv6_transport_checksum(src_ip, dst_ip, 6, &pkt[40..]);
+    pkt[56..58].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+fn parse_ipv6_tcp_packet(pkt: &[u8]) -> Option<ParsedTcpSegment<'_>> {
+    if pkt.len() < 60 || (pkt[0] >> 4) != 6 || pkt[6] != 6 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+    if 40 + payload_len > pkt.len() || payload_len < 20 {
+        return None;
+    }
+    let tcp = &pkt[40..40 + payload_len];
+    let data_off = usize::from(tcp[12] >> 4) * 4;
+    if data_off < 20 || data_off > tcp.len() {
+        return None;
+    }
+    Some(ParsedTcpSegment {
+        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        flags: tcp[13],
+        payload: &tcp[data_off..],
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct WireGuardOutboundConfig {
     pub tag: String,
@@ -760,6 +885,7 @@ struct ActiveWgTunnel {
     endpoint: SocketAddr,
     session: Arc<WgTransportSession>,
     local_ipv4: Ipv4Addr,
+    local_ipv6: Ipv6Addr,
 }
 
 #[derive(Debug)]
@@ -788,10 +914,15 @@ impl PacketConn for WgUdpPacketConn {
                 {
                     let take = payload.len().min(buf.len());
                     buf[..take].copy_from_slice(&payload[..take]);
-                    return Ok((
-                        take,
-                        Address::from_ip(IpAddr::V4(src_ip), src_port),
-                    ));
+                    return Ok((take, Address::from_ip(IpAddr::V4(src_ip), src_port)));
+                }
+                if let Some((src_ip, src_port, _dst_ip, dst_port, payload)) =
+                    parse_ipv6_udp_packet(&plain)
+                    && dst_port == self.src_port
+                {
+                    let take = payload.len().min(buf.len());
+                    buf[..take].copy_from_slice(&payload[..take]);
+                    return Ok((take, Address::from_ip(IpAddr::V6(src_ip), src_port)));
                 }
             }
         })
@@ -800,34 +931,30 @@ impl PacketConn for WgUdpPacketConn {
     fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             let dst_ip = match &target.host {
-                Host::Ip(IpAddr::V4(v4)) => *v4,
+                Host::Ip(ip) => *ip,
                 Host::Domain(d) => {
                     let addrs =
                         zurvan_net::resolve_host_cached(d, target.port, Duration::from_secs(5))
                             .await?;
-                    addrs
-                        .into_iter()
-                        .find_map(|sa| match sa.ip() {
-                            IpAddr::V4(v4) => Some(v4),
-                            IpAddr::V6(_) => None,
-                        })
-                        .ok_or_else(|| {
-                            ZurvanError::InvalidAddress(format!("no IPv4 for '{d}'"))
-                        })?
-                }
-                Host::Ip(IpAddr::V6(_)) => {
-                    return Err(ZurvanError::InvalidAddress(
-                        "WireGuard UDP packet requires IPv4 destination".into(),
-                    ));
+                    addrs[0].ip()
                 }
             };
-            let ip_pkt = build_ipv4_udp_packet(
-                self.tunnel.local_ipv4,
-                self.src_port,
-                dst_ip,
-                target.port,
-                buf,
-            );
+            let ip_pkt = match dst_ip {
+                IpAddr::V4(v4) => build_ipv4_udp_packet(
+                    self.tunnel.local_ipv4,
+                    self.src_port,
+                    v4,
+                    target.port,
+                    buf,
+                ),
+                IpAddr::V6(v6) => build_ipv6_udp_packet(
+                    self.tunnel.local_ipv6,
+                    self.src_port,
+                    v6,
+                    target.port,
+                    buf,
+                ),
+            };
             let wire = self.tunnel.session.encrypt_transport_packet(&ip_pkt)?;
             self.tunnel
                 .socket
@@ -929,6 +1056,16 @@ impl WireGuardOutbound {
         Ipv4Addr::new(10, 0, 0, 2)
     }
 
+    fn local_ipv6(&self) -> Ipv6Addr {
+        for addr in &self.config.local_addresses {
+            let ip_part = addr.split('/').next().unwrap_or(addr);
+            if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
+                return v6;
+            }
+        }
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)
+    }
+
     pub async fn send_handshake_init(
         &self,
         socket: &UdpSocket,
@@ -999,6 +1136,7 @@ impl WireGuardOutbound {
             endpoint,
             session,
             local_ipv4: self.local_ipv4(),
+            local_ipv6: self.local_ipv6(),
         });
         *guard = Some(Arc::clone(&active));
         drop(guard);
@@ -1018,7 +1156,7 @@ impl Outbound for WireGuardOutbound {
 
             let tunnel = self.get_or_connect_tunnel().await?;
             let dst_ip = match &meta.destination.host {
-                Host::Ip(IpAddr::V4(v4)) => *v4,
+                Host::Ip(ip) => *ip,
                 Host::Domain(d) => {
                     let addrs = zurvan_net::resolve_host_cached(
                         d,
@@ -1026,35 +1164,35 @@ impl Outbound for WireGuardOutbound {
                         self.config.connect_timeout,
                     )
                     .await?;
-                    addrs
-                        .into_iter()
-                        .find_map(|sa| match sa.ip() {
-                            IpAddr::V4(v4) => Some(v4),
-                            IpAddr::V6(_) => None,
-                        })
-                        .ok_or_else(|| {
-                            ZurvanError::InvalidAddress(format!("no IPv4 for '{d}'"))
-                        })?
-                }
-                Host::Ip(IpAddr::V6(_)) => {
-                    return Err(ZurvanError::InvalidAddress(
-                        "WireGuard TCP stream requires IPv4 destination".into(),
-                    ));
+                    addrs[0].ip()
                 }
             };
             let dst_port = meta.destination.port;
             let src_port = self.next_ephemeral_port.fetch_add(1, Ordering::Relaxed);
+            let build_tcp = |seq: u32, ack: u32, flags: u8, payload: &[u8]| match dst_ip {
+                IpAddr::V4(v4) => build_ipv4_tcp_packet(
+                    tunnel.local_ipv4,
+                    src_port,
+                    v4,
+                    dst_port,
+                    seq,
+                    ack,
+                    flags,
+                    payload,
+                ),
+                IpAddr::V6(v6) => build_ipv6_tcp_packet(
+                    tunnel.local_ipv6,
+                    src_port,
+                    v6,
+                    dst_port,
+                    seq,
+                    ack,
+                    flags,
+                    payload,
+                ),
+            };
             let mut seq: u32 = 1;
-            let syn = build_ipv4_tcp_packet(
-                tunnel.local_ipv4,
-                src_port,
-                dst_ip,
-                dst_port,
-                seq,
-                0,
-                0x02,
-                &[],
-            );
+            let syn = build_tcp(seq, 0, 0x02, &[]);
             let syn_wire = tunnel.session.encrypt_transport_packet(&syn)?;
             tunnel
                 .socket
@@ -1077,7 +1215,8 @@ impl Outbound for WireGuardOutbound {
                 let Ok(plain) = tunnel.session.decrypt_transport_packet(&raw[..n]) else {
                     continue;
                 };
-                if let Some(seg) = parse_ipv4_tcp_packet(&plain)
+                let parsed = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain));
+                if let Some(seg) = parsed
                     && seg.src_port == dst_port
                     && seg.dst_port == src_port
                     && (seg.flags & 0x12) == 0x12
@@ -1086,16 +1225,7 @@ impl Outbound for WireGuardOutbound {
                 }
             };
 
-            let ack_pkt = build_ipv4_tcp_packet(
-                tunnel.local_ipv4,
-                src_port,
-                dst_ip,
-                dst_port,
-                seq,
-                ack,
-                0x10,
-                &[],
-            );
+            let ack_pkt = build_tcp(seq, ack, 0x10, &[]);
             let ack_wire = tunnel.session.encrypt_transport_packet(&ack_pkt)?;
             tunnel
                 .socket
@@ -1112,20 +1242,32 @@ impl Outbound for WireGuardOutbound {
                         r = bridge_io.read(&mut tx_buf) => {
                             match r {
                                 Ok(0) | Err(_) => {
-                                    let fin = build_ipv4_tcp_packet(
-                                        tunnel.local_ipv4, src_port, dst_ip, dst_port,
-                                        seq, ack, 0x11, &[],
-                                    );
+                                    let fin = match dst_ip {
+                                        IpAddr::V4(v4) => build_ipv4_tcp_packet(
+                                            tunnel.local_ipv4, src_port, v4, dst_port,
+                                            seq, ack, 0x11, &[],
+                                        ),
+                                        IpAddr::V6(v6) => build_ipv6_tcp_packet(
+                                            tunnel.local_ipv6, src_port, v6, dst_port,
+                                            seq, ack, 0x11, &[],
+                                        ),
+                                    };
                                     if let Ok(w) = tunnel.session.encrypt_transport_packet(&fin) {
                                         let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
                                     }
                                     break;
                                 }
                                 Ok(n) => {
-                                    let data_pkt = build_ipv4_tcp_packet(
-                                        tunnel.local_ipv4, src_port, dst_ip, dst_port,
-                                        seq, ack, 0x18, &tx_buf[..n],
-                                    );
+                                    let data_pkt = match dst_ip {
+                                        IpAddr::V4(v4) => build_ipv4_tcp_packet(
+                                            tunnel.local_ipv4, src_port, v4, dst_port,
+                                            seq, ack, 0x18, &tx_buf[..n],
+                                        ),
+                                        IpAddr::V6(v6) => build_ipv6_tcp_packet(
+                                            tunnel.local_ipv6, src_port, v6, dst_port,
+                                            seq, ack, 0x18, &tx_buf[..n],
+                                        ),
+                                    };
                                     seq = seq.wrapping_add(n as u32);
                                     if let Ok(w) = tunnel.session.encrypt_transport_packet(&data_pkt)
                                         && tunnel.socket.send_to(&w, tunnel.endpoint).await.is_err()
@@ -1140,7 +1282,8 @@ impl Outbound for WireGuardOutbound {
                             let Ok(plain) = tunnel.session.decrypt_transport_packet(&rx_raw[..n]) else {
                                 continue;
                             };
-                            if let Some(seg) = parse_ipv4_tcp_packet(&plain)
+                            let parsed = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain));
+                            if let Some(seg) = parsed
                                 && seg.src_port == dst_port
                                 && seg.dst_port == src_port
                             {
@@ -1149,10 +1292,16 @@ impl Outbound for WireGuardOutbound {
                                     if bridge_io.write_all(seg.payload).await.is_err() {
                                         break;
                                     }
-                                    let ack_p = build_ipv4_tcp_packet(
-                                        tunnel.local_ipv4, src_port, dst_ip, dst_port,
-                                        seq, ack, 0x10, &[],
-                                    );
+                                    let ack_p = match dst_ip {
+                                        IpAddr::V4(v4) => build_ipv4_tcp_packet(
+                                            tunnel.local_ipv4, src_port, v4, dst_port,
+                                            seq, ack, 0x10, &[],
+                                        ),
+                                        IpAddr::V6(v6) => build_ipv6_tcp_packet(
+                                            tunnel.local_ipv6, src_port, v6, dst_port,
+                                            seq, ack, 0x10, &[],
+                                        ),
+                                    };
                                     if let Ok(w) = tunnel.session.encrypt_transport_packet(&ack_p) {
                                         let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
                                     }

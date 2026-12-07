@@ -1,8 +1,11 @@
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use http::{Request, Response};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
@@ -21,14 +24,34 @@ pub fn encode_grpc_gun_frame(payload: &[u8]) -> Bytes {
     out.freeze()
 }
 
+pub fn encode_grpc_gun_frame_gzip(payload: &[u8]) -> Result<Bytes> {
+    let mut varint = [0_u8; 10];
+    let vlen = encode_varint(payload.len() as u64, &mut varint);
+    let mut proto = Vec::with_capacity(1 + vlen + payload.len());
+    proto.push(0x0A);
+    proto.extend_from_slice(&varint[..vlen]);
+    proto.extend_from_slice(payload);
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&proto).map_err(ZurvanError::Io)?;
+    let compressed = enc.finish().map_err(ZurvanError::Io)?;
+
+    let mut out = BytesMut::with_capacity(5 + compressed.len());
+    out.put_u8(0x01);
+    out.put_u32(compressed.len() as u32);
+    out.put_slice(&compressed);
+    Ok(out.freeze())
+}
+
 pub fn decode_grpc_gun_frame(buf: &mut BytesMut) -> Result<Option<Bytes>> {
     if buf.len() < 5 {
         return Ok(None);
     }
-    if buf[0] != 0x00 {
-        return Err(ZurvanError::Protocol(
-            "compressed gRPC frames are not supported".to_owned(),
-        ));
+    let compressed_flag = buf[0];
+    if compressed_flag != 0x00 && compressed_flag != 0x01 {
+        return Err(ZurvanError::Protocol(format!(
+            "invalid gRPC compression flag: {compressed_flag:#x}"
+        )));
     }
     let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
     if msg_len > 4 * 1024 * 1024 {
@@ -41,7 +64,23 @@ pub fn decode_grpc_gun_frame(buf: &mut BytesMut) -> Result<Option<Bytes>> {
     }
 
     let frame = buf.split_to(5 + msg_len);
-    let proto = &frame[5..];
+    let decompressed: Vec<u8>;
+    let proto: &[u8] = if compressed_flag == 0x01 {
+        let dec = GzDecoder::new(&frame[5..]);
+        let mut tmp = Vec::new();
+        dec.take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut tmp)
+            .map_err(|e| ZurvanError::Protocol(format!("gRPC gzip decompress failed: {e}")))?;
+        if tmp.len() > 4 * 1024 * 1024 {
+            return Err(ZurvanError::Protocol(
+                "decompressed gRPC frame exceeds 4 MiB bound".to_owned(),
+            ));
+        }
+        decompressed = tmp;
+        &decompressed
+    } else {
+        &frame[5..]
+    };
     if proto.is_empty() || proto[0] != 0x0A {
         return Err(ZurvanError::Protocol(
             "invalid gRPC gun protobuf tag".to_owned(),

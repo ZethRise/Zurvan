@@ -9,7 +9,9 @@ pub mod quic;
 pub mod ws;
 pub mod xhttp;
 
-pub use grpc::{GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame};
+pub use grpc::{
+    GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame, encode_grpc_gun_frame_gzip,
+};
 pub use httpupgrade::{
     HttpUpgradeConfig, HttpUpgradeStream, httpupgrade_accept, httpupgrade_connect,
 };

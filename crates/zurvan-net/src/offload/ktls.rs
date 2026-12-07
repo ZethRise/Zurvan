@@ -102,3 +102,171 @@ pub fn enable_ktls_ulp(fd: std::os::unix::io::RawFd) -> io::Result<()> {
         Err(io::Error::last_os_error())
     }
 }
+
+#[cfg(target_os = "linux")]
+const SOL_TLS: libc::c_int = 282;
+#[cfg(target_os = "linux")]
+const TLS_TX: libc::c_int = 1;
+#[cfg(target_os = "linux")]
+const TLS_RX: libc::c_int = 2;
+#[cfg(target_os = "linux")]
+const TLS_1_3_VERSION: u16 = 0x0304;
+#[cfg(target_os = "linux")]
+const TLS_CIPHER_AES_GCM_128: u16 = 51;
+#[cfg(target_os = "linux")]
+const TLS_CIPHER_AES_GCM_256: u16 = 52;
+#[cfg(target_os = "linux")]
+const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct TlsCryptoInfo {
+    version: u16,
+    cipher_type: u16,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Tls12CryptoInfoAesGcm128 {
+    info: TlsCryptoInfo,
+    iv: [u8; 8],
+    key: [u8; 16],
+    salt: [u8; 4],
+    rec_seq: [u8; 8],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Tls12CryptoInfoAesGcm256 {
+    info: TlsCryptoInfo,
+    iv: [u8; 8],
+    key: [u8; 32],
+    salt: [u8; 4],
+    rec_seq: [u8; 8],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Tls12CryptoInfoChaCha20Poly1305 {
+    info: TlsCryptoInfo,
+    iv: [u8; 12],
+    key: [u8; 32],
+    salt: [u8; 0],
+    rec_seq: [u8; 8],
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, clippy::too_many_lines)]
+pub fn install_ktls_keys(
+    fd: std::os::unix::io::RawFd,
+    direction: KtlsDirection,
+    cipher: KtlsCipher,
+    key: &[u8],
+    iv: &[u8],
+    salt: &[u8],
+    rec_seq: u64,
+) -> io::Result<()> {
+    let opt = match direction {
+        KtlsDirection::Tx => TLS_TX,
+        KtlsDirection::Rx => TLS_RX,
+    };
+    let seq = rec_seq.to_be_bytes();
+
+    let rc = match cipher {
+        KtlsCipher::Aes128Gcm => {
+            if key.len() != 16 || iv.len() != 8 || salt.len() != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AES-128-GCM kTLS requires 16B key, 8B iv, 4B salt",
+                ));
+            }
+            let mut info = Tls12CryptoInfoAesGcm128 {
+                info: TlsCryptoInfo {
+                    version: TLS_1_3_VERSION,
+                    cipher_type: TLS_CIPHER_AES_GCM_128,
+                },
+                iv: [0; 8],
+                key: [0; 16],
+                salt: [0; 4],
+                rec_seq: seq,
+            };
+            info.iv.copy_from_slice(iv);
+            info.key.copy_from_slice(key);
+            info.salt.copy_from_slice(salt);
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    SOL_TLS,
+                    opt,
+                    (&raw const info).cast::<libc::c_void>(),
+                    std::mem::size_of::<Tls12CryptoInfoAesGcm128>() as libc::socklen_t,
+                )
+            }
+        }
+        KtlsCipher::Aes256Gcm => {
+            if key.len() != 32 || iv.len() != 8 || salt.len() != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AES-256-GCM kTLS requires 32B key, 8B iv, 4B salt",
+                ));
+            }
+            let mut info = Tls12CryptoInfoAesGcm256 {
+                info: TlsCryptoInfo {
+                    version: TLS_1_3_VERSION,
+                    cipher_type: TLS_CIPHER_AES_GCM_256,
+                },
+                iv: [0; 8],
+                key: [0; 32],
+                salt: [0; 4],
+                rec_seq: seq,
+            };
+            info.iv.copy_from_slice(iv);
+            info.key.copy_from_slice(key);
+            info.salt.copy_from_slice(salt);
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    SOL_TLS,
+                    opt,
+                    (&raw const info).cast::<libc::c_void>(),
+                    std::mem::size_of::<Tls12CryptoInfoAesGcm256>() as libc::socklen_t,
+                )
+            }
+        }
+        KtlsCipher::ChaCha20Poly1305 => {
+            if key.len() != 32 || iv.len() != 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ChaCha20-Poly1305 kTLS requires 32B key, 12B iv",
+                ));
+            }
+            let mut info = Tls12CryptoInfoChaCha20Poly1305 {
+                info: TlsCryptoInfo {
+                    version: TLS_1_3_VERSION,
+                    cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
+                },
+                iv: [0; 12],
+                key: [0; 32],
+                salt: [],
+                rec_seq: seq,
+            };
+            info.iv.copy_from_slice(iv);
+            info.key.copy_from_slice(key);
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    SOL_TLS,
+                    opt,
+                    (&raw const info).cast::<libc::c_void>(),
+                    std::mem::size_of::<Tls12CryptoInfoChaCha20Poly1305>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
