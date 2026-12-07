@@ -67,6 +67,8 @@ pub struct TunInbound {
     route_cfg: TunRouteConfig,
     stack_cfg: TunStackConfig,
     handler: Arc<dyn SessionHandler>,
+    #[cfg(target_os = "linux")]
+    preopened: std::sync::Mutex<Option<Arc<zurvan_tun::LinuxTunDevice>>>,
 }
 
 impl std::fmt::Debug for TunInbound {
@@ -93,7 +95,20 @@ impl TunInbound {
             route_cfg,
             stack_cfg: TunStackConfig::default(),
             handler,
+            #[cfg(target_os = "linux")]
+            preopened: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn open_device_now(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let dev = Arc::new(zurvan_tun::LinuxTunDevice::open(&self.tun_cfg)?);
+            if let Ok(mut guard) = self.preopened.lock() {
+                *guard = Some(dev);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -107,7 +122,15 @@ impl Inbound for TunInbound {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
             {
-                let device = zurvan_tun::LinuxTunDevice::open(&self.tun_cfg)?;
+                let preopened = self
+                    .preopened
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                let device = match preopened {
+                    Some(dev) => dev,
+                    None => Arc::new(zurvan_tun::LinuxTunDevice::open(&self.tun_cfg)?),
+                };
                 let mut route_cfg = self.route_cfg.clone();
                 route_cfg.interface = device.name().to_owned();
 
@@ -126,7 +149,7 @@ impl Inbound for TunInbound {
 
                 let res = run_tun_device_loop(
                     &self.tag,
-                    Arc::new(device),
+                    device,
                     self.stack_cfg,
                     Arc::clone(&self.handler),
                     cancel,

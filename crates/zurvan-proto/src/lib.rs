@@ -19,19 +19,20 @@ pub mod vmess;
 pub mod wireguard;
 
 pub use anytls::{
-    AnyTlsCommand, AnyTlsFrame, AnyTlsOutbound, AnyTlsOutboundConfig, AnyTlsPaddingScheme,
-    anytls_client_auth, anytls_password_hash, anytls_server_auth, read_anytls_frame,
-    write_anytls_frame,
+    AnyTlsCommand, AnyTlsFrame, AnyTlsOutbound, AnyTlsOutboundConfig, AnyTlsPacketConn,
+    AnyTlsPaddingScheme, AnyTlsStream, anytls_client_auth, anytls_password_hash,
+    anytls_server_auth, read_anytls_frame, write_anytls_frame,
 };
 pub use dns_tunnel_outbound::{
     DnsTunnelInbound, DnsTunnelInboundConfig, DnsTunnelKind, DnsTunnelOutbound,
     DnsTunnelOutboundConfig,
 };
 pub use hysteria2::{
-    HY2_AUTH_STATUS_OK, HY2_TCP_REQUEST_TYPE, Hy2UdpFragment, Hy2UdpReassembler,
+    HY2_AUTH_STATUS_OK, HY2_TCP_REQUEST_TYPE, Hy2UdpFragment, Hy2UdpPacketConn, Hy2UdpReassembler,
     Hysteria2Masquerade, Hysteria2Outbound, Hysteria2OutboundConfig, PortHopper,
-    SalamanderObfuscator, decode_hy2_udp_fragment, fragment_hy2_udp, read_hy2_tcp_request,
-    read_hy2_tcp_response, verify_hy2_auth, write_hy2_tcp_request, write_hy2_tcp_response,
+    SalamanderObfuscator, decode_hy2_udp_fragment, encode_hy2_h3_auth_request,
+    encode_hy2_h3_auth_response, fragment_hy2_udp, read_hy2_tcp_request, read_hy2_tcp_response,
+    verify_hy2_auth, verify_hy2_h3_auth_response, write_hy2_tcp_request, write_hy2_tcp_response,
 };
 pub use inbound::{
     AuthStore, HttpInbound, MixedInbound, OutboundDispatcher, PrefixedStream, SessionHandler,
@@ -49,7 +50,11 @@ pub use server_inbounds::{
     WireGuardInbound,
 };
 pub use server_transport::{ServerTransport, accept_server_transport};
-pub use shadowtls::{ShadowTlsHmac, ShadowTlsOutbound, ShadowTlsOutboundConfig, ShadowTlsStream};
+pub use shadowtls::{
+    ShadowTlsHmac, ShadowTlsOutbound, ShadowTlsOutboundConfig, ShadowTlsStream,
+    extract_tls_server_hello_random, inject_shadowtls_client_hello_session_id,
+    verify_shadowtls_client_hello_session_id,
+};
 pub use ss_outbound::{
     ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig, ShadowsocksTcpStream,
     decode_ss_address, derive_classic_subkey, encode_ss_address, evp_bytes_to_key,
@@ -79,14 +84,39 @@ pub use vless::{
     read_vless_response, validate_vision_transport, write_vless_request, write_vless_response,
 };
 pub use vmess::{
-    VmessClientStream, VmessOutbound, VmessOutboundConfig, VmessSecurity, seal_vmess_aead_request,
-    vmess_cmd_key, vmess_kdf,
+    VmessClientStream, VmessOutbound, VmessOutboundConfig, VmessPacketConn, VmessSecurity,
+    seal_vmess_aead_request, seal_vmess_aead_request_with_cmd, vmess_cmd_key, vmess_kdf,
 };
 pub use wireguard::{
     AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_COOKIE_REPLY, WG_TYPE_HANDSHAKE_INIT,
-    WG_TYPE_HANDSHAKE_RESP, WG_TYPE_TRANSPORT_DATA, WireGuardOutbound, WireGuardOutboundConfig,
+    WG_TYPE_HANDSHAKE_RESP, WG_TYPE_TRANSPORT_DATA, WgHandshakeInitiator, WgHandshakeResponder,
+    WgTcpStream, WgTransportSession, WgUdpPacketConn, WireGuardOutbound, WireGuardOutboundConfig,
     WireGuardPeerConfig, apply_warp_reserved, strip_warp_reserved,
 };
+
+pub async fn dial_tcp_or_detour(
+    dialer: Option<&std::sync::Arc<dyn zurvan_common::Dialer>>,
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> zurvan_common::Result<zurvan_common::BoxedStream> {
+    if let Some(d) = dialer {
+        let addr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            zurvan_common::Address::from_socket_addr(std::net::SocketAddr::new(ip, port))
+        } else {
+            zurvan_common::Address::from_domain(host.to_owned(), port)
+        };
+        tokio::time::timeout(timeout, d.dial_tcp(&addr))
+            .await
+            .map_err(|_| zurvan_common::ZurvanError::Timeout {
+                operation: "detour_dial_tcp",
+                duration: timeout,
+            })?
+    } else {
+        let tcp = zurvan_net::connect_tcp_host(host, port, timeout).await?;
+        Ok(Box::new(tcp) as zurvan_common::BoxedStream)
+    }
+}
 
 #[cfg(test)]
 mod tests {

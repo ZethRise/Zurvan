@@ -71,12 +71,21 @@ pub struct VmessOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-#[derive(Debug)]
 pub struct VmessOutbound {
     config: VmessOutboundConfig,
     cmd_key: [u8; 16],
     tls_client: Option<TlsClient>,
     reality_client: Option<RealityClient>,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for VmessOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessOutbound")
+            .field("config", &self.config)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl VmessOutbound {
@@ -136,11 +145,22 @@ impl VmessOutbound {
             cmd_key,
             tls_client,
             reality_client,
+            dialer: None,
         })
     }
 
-    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let tcp = zurvan_net::connect_tcp_host(
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
+
+    async fn dial_transport_stream(&self) -> Result<BoxedStream> {
+        let tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
@@ -149,7 +169,7 @@ impl VmessOutbound {
         let base_io: BoxedStream = if let Some(frag_cfg) = default_tcp_fragment() {
             Box::new(FragmentedStream::new(tcp, frag_cfg))
         } else {
-            Box::new(tcp)
+            tcp
         };
 
         let secured: BoxedStream = match &self.config.security {
@@ -203,7 +223,11 @@ impl VmessOutbound {
                 Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
             }
         };
+        Ok(transport_stream)
+    }
 
+    async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
+        let transport_stream = self.dial_transport_stream().await?;
         let stream = VmessClientStream::connect(
             transport_stream,
             self.cmd_key,
@@ -212,6 +236,82 @@ impl VmessOutbound {
         )
         .await?;
         Ok(Box::new(stream))
+    }
+
+    async fn dial_udp_inner(&self, meta: &SessionMeta) -> Result<BoxedPacketConn> {
+        let transport_stream = self.dial_transport_stream().await?;
+        let stream = VmessClientStream::connect_udp(
+            transport_stream,
+            self.cmd_key,
+            self.config.cipher,
+            &meta.destination,
+        )
+        .await?;
+        Ok(Box::new(VmessPacketConn::new(
+            Box::new(stream),
+            meta.destination.clone(),
+        )))
+    }
+}
+
+pub struct VmessPacketConn {
+    stream: tokio::sync::Mutex<BoxedStream>,
+    destination: Address,
+    local_addr: std::net::SocketAddr,
+}
+
+impl std::fmt::Debug for VmessPacketConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessPacketConn")
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VmessPacketConn {
+    pub fn new(stream: BoxedStream, destination: Address) -> Self {
+        Self {
+            stream: tokio::sync::Mutex::new(stream),
+            destination,
+            local_addr: std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0,
+            ),
+        }
+    }
+}
+
+impl zurvan_common::PacketConn for VmessPacketConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut stream = self.stream.lock().await;
+            let n = stream.read(buf).await.map_err(ZurvanError::Io)?;
+            if n == 0 {
+                return Err(ZurvanError::Closed("VMess UDP stream closed"));
+            }
+            Ok((n, self.destination.clone()))
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], _target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let mut stream = self.stream.lock().await;
+            stream.write_all(buf).await.map_err(ZurvanError::Io)?;
+            stream.flush().await.map_err(ZurvanError::Io)?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut stream = self.stream.lock().await;
+            let _ = stream.shutdown().await;
+            Ok(())
+        })
     }
 }
 
@@ -224,12 +324,8 @@ impl Outbound for VmessOutbound {
         Box::pin(self.dial_tcp_inner(meta))
     }
 
-    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
-        Box::pin(async {
-            Err(ZurvanError::Protocol(
-                "VMess UDP associate is not yet wired on this outbound".into(),
-            ))
-        })
+    fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(self.dial_udp_inner(meta))
     }
 }
 
@@ -350,6 +446,26 @@ pub fn seal_vmess_aead_request(
     cipher: VmessSecurity,
     destination: &Address,
 ) -> Result<Vec<u8>> {
+    seal_vmess_aead_request_with_cmd(
+        cmd_key,
+        req_body_iv,
+        req_body_key,
+        resp_auth_v,
+        cipher,
+        0x01,
+        destination,
+    )
+}
+
+pub fn seal_vmess_aead_request_with_cmd(
+    cmd_key: &[u8; 16],
+    req_body_iv: &[u8; 16],
+    req_body_key: &[u8; 16],
+    resp_auth_v: u8,
+    cipher: VmessSecurity,
+    command: u8,
+    destination: &Address,
+) -> Result<Vec<u8>> {
     let mut hdr = BytesMut::with_capacity(96);
     hdr.put_u8(1);
     hdr.put_slice(req_body_iv);
@@ -359,7 +475,7 @@ pub fn seal_vmess_aead_request(
     let pad_len = 0_u8;
     hdr.put_u8((pad_len << 4) | cipher.wire_byte());
     hdr.put_u8(0x00);
-    hdr.put_u8(0x01);
+    hdr.put_u8(command);
     hdr.put_u16(destination.port);
     match &destination.host {
         Host::Ip(std::net::IpAddr::V4(v4)) => {
@@ -527,9 +643,28 @@ pub struct VmessClientStream<S> {
 
 impl<S: ProxyStream> VmessClientStream<S> {
     pub async fn connect(
+        inner: S,
+        cmd_key: [u8; 16],
+        cipher: VmessSecurity,
+        destination: &Address,
+    ) -> Result<Self> {
+        Self::connect_with_cmd(inner, cmd_key, cipher, 0x01, destination).await
+    }
+
+    pub async fn connect_udp(
+        inner: S,
+        cmd_key: [u8; 16],
+        cipher: VmessSecurity,
+        destination: &Address,
+    ) -> Result<Self> {
+        Self::connect_with_cmd(inner, cmd_key, cipher, 0x02, destination).await
+    }
+
+    async fn connect_with_cmd(
         mut inner: S,
         cmd_key: [u8; 16],
         cipher: VmessSecurity,
+        command: u8,
         destination: &Address,
     ) -> Result<Self> {
         let mut req_iv = [0_u8; 16];
@@ -540,12 +675,13 @@ impl<S: ProxyStream> VmessClientStream<S> {
         rand::thread_rng().fill_bytes(&mut auth_v_buf);
         let resp_auth_v = auth_v_buf[0];
 
-        let wire_hdr = seal_vmess_aead_request(
+        let wire_hdr = seal_vmess_aead_request_with_cmd(
             &cmd_key,
             &req_iv,
             &req_key,
             resp_auth_v,
             cipher,
+            command,
             destination,
         )?;
         inner.write_all(&wire_hdr).await.map_err(ZurvanError::Io)?;

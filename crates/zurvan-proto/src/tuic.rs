@@ -311,24 +311,148 @@ pub struct TuicOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
+struct TuicSession {
+    _endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+}
+
+impl std::fmt::Debug for TuicSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuicSession")
+            .field("remote", &self.conn.remote_address())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub struct TuicUdpPacketConn {
+    conn: quinn::Connection,
+    assoc_id: u16,
+    next_pkt_id: std::sync::atomic::AtomicU16,
+    assoc_table: std::sync::Arc<TuicUdpAssocTable>,
+    local_addr: std::net::SocketAddr,
+}
+
+impl TuicUdpPacketConn {
+    fn new(
+        conn: quinn::Connection,
+        assoc_id: u16,
+        assoc_table: std::sync::Arc<TuicUdpAssocTable>,
+    ) -> Self {
+        let local_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        );
+        Self {
+            conn,
+            assoc_id,
+            next_pkt_id: std::sync::atomic::AtomicU16::new(1),
+            assoc_table,
+            local_addr,
+        }
+    }
+}
+
+impl zurvan_common::PacketConn for TuicUdpPacketConn {
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> zurvan_common::BoxFuture<'a, Result<(usize, zurvan_common::Address)>> {
+        Box::pin(async move {
+            loop {
+                let raw = self
+                    .conn
+                    .read_datagram()
+                    .await
+                    .map_err(|e| ZurvanError::Protocol(format!("TUIC UDP recv: {e}")))?;
+                let Ok(pkt) = decode_tuic_packet(&raw) else {
+                    continue;
+                };
+                if pkt.assoc_id != self.assoc_id {
+                    continue;
+                }
+                let _ = self.assoc_table.touch(self.assoc_id);
+                let n = pkt.payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt.payload[..n]);
+                return Ok((n, pkt.address));
+            }
+        })
+    }
+
+    fn send_to<'a>(
+        &'a self,
+        buf: &'a [u8],
+        target: &'a zurvan_common::Address,
+    ) -> zurvan_common::BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            self.assoc_table.touch(self.assoc_id)?;
+            let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+            let max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
+            let max_chunk = max_dgram.saturating_sub(64).max(128);
+            let chunks: Vec<&[u8]> = if buf.is_empty() {
+                vec![&[]]
+            } else {
+                buf.chunks(max_chunk).collect()
+            };
+            let frag_total = u8::try_from(chunks.len()).map_err(|_| {
+                ZurvanError::Protocol("TUIC UDP payload requires >255 fragments".to_owned())
+            })?;
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let pkt = TuicPacket {
+                    assoc_id: self.assoc_id,
+                    pkt_id,
+                    frag_total,
+                    frag_id: idx as u8,
+                    address: target.clone(),
+                    payload: Bytes::copy_from_slice(chunk),
+                };
+                let wire = encode_tuic_packet(&pkt)?;
+                self.conn
+                    .send_datagram(wire)
+                    .map_err(|e| ZurvanError::Protocol(format!("TUIC UDP send: {e}")))?;
+            }
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn close(&self) -> zurvan_common::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.assoc_table.dissociate(self.assoc_id);
+            if let Ok(mut uni) = self.conn.open_uni().await {
+                let frame = encode_tuic_dissociate(self.assoc_id);
+                let _ = uni.write_all(&frame).await;
+                let _ = uni.finish();
+            }
+            Ok(())
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct TuicOutbound {
     config: TuicOutboundConfig,
+    session: tokio::sync::Mutex<Option<std::sync::Arc<TuicSession>>>,
+    assoc_table: std::sync::Arc<TuicUdpAssocTable>,
+    next_assoc_id: std::sync::atomic::AtomicU16,
 }
 
 impl TuicOutbound {
-    pub const fn new(config: TuicOutboundConfig) -> Self {
-        Self { config }
+    pub fn new(config: TuicOutboundConfig) -> Self {
+        Self {
+            config,
+            session: tokio::sync::Mutex::new(None),
+            assoc_table: std::sync::Arc::new(TuicUdpAssocTable::new(1024, Duration::from_secs(60))),
+            next_assoc_id: std::sync::atomic::AtomicU16::new(1),
+        }
     }
 
-    async fn dial_tcp_inner(
-        &self,
-        meta: &zurvan_common::SessionMeta,
-    ) -> Result<zurvan_common::BoxedStream> {
+    async fn connect_fresh_session(&self) -> Result<std::sync::Arc<TuicSession>> {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use zurvan_transport::{
-            QuicBiStream, QuicCongestionControl, QuicOptions, bind_quic_client,
-        };
+        use zurvan_transport::{QuicCongestionControl, QuicOptions, bind_quic_client};
 
         let remote_addr =
             tokio::net::lookup_host((self.config.server.as_str(), self.config.server_port))
@@ -388,7 +512,41 @@ impl TuicOutbound {
             .map_err(|e| ZurvanError::Protocol(format!("TUIC write auth: {e}")))?;
         let _ = auth_uni.finish();
 
-        let (mut send, recv) = conn
+        Ok(std::sync::Arc::new(TuicSession {
+            _endpoint: endpoint,
+            conn,
+        }))
+    }
+
+    async fn get_or_connect_session(&self) -> Result<(std::sync::Arc<TuicSession>, bool)> {
+        let mut guard = self.session.lock().await;
+        if let Some(ref existing) = *guard
+            && existing.conn.close_reason().is_none()
+        {
+            return Ok((std::sync::Arc::clone(existing), true));
+        }
+        let fresh = self.connect_fresh_session().await?;
+        *guard = Some(std::sync::Arc::clone(&fresh));
+        drop(guard);
+        Ok((fresh, false))
+    }
+
+    async fn invalidate_session(&self, failed: &std::sync::Arc<TuicSession>) {
+        let mut guard = self.session.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, failed) || cur.conn.close_reason().is_some())
+        {
+            *guard = None;
+        }
+    }
+
+    async fn open_tcp_on(
+        session: &TuicSession,
+        meta: &zurvan_common::SessionMeta,
+    ) -> Result<zurvan_common::BoxedStream> {
+        let (mut send, recv) = session
+            .conn
             .open_bi()
             .await
             .map_err(|e| ZurvanError::Protocol(format!("TUIC open_bi connect: {e}")))?;
@@ -396,7 +554,37 @@ impl TuicOutbound {
         send.write_all(&connect_hdr)
             .await
             .map_err(|e| ZurvanError::Protocol(format!("TUIC write connect: {e}")))?;
-        Ok(Box::new(QuicBiStream::new(send, recv)))
+        Ok(Box::new(zurvan_transport::QuicBiStream::new(send, recv)))
+    }
+
+    async fn dial_tcp_inner(
+        &self,
+        meta: &zurvan_common::SessionMeta,
+    ) -> Result<zurvan_common::BoxedStream> {
+        let (session, reused) = self.get_or_connect_session().await?;
+        match Self::open_tcp_on(&session, meta).await {
+            Ok(stream) => Ok(stream),
+            Err(first_err) if reused => {
+                self.invalidate_session(&session).await;
+                let (fresh, _) = self.get_or_connect_session().await?;
+                Self::open_tcp_on(&fresh, meta).await.map_err(|_| first_err)
+            }
+            Err(err) => {
+                self.invalidate_session(&session).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn dial_udp_inner(&self) -> Result<zurvan_common::BoxedPacketConn> {
+        let (session, _) = self.get_or_connect_session().await?;
+        let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+        self.assoc_table.touch(assoc_id)?;
+        Ok(Box::new(TuicUdpPacketConn::new(
+            session.conn.clone(),
+            assoc_id,
+            std::sync::Arc::clone(&self.assoc_table),
+        )))
     }
 }
 
@@ -416,10 +604,6 @@ impl zurvan_common::Outbound for TuicOutbound {
         &'a self,
         _meta: &'a zurvan_common::SessionMeta,
     ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
-        Box::pin(async move {
-            Err(ZurvanError::Other(
-                "TUIC UDP outbound requires association table wiring".to_owned(),
-            ))
-        })
+        Box::pin(async move { self.dial_udp_inner().await })
     }
 }

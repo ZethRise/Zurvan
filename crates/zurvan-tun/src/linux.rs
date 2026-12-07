@@ -60,7 +60,7 @@ impl LinuxTunDevice {
                 )
             };
             if raw < 0 {
-                return Err(ZurvanError::Io(io::Error::last_os_error()));
+                return Err(format_tun_open_error(&cfg.name, io::Error::last_os_error()));
             }
 
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -76,7 +76,7 @@ impl LinuxTunDevice {
 
             let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) };
             if rc < 0 {
-                return Err(ZurvanError::Io(io::Error::last_os_error()));
+                return Err(format_tun_open_error(&cfg.name, io::Error::last_os_error()));
             }
 
             let name_bytes: Vec<u8> = ifr
@@ -109,6 +109,16 @@ impl LinuxTunDevice {
             fd: async_fd,
             rx_scratch: Mutex::new(vec![0_u8; cap]),
         })
+    }
+}
+
+pub fn format_tun_open_error(iface: &str, err: io::Error) -> ZurvanError {
+    if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(libc::EPERM) {
+        ZurvanError::Other(format!(
+            "cannot open TUN interface '{iface}': permission denied ({err}). Run with sudo or grant CAP_NET_ADMIN: `sudo setcap cap_net_admin,cap_net_raw+ep $(which zurvan)`"
+        ))
+    } else {
+        ZurvanError::Io(err)
     }
 }
 

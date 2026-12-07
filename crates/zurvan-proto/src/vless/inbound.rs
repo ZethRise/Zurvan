@@ -140,24 +140,232 @@ async fn serve_vless_connection(
         .get(&req.uuid)
         .ok_or_else(|| ZurvanError::Protocol("unauthorized VLESS UUID".to_owned()))?;
     let user_id = Arc::clone(&user_entry.name);
-    if req.command != VlessCommand::Tcp {
-        return Err(ZurvanError::Protocol(format!(
-            "VLESS inbound command {:?} not yet enabled",
-            req.command
-        )));
+    match req.command {
+        VlessCommand::Tcp => {
+            let dest = req.destination.ok_or_else(|| {
+                ZurvanError::InvalidAddress("VLESS request missing destination".to_owned())
+            })?;
+            write_vless_response(&mut stream, &VlessResponse::default()).await?;
+            let final_stream: BoxedStream = if req.addons.flow == FLOW_XTLS_RPRX_VISION {
+                Box::new(VisionStream::new(stream, req.uuid))
+            } else {
+                stream
+            };
+            let meta = SessionMeta::new(Network::Tcp, peer, dest, tag).with_user(user_id);
+            handler.handle_tcp(meta, final_stream, cancel).await
+        }
+        VlessCommand::Udp => {
+            let dest = req.destination.ok_or_else(|| {
+                ZurvanError::InvalidAddress("VLESS UDP request missing destination".to_owned())
+            })?;
+            write_vless_response(&mut stream, &VlessResponse::default()).await?;
+            let meta = SessionMeta::new(Network::Udp, peer, dest.clone(), tag).with_user(user_id);
+            let pkt = Box::new(VlessUdpInboundConn::new(stream, dest, peer));
+            handler.handle_udp(meta, pkt, cancel).await
+        }
+        VlessCommand::Mux => {
+            write_vless_response(&mut stream, &VlessResponse::default()).await?;
+            let dest = req.destination.unwrap_or_else(|| {
+                zurvan_common::Address::from_socket_addr(SocketAddr::from(([0, 0, 0, 0], 0)))
+            });
+            let meta = SessionMeta::new(Network::Udp, peer, dest, tag).with_user(user_id);
+            let pkt = Box::new(VlessXudpInboundConn::new(stream, peer));
+            handler.handle_udp(meta, pkt, cancel).await
+        }
     }
-    let dest = req.destination.ok_or_else(|| {
-        ZurvanError::InvalidAddress("VLESS request missing destination".to_owned())
-    })?;
+}
 
-    write_vless_response(&mut stream, &VlessResponse::default()).await?;
+struct VlessUdpInboundConn {
+    stream: tokio::sync::Mutex<BoxedStream>,
+    destination: zurvan_common::Address,
+    local_addr: SocketAddr,
+}
 
-    let final_stream: BoxedStream = if req.addons.flow == FLOW_XTLS_RPRX_VISION {
-        Box::new(VisionStream::new(stream, req.uuid))
-    } else {
-        stream
-    };
+impl std::fmt::Debug for VlessUdpInboundConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlessUdpInboundConn")
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
 
-    let meta = SessionMeta::new(Network::Tcp, peer, dest, tag).with_user(user_id);
-    handler.handle_tcp(meta, final_stream, cancel).await
+impl VlessUdpInboundConn {
+    fn new(
+        stream: BoxedStream,
+        destination: zurvan_common::Address,
+        local_addr: SocketAddr,
+    ) -> Self {
+        Self {
+            stream: tokio::sync::Mutex::new(stream),
+            destination,
+            local_addr,
+        }
+    }
+}
+
+impl zurvan_common::PacketConn for VlessUdpInboundConn {
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, Result<(usize, zurvan_common::Address)>> {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut stream = self.stream.lock().await;
+            let len = usize::from(stream.read_u16().await.map_err(ZurvanError::Io)?);
+            let mut payload = vec![0_u8; len];
+            if len > 0 {
+                stream.read_exact(&mut payload).await.map_err(ZurvanError::Io)?;
+            }
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok((n, self.destination.clone()))
+        })
+    }
+
+    fn send_to<'a>(
+        &'a self,
+        buf: &'a [u8],
+        _target: &'a zurvan_common::Address,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let len = u16::try_from(buf.len())
+                .map_err(|_| ZurvanError::Protocol("VLESS UDP packet exceeds u16".into()))?;
+            let mut stream = self.stream.lock().await;
+            stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .map_err(ZurvanError::Io)?;
+            stream.write_all(buf).await.map_err(ZurvanError::Io)?;
+            stream.flush().await.map_err(ZurvanError::Io)?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stream = self.stream.lock().await;
+            let _ = stream.shutdown().await;
+            Ok(())
+        })
+    }
+}
+
+struct VlessXudpInboundConn {
+    stream: tokio::sync::Mutex<BoxedStream>,
+    local_addr: SocketAddr,
+    last_session_id: std::sync::atomic::AtomicU16,
+}
+
+impl std::fmt::Debug for VlessXudpInboundConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlessXudpInboundConn")
+            .field("local_addr", &self.local_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VlessXudpInboundConn {
+    fn new(stream: BoxedStream, local_addr: SocketAddr) -> Self {
+        Self {
+            stream: tokio::sync::Mutex::new(stream),
+            local_addr,
+            last_session_id: std::sync::atomic::AtomicU16::new(1),
+        }
+    }
+}
+
+impl zurvan_common::PacketConn for VlessXudpInboundConn {
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, Result<(usize, zurvan_common::Address)>> {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut stream = self.stream.lock().await;
+            let mut meta_len_buf = [0_u8; 2];
+            stream
+                .read_exact(&mut meta_len_buf)
+                .await
+                .map_err(ZurvanError::Io)?;
+            let meta_len = usize::from(u16::from_be_bytes(meta_len_buf));
+            let mut raw = vec![0_u8; 2 + meta_len];
+            raw[..2].copy_from_slice(&meta_len_buf);
+            if meta_len > 0 {
+                stream
+                    .read_exact(&mut raw[2..])
+                    .await
+                    .map_err(ZurvanError::Io)?;
+            }
+            if raw.len() >= 6 && (raw[5] & 0x01) != 0 {
+                let mut plen_buf = [0_u8; 2];
+                stream
+                    .read_exact(&mut plen_buf)
+                    .await
+                    .map_err(ZurvanError::Io)?;
+                let plen = usize::from(u16::from_be_bytes(plen_buf));
+                raw.extend_from_slice(&plen_buf);
+                let start = raw.len();
+                raw.resize(start + plen, 0);
+                if plen > 0 {
+                    stream
+                        .read_exact(&mut raw[start..])
+                        .await
+                        .map_err(ZurvanError::Io)?;
+                }
+            }
+            let (frame, _) = crate::vless::xudp::decode_xudp_frame(&raw)?;
+            self.last_session_id
+                .store(frame.session_id, std::sync::atomic::Ordering::Relaxed);
+            let target = frame.destination.unwrap_or_else(|| {
+                zurvan_common::Address::from_socket_addr(SocketAddr::from(([0, 0, 0, 0], 0)))
+            });
+            let n = frame.payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&frame.payload[..n]);
+            Ok((n, target))
+        })
+    }
+
+    fn send_to<'a>(
+        &'a self,
+        buf: &'a [u8],
+        target: &'a zurvan_common::Address,
+    ) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let frame = crate::vless::xudp::XudpFrame {
+                session_id: self
+                    .last_session_id
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                status: crate::vless::xudp::XudpStatus::Keep,
+                option: 0x01,
+                destination: Some(target.clone()),
+                global_id: None,
+                payload: buf.to_vec(),
+            };
+            let wire = crate::vless::xudp::encode_xudp_frame(&frame)?;
+            let mut stream = self.stream.lock().await;
+            stream.write_all(&wire).await.map_err(ZurvanError::Io)?;
+            stream.flush().await.map_err(ZurvanError::Io)?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stream = self.stream.lock().await;
+            let _ = stream.shutdown().await;
+            Ok(())
+        })
+    }
 }

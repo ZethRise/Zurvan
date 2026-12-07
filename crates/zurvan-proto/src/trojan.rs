@@ -235,11 +235,20 @@ pub struct TrojanOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-#[derive(Debug)]
 pub struct TrojanOutbound {
     config: TrojanOutboundConfig,
     tls_client: Option<zurvan_tls::TlsClient>,
     reality_client: Option<zurvan_tls::RealityClient>,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for TrojanOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanOutbound")
+            .field("config", &self.config)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TrojanOutbound {
@@ -300,7 +309,17 @@ impl TrojanOutbound {
             config,
             tls_client,
             reality_client,
+            dialer: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 
     async fn dial_tcp_inner(
@@ -313,7 +332,8 @@ impl TrojanOutbound {
             WsStream, XhttpH2Stream, default_tcp_fragment, httpupgrade_connect,
         };
 
-        let tcp = zurvan_net::connect_tcp_host(
+        let tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
@@ -322,7 +342,7 @@ impl TrojanOutbound {
         let base_io: zurvan_common::BoxedStream = if let Some(frag_cfg) = default_tcp_fragment() {
             Box::new(FragmentedStream::new(tcp, frag_cfg))
         } else {
-            Box::new(tcp)
+            tcp
         };
 
         let secured: zurvan_common::BoxedStream = match &self.config.security {
@@ -397,13 +417,13 @@ impl TrojanOutbound {
             XhttpH2Stream, httpupgrade_connect,
         };
 
-        let tcp = zurvan_net::connect_tcp_host(
+        let base_io = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
         )
         .await?;
-        let base_io: zurvan_common::BoxedStream = Box::new(tcp);
 
         let secured: zurvan_common::BoxedStream = match &self.config.security {
             VlessSecurity::None => base_io,

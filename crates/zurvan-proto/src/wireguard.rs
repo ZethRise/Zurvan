@@ -1,7 +1,19 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use rand::Rng as _;
 use rand::RngCore as _;
-use zurvan_common::{Result, ZurvanError};
-use zurvan_crypto::SecretKey;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UdpSocket;
+use zurvan_common::{
+    Address, BoxFuture, BoxedPacketConn, BoxedStream, Host, Outbound, PacketConn, ProxyStream,
+    Result, SessionMeta, ZurvanError,
+};
+use zurvan_crypto::{AeadAlgorithm, AeadCipher, SecretKey, X25519Keypair, blake2s_256};
 
 pub const WG_TYPE_HANDSHAKE_INIT: u32 = 1;
 pub const WG_TYPE_HANDSHAKE_RESP: u32 = 2;
@@ -175,6 +187,563 @@ fn replace_header(slice: &[u8], standard_type: u32) -> Vec<u8> {
     out
 }
 
+const WG_CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const WG_IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
+const WG_LABEL_MAC1: &[u8] = b"mac1----";
+
+fn wg_hash2(a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(a.len() + b.len());
+    buf.extend_from_slice(a);
+    buf.extend_from_slice(b);
+    blake2s_256(&buf)
+}
+
+fn wg_hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0_u8; 64];
+    if key.len() > 64 {
+        let h = blake2s_256(key);
+        k_block[..32].copy_from_slice(&h);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5c_u8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let inner = wg_hash2(&ipad, data);
+    wg_hash2(&opad, &inner)
+}
+
+fn wg_kdf1(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    let t0 = wg_hmac_blake2s(key, input);
+    wg_hmac_blake2s(&t0, &[0x01])
+}
+
+fn wg_kdf2(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let t0 = wg_hmac_blake2s(key, input);
+    let t1 = wg_hmac_blake2s(&t0, &[0x01]);
+    let mut t2_in = [0_u8; 33];
+    t2_in[..32].copy_from_slice(&t1);
+    t2_in[32] = 0x02;
+    let t2 = wg_hmac_blake2s(&t0, &t2_in);
+    (t1, t2)
+}
+
+fn wg_kdf3(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let t0 = wg_hmac_blake2s(key, input);
+    let t1 = wg_hmac_blake2s(&t0, &[0x01]);
+    let mut t2_in = [0_u8; 33];
+    t2_in[..32].copy_from_slice(&t1);
+    t2_in[32] = 0x02;
+    let t2 = wg_hmac_blake2s(&t0, &t2_in);
+    let mut t3_in = [0_u8; 33];
+    t3_in[..32].copy_from_slice(&t2);
+    t3_in[32] = 0x03;
+    let t3 = wg_hmac_blake2s(&t0, &t3_in);
+    (t1, t2, t3)
+}
+
+fn wg_aead_encrypt(key: &[u8; 32], counter: u64, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let cipher = AeadCipher::new(AeadAlgorithm::ChaCha20Poly1305, key)?;
+    let mut nonce = [0_u8; 12];
+    nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+    let mut buf = plain.to_vec();
+    cipher.encrypt_in_place(&nonce, aad, &mut buf)?;
+    Ok(buf)
+}
+
+fn wg_aead_decrypt(key: &[u8; 32], counter: u64, ct: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let cipher = AeadCipher::new(AeadAlgorithm::ChaCha20Poly1305, key)?;
+    let mut nonce = [0_u8; 12];
+    nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+    let mut buf = ct.to_vec();
+    cipher.decrypt_in_place(&nonce, aad, &mut buf)?;
+    Ok(buf)
+}
+
+fn wg_mac1(peer_pub: &[u8; 32], prefix: &[u8]) -> [u8; 16] {
+    let mac_key = wg_hash2(WG_LABEL_MAC1, peer_pub);
+    let full = wg_hmac_blake2s(&mac_key, prefix);
+    let mut out = [0_u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+fn tai64n_now() -> [u8; 12] {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs().wrapping_add(0x4000_0000_0000_000a);
+    let nanos = dur.subsec_nanos();
+    let mut out = [0_u8; 12];
+    out[..8].copy_from_slice(&secs.to_be_bytes());
+    out[8..12].copy_from_slice(&nanos.to_be_bytes());
+    out
+}
+
+#[derive(Debug)]
+pub struct WgTransportSession {
+    send_key: SecretKey<32>,
+    recv_key: SecretKey<32>,
+    sender_index: u32,
+    receiver_index: u32,
+    tx_counter: AtomicU64,
+    rx_max_counter: AtomicU64,
+    reserved: [u8; 3],
+    obfs: Option<AmneziaWgObfuscator>,
+}
+
+impl WgTransportSession {
+    pub fn encrypt_transport_packet(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
+        let padded_len = (payload.len() + 15) & !15;
+        let mut padded = vec![0_u8; padded_len];
+        padded[..payload.len()].copy_from_slice(payload);
+        let ct = wg_aead_encrypt(self.send_key.as_bytes(), counter, &padded, &[])?;
+        let mut pkt = Vec::with_capacity(16 + ct.len());
+        pkt.extend_from_slice(&WG_TYPE_TRANSPORT_DATA.to_le_bytes());
+        pkt.extend_from_slice(&self.receiver_index.to_le_bytes());
+        pkt.extend_from_slice(&counter.to_le_bytes());
+        pkt.extend_from_slice(&ct);
+        if let Some(obfs) = &self.obfs {
+            obfs.obfuscate_outbound(&pkt)
+        } else {
+            apply_warp_reserved(&mut pkt, self.reserved);
+            Ok(pkt)
+        }
+    }
+
+    pub fn decrypt_transport_packet(&self, wire: &[u8]) -> Result<Vec<u8>> {
+        let mut standard = if let Some(obfs) = &self.obfs {
+            obfs.deobfuscate_inbound(wire)
+                .ok_or_else(|| ZurvanError::Protocol("AmneziaWG deobfuscation failed".into()))?
+        } else {
+            let mut copy = wire.to_vec();
+            strip_warp_reserved(&mut copy);
+            copy
+        };
+        if standard.len() < 32 {
+            return Err(ZurvanError::Protocol("truncated WireGuard data packet".into()));
+        }
+        let pkt_type = u32::from_le_bytes([standard[0], standard[1], standard[2], standard[3]]);
+        if pkt_type != WG_TYPE_TRANSPORT_DATA {
+            return Err(ZurvanError::Protocol(format!(
+                "unexpected WireGuard transport packet type: {pkt_type}"
+            )));
+        }
+        let recv_idx = u32::from_le_bytes([standard[4], standard[5], standard[6], standard[7]]);
+        if recv_idx != self.sender_index {
+            return Err(ZurvanError::Protocol("WireGuard receiver index mismatch".into()));
+        }
+        let counter = u64::from_le_bytes([
+            standard[8],
+            standard[9],
+            standard[10],
+            standard[11],
+            standard[12],
+            standard[13],
+            standard[14],
+            standard[15],
+        ]);
+        let max_seen = self.rx_max_counter.load(Ordering::Relaxed);
+        if counter + 2048 < max_seen {
+            return Err(ZurvanError::Protocol("WireGuard replay window exceeded".into()));
+        }
+        let plain = wg_aead_decrypt(self.recv_key.as_bytes(), counter, &standard[16..], &[])?;
+        if counter > max_seen {
+            self.rx_max_counter.store(counter, Ordering::Relaxed);
+        }
+        standard.fill(0);
+        Ok(plain)
+    }
+
+    pub const fn sender_index(&self) -> u32 {
+        self.sender_index
+    }
+
+    pub const fn receiver_index(&self) -> u32 {
+        self.receiver_index
+    }
+}
+
+pub struct WgHandshakeInitiator {
+    sender_index: u32,
+    ephemeral: X25519Keypair,
+    static_kp: X25519Keypair,
+    psk: [u8; 32],
+    chaining_key: [u8; 32],
+    hash: [u8; 32],
+    reserved: [u8; 3],
+    obfs: Option<AmneziaWgObfuscator>,
+}
+
+impl std::fmt::Debug for WgHandshakeInitiator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgHandshakeInitiator")
+            .field("sender_index", &self.sender_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WgHandshakeInitiator {
+    pub fn initiate(peer: &WireGuardPeerConfig, sender_index: u32) -> Result<(Self, [u8; 148])> {
+        let static_kp = X25519Keypair::from_secret_bytes(*peer.private_key.as_bytes());
+        let ephemeral = X25519Keypair::generate();
+        let psk = peer
+            .preshared_key
+            .as_ref()
+            .map_or([0_u8; 32], |k| *k.as_bytes());
+
+        let ck0 = blake2s_256(WG_CONSTRUCTION);
+        let mut h = wg_hash2(&ck0, WG_IDENTIFIER);
+        h = wg_hash2(&h, &peer.peer_public_key);
+
+        let e_pub = *ephemeral.public_bytes();
+        let ck1 = wg_kdf1(&ck0, &e_pub);
+        h = wg_hash2(&h, &e_pub);
+
+        let es = ephemeral.diffie_hellman(&peer.peer_public_key);
+        let (ck2, k1) = wg_kdf2(&ck1, es.as_bytes());
+        let enc_static = wg_aead_encrypt(&k1, 0, static_kp.public_bytes(), &h)?;
+        h = wg_hash2(&h, &enc_static);
+
+        let ss = static_kp.diffie_hellman(&peer.peer_public_key);
+        let (ck3, k2) = wg_kdf2(&ck2, ss.as_bytes());
+        let ts = tai64n_now();
+        let enc_ts = wg_aead_encrypt(&k2, 0, &ts, &h)?;
+        h = wg_hash2(&h, &enc_ts);
+
+        let mut msg = [0_u8; 148];
+        msg[0..4].copy_from_slice(&WG_TYPE_HANDSHAKE_INIT.to_le_bytes());
+        msg[4..8].copy_from_slice(&sender_index.to_le_bytes());
+        msg[8..40].copy_from_slice(&e_pub);
+        msg[40..88].copy_from_slice(&enc_static);
+        msg[88..116].copy_from_slice(&enc_ts);
+        let mac1 = wg_mac1(&peer.peer_public_key, &msg[..116]);
+        msg[116..132].copy_from_slice(&mac1);
+
+        let obfs = match peer.amnezia {
+            Some(awg) => Some(AmneziaWgObfuscator::new(awg)?),
+            None => None,
+        };
+
+        Ok((
+            Self {
+                sender_index,
+                ephemeral,
+                static_kp,
+                psk,
+                chaining_key: ck3,
+                hash: h,
+                reserved: peer.reserved,
+                obfs,
+            },
+            msg,
+        ))
+    }
+
+    pub fn consume_response(&self, resp: &[u8]) -> Result<WgTransportSession> {
+        if resp.len() < 92 {
+            return Err(ZurvanError::Protocol(
+                "truncated WireGuard handshake response".into(),
+            ));
+        }
+        let msg_type = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        if msg_type != WG_TYPE_HANDSHAKE_RESP {
+            return Err(ZurvanError::Protocol(format!(
+                "expected WireGuard handshake response (2), got {msg_type}"
+            )));
+        }
+        let responder_idx = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        let recv_idx = u32::from_le_bytes([resp[8], resp[9], resp[10], resp[11]]);
+        if recv_idx != self.sender_index {
+            return Err(ZurvanError::Protocol(
+                "WireGuard handshake response receiver index mismatch".into(),
+            ));
+        }
+        let mut resp_e = [0_u8; 32];
+        resp_e.copy_from_slice(&resp[12..44]);
+        let enc_empty = &resp[44..60];
+
+        let mut ck = wg_kdf1(&self.chaining_key, &resp_e);
+        let mut h = wg_hash2(&self.hash, &resp_e);
+
+        let ee = self.ephemeral.diffie_hellman(&resp_e);
+        ck = wg_kdf1(&ck, ee.as_bytes());
+        let se = self.static_kp.diffie_hellman(&resp_e);
+        ck = wg_kdf1(&ck, se.as_bytes());
+
+        let (ck_final, tau, k) = wg_kdf3(&ck, &self.psk);
+        h = wg_hash2(&h, &tau);
+        let _ = wg_aead_decrypt(&k, 0, enc_empty, &h)?;
+
+        let (send_key, recv_key) = wg_kdf2(&ck_final, &[]);
+        Ok(WgTransportSession {
+            send_key: SecretKey::new(send_key),
+            recv_key: SecretKey::new(recv_key),
+            sender_index: self.sender_index,
+            receiver_index: responder_idx,
+            tx_counter: AtomicU64::new(0),
+            rx_max_counter: AtomicU64::new(0),
+            reserved: self.reserved,
+            obfs: self.obfs,
+        })
+    }
+}
+
+pub struct WgHandshakeResponder {
+    static_kp: X25519Keypair,
+    psk: [u8; 32],
+    reserved: [u8; 3],
+    obfs: Option<AmneziaWgObfuscator>,
+}
+
+impl std::fmt::Debug for WgHandshakeResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgHandshakeResponder").finish_non_exhaustive()
+    }
+}
+
+impl WgHandshakeResponder {
+    pub fn new(
+        private_key: [u8; 32],
+        psk: Option<[u8; 32]>,
+        reserved: [u8; 3],
+        amnezia: Option<AmneziaWgConfig>,
+    ) -> Result<Self> {
+        let obfs = match amnezia {
+            Some(awg) => Some(AmneziaWgObfuscator::new(awg)?),
+            None => None,
+        };
+        Ok(Self {
+            static_kp: X25519Keypair::from_secret_bytes(private_key),
+            psk: psk.unwrap_or([0_u8; 32]),
+            reserved,
+            obfs,
+        })
+    }
+
+    pub fn handle_initiation(
+        &self,
+        init: &[u8],
+        responder_index: u32,
+    ) -> Result<([u8; 92], WgTransportSession)> {
+        if init.len() < 148 {
+            return Err(ZurvanError::Protocol(
+                "truncated WireGuard handshake initiation".into(),
+            ));
+        }
+        let msg_type = u32::from_le_bytes([init[0], init[1], init[2], init[3]]);
+        if msg_type != WG_TYPE_HANDSHAKE_INIT {
+            return Err(ZurvanError::Protocol(format!(
+                "expected WireGuard handshake initiation (1), got {msg_type}"
+            )));
+        }
+        let initiator_idx = u32::from_le_bytes([init[4], init[5], init[6], init[7]]);
+        let mut init_e = [0_u8; 32];
+        init_e.copy_from_slice(&init[8..40]);
+        let enc_static = &init[40..88];
+        let enc_ts = &init[88..116];
+
+        let ck0 = blake2s_256(WG_CONSTRUCTION);
+        let mut h = wg_hash2(&ck0, WG_IDENTIFIER);
+        h = wg_hash2(&h, self.static_kp.public_bytes());
+
+        let ck1 = wg_kdf1(&ck0, &init_e);
+        h = wg_hash2(&h, &init_e);
+
+        let es = self.static_kp.diffie_hellman(&init_e);
+        let (ck2, k1) = wg_kdf2(&ck1, es.as_bytes());
+        let init_static_vec = wg_aead_decrypt(&k1, 0, enc_static, &h)?;
+        let init_static: [u8; 32] = init_static_vec
+            .try_into()
+            .map_err(|_| ZurvanError::Protocol("invalid WireGuard initiator static key".into()))?;
+        h = wg_hash2(&h, enc_static);
+
+        let ss = self.static_kp.diffie_hellman(&init_static);
+        let (ck3, k2) = wg_kdf2(&ck2, ss.as_bytes());
+        let _ts = wg_aead_decrypt(&k2, 0, enc_ts, &h)?;
+        h = wg_hash2(&h, enc_ts);
+
+        let resp_ephemeral = X25519Keypair::generate();
+        let resp_e_pub = *resp_ephemeral.public_bytes();
+        let mut ck = wg_kdf1(&ck3, &resp_e_pub);
+        h = wg_hash2(&h, &resp_e_pub);
+
+        let ee = resp_ephemeral.diffie_hellman(&init_e);
+        ck = wg_kdf1(&ck, ee.as_bytes());
+        let se = resp_ephemeral.diffie_hellman(&init_static);
+        ck = wg_kdf1(&ck, se.as_bytes());
+
+        let (ck_final, tau, k) = wg_kdf3(&ck, &self.psk);
+        h = wg_hash2(&h, &tau);
+        let enc_empty = wg_aead_encrypt(&k, 0, &[], &h)?;
+
+        let mut resp = [0_u8; 92];
+        resp[0..4].copy_from_slice(&WG_TYPE_HANDSHAKE_RESP.to_le_bytes());
+        resp[4..8].copy_from_slice(&responder_index.to_le_bytes());
+        resp[8..12].copy_from_slice(&initiator_idx.to_le_bytes());
+        resp[12..44].copy_from_slice(&resp_e_pub);
+        resp[44..60].copy_from_slice(&enc_empty);
+        let mac1 = wg_mac1(&init_static, &resp[..60]);
+        resp[60..76].copy_from_slice(&mac1);
+
+        let (recv_key, send_key) = wg_kdf2(&ck_final, &[]);
+        Ok((
+            resp,
+            WgTransportSession {
+                send_key: SecretKey::new(send_key),
+                recv_key: SecretKey::new(recv_key),
+                sender_index: responder_index,
+                receiver_index: initiator_idx,
+                tx_counter: AtomicU64::new(0),
+                rx_max_counter: AtomicU64::new(0),
+                reserved: self.reserved,
+                obfs: self.obfs,
+            },
+        ))
+    }
+}
+
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in header.chunks(2) {
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from_be_bytes([chunk[0], 0])
+        };
+        sum = sum.wrapping_add(u32::from(word));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_ipv4_udp_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let total_len = (20 + usize::from(udp_len)) as u16;
+    let mut pkt = vec![0_u8; usize::from(total_len)];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let csum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    pkt
+}
+
+fn parse_ipv4_udp_packet(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, &[u8])> {
+    if pkt.len() < 28 || (pkt[0] >> 4) != 4 || pkt[9] != 17 {
+        return None;
+    }
+    let ihl = usize::from(pkt[0] & 0x0F) * 4;
+    if ihl < 20 || pkt.len() < ihl + 8 {
+        return None;
+    }
+    let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    let udp_len = usize::from(u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]));
+    if udp_len < 8 || ihl + udp_len > pkt.len() {
+        return None;
+    }
+    Some((src_ip, src_port, dst_ip, dst_port, &pkt[ihl + 8..ihl + udp_len]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ipv4_tcp_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_len = 20 + payload.len();
+    let total_len = (20 + tcp_len) as u16;
+    let mut pkt = vec![0_u8; usize::from(total_len)];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_csum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = flags;
+    pkt[34..36].copy_from_slice(&65535_u16.to_be_bytes());
+    pkt[40..].copy_from_slice(payload);
+    let mut pseudo = Vec::with_capacity(12 + tcp_len);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&(tcp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&pkt[20..]);
+    let tcp_csum = ipv4_checksum(&pseudo);
+    pkt[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+    pkt
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedTcpSegment<'a> {
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    flags: u8,
+    payload: &'a [u8],
+}
+
+fn parse_ipv4_tcp_packet(pkt: &[u8]) -> Option<ParsedTcpSegment<'_>> {
+    if pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+        return None;
+    }
+    let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+    if total_len > pkt.len() {
+        return None;
+    }
+    let ihl = usize::from(pkt[0] & 0x0F) * 4;
+    if ihl < 20 || ihl + 20 > total_len {
+        return None;
+    }
+    let tcp = &pkt[ihl..total_len];
+    let data_off = usize::from(tcp[12] >> 4) * 4;
+    if data_off < 20 || data_off > tcp.len() {
+        return None;
+    }
+    Some(ParsedTcpSegment {
+        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        flags: tcp[13],
+        payload: &tcp[data_off..],
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct WireGuardOutboundConfig {
     pub tag: String,
@@ -182,13 +751,153 @@ pub struct WireGuardOutboundConfig {
     pub server_port: u16,
     pub peer: WireGuardPeerConfig,
     pub local_addresses: Vec<String>,
-    pub connect_timeout: std::time::Duration,
+    pub connect_timeout: Duration,
 }
+
+#[derive(Debug)]
+struct ActiveWgTunnel {
+    socket: Arc<UdpSocket>,
+    endpoint: SocketAddr,
+    session: Arc<WgTransportSession>,
+    local_ipv4: Ipv4Addr,
+}
+
+#[derive(Debug)]
+pub struct WgUdpPacketConn {
+    tunnel: Arc<ActiveWgTunnel>,
+    src_port: u16,
+}
+
+impl PacketConn for WgUdpPacketConn {
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
+        Box::pin(async move {
+            let mut raw = vec![0_u8; 4096];
+            loop {
+                let n = self
+                    .tunnel
+                    .socket
+                    .recv(&mut raw)
+                    .await
+                    .map_err(ZurvanError::Io)?;
+                let Ok(plain) = self.tunnel.session.decrypt_transport_packet(&raw[..n]) else {
+                    continue;
+                };
+                if let Some((src_ip, src_port, _dst_ip, dst_port, payload)) =
+                    parse_ipv4_udp_packet(&plain)
+                    && dst_port == self.src_port
+                {
+                    let take = payload.len().min(buf.len());
+                    buf[..take].copy_from_slice(&payload[..take]);
+                    return Ok((
+                        take,
+                        Address::from_ip(IpAddr::V4(src_ip), src_port),
+                    ));
+                }
+            }
+        })
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let dst_ip = match &target.host {
+                Host::Ip(IpAddr::V4(v4)) => *v4,
+                Host::Domain(d) => {
+                    let addrs =
+                        zurvan_net::resolve_host_cached(d, target.port, Duration::from_secs(5))
+                            .await?;
+                    addrs
+                        .into_iter()
+                        .find_map(|sa| match sa.ip() {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        })
+                        .ok_or_else(|| {
+                            ZurvanError::InvalidAddress(format!("no IPv4 for '{d}'"))
+                        })?
+                }
+                Host::Ip(IpAddr::V6(_)) => {
+                    return Err(ZurvanError::InvalidAddress(
+                        "WireGuard UDP packet requires IPv4 destination".into(),
+                    ));
+                }
+            };
+            let ip_pkt = build_ipv4_udp_packet(
+                self.tunnel.local_ipv4,
+                self.src_port,
+                dst_ip,
+                target.port,
+                buf,
+            );
+            let wire = self.tunnel.session.encrypt_transport_packet(&ip_pkt)?;
+            self.tunnel
+                .socket
+                .send_to(&wire, self.tunnel.endpoint)
+                .await
+                .map_err(ZurvanError::Io)?;
+            Ok(buf.len())
+        })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(SocketAddr::new(
+            IpAddr::V4(self.tunnel.local_ipv4),
+            self.src_port,
+        ))
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub struct WgTcpStream {
+    inner: tokio::io::DuplexStream,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for WgTcpStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgTcpStream").finish_non_exhaustive()
+    }
+}
+
+impl AsyncRead for WgTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WgTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl ProxyStream for WgTcpStream {}
 
 #[derive(Debug)]
 pub struct WireGuardOutbound {
     config: WireGuardOutboundConfig,
     obfs: Option<AmneziaWgObfuscator>,
+    tunnel: tokio::sync::Mutex<Option<Arc<ActiveWgTunnel>>>,
+    next_sender_index: AtomicU32,
+    next_ephemeral_port: AtomicU16,
 }
 
 impl WireGuardOutbound {
@@ -197,98 +906,278 @@ impl WireGuardOutbound {
             Some(awg) => Some(AmneziaWgObfuscator::new(awg)?),
             None => None,
         };
-        Ok(Self { config, obfs })
+        Ok(Self {
+            config,
+            obfs,
+            tunnel: tokio::sync::Mutex::new(None),
+            next_sender_index: AtomicU32::new(1),
+            next_ephemeral_port: AtomicU16::new(40000),
+        })
     }
 
     pub fn endpoint(&self) -> (&str, u16) {
         (&self.config.server, self.config.server_port)
     }
 
+    fn local_ipv4(&self) -> Ipv4Addr {
+        for addr in &self.config.local_addresses {
+            let ip_part = addr.split('/').next().unwrap_or(addr);
+            if let Ok(v4) = ip_part.parse::<Ipv4Addr>() {
+                return v4;
+            }
+        }
+        Ipv4Addr::new(10, 0, 0, 2)
+    }
+
     pub async fn send_handshake_init(
         &self,
-        socket: &tokio::net::UdpSocket,
-        endpoint: std::net::SocketAddr,
-    ) -> Result<()> {
+        socket: &UdpSocket,
+        endpoint: SocketAddr,
+    ) -> Result<WgHandshakeInitiator> {
         if let Some(obfs) = &self.obfs {
             for junk in obfs.generate_junk_packets() {
                 let _ = socket.send_to(&junk, endpoint).await;
             }
         }
-        let mut init = vec![0_u8; 148];
-        init[..4].copy_from_slice(&WG_TYPE_HANDSHAKE_INIT.to_le_bytes());
-        rand::thread_rng().fill_bytes(&mut init[4..]);
+        let sender_idx = self.next_sender_index.fetch_add(1, Ordering::Relaxed);
+        let (initiator, mut init_msg) =
+            WgHandshakeInitiator::initiate(&self.config.peer, sender_idx)?;
         let wire = if let Some(obfs) = &self.obfs {
-            obfs.obfuscate_outbound(&init)?
+            obfs.obfuscate_outbound(&init_msg)?
         } else {
-            apply_warp_reserved(&mut init, self.config.peer.reserved);
-            init
+            apply_warp_reserved(&mut init_msg, self.config.peer.reserved);
+            init_msg.to_vec()
         };
         socket
             .send_to(&wire, endpoint)
             .await
             .map_err(ZurvanError::Io)?;
-        Ok(())
+        Ok(initiator)
+    }
+
+    async fn get_or_connect_tunnel(&self) -> Result<Arc<ActiveWgTunnel>> {
+        let mut guard = self.tunnel.lock().await;
+        if let Some(ref active) = *guard {
+            return Ok(Arc::clone(active));
+        }
+
+        let addrs = zurvan_net::resolve_host_cached(
+            &self.config.server,
+            self.config.server_port,
+            self.config.connect_timeout,
+        )
+        .await?;
+        let endpoint = addrs[0];
+        let bind_addr = if endpoint.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let udp = Arc::new(UdpSocket::bind(bind_addr).await.map_err(ZurvanError::Io)?);
+        let initiator = self.send_handshake_init(&udp, endpoint).await?;
+
+        let mut resp_buf = [0_u8; 2048];
+        let n = tokio::time::timeout(self.config.connect_timeout, udp.recv(&mut resp_buf))
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "wireguard_handshake",
+                duration: self.config.connect_timeout,
+            })?
+            .map_err(ZurvanError::Io)?;
+        let resp_standard = if let Some(obfs) = &self.obfs {
+            obfs.deobfuscate_inbound(&resp_buf[..n]).ok_or_else(|| {
+                ZurvanError::Protocol("AmneziaWG handshake response deobfuscation failed".into())
+            })?
+        } else {
+            let mut v = resp_buf[..n].to_vec();
+            strip_warp_reserved(&mut v);
+            v
+        };
+        let session = Arc::new(initiator.consume_response(&resp_standard)?);
+        let active = Arc::new(ActiveWgTunnel {
+            socket: udp,
+            endpoint,
+            session,
+            local_ipv4: self.local_ipv4(),
+        });
+        *guard = Some(Arc::clone(&active));
+        drop(guard);
+        Ok(active)
     }
 }
 
-impl zurvan_common::Outbound for WireGuardOutbound {
+impl Outbound for WireGuardOutbound {
     fn tag(&self) -> &str {
         &self.config.tag
     }
 
-    fn dial_tcp<'a>(
-        &'a self,
-        meta: &'a zurvan_common::SessionMeta,
-    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedStream>> {
+    #[allow(clippy::too_many_lines)]
+    fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
-            let addrs = zurvan_net::resolve_host_cached(
-                &self.config.server,
-                self.config.server_port,
-                self.config.connect_timeout,
-            )
-            .await?;
-            let endpoint = addrs[0];
-            let bind_addr = if endpoint.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            let tunnel = self.get_or_connect_tunnel().await?;
+            let dst_ip = match &meta.destination.host {
+                Host::Ip(IpAddr::V4(v4)) => *v4,
+                Host::Domain(d) => {
+                    let addrs = zurvan_net::resolve_host_cached(
+                        d,
+                        meta.destination.port,
+                        self.config.connect_timeout,
+                    )
+                    .await?;
+                    addrs
+                        .into_iter()
+                        .find_map(|sa| match sa.ip() {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        })
+                        .ok_or_else(|| {
+                            ZurvanError::InvalidAddress(format!("no IPv4 for '{d}'"))
+                        })?
+                }
+                Host::Ip(IpAddr::V6(_)) => {
+                    return Err(ZurvanError::InvalidAddress(
+                        "WireGuard TCP stream requires IPv4 destination".into(),
+                    ));
+                }
             };
-            let udp = tokio::net::UdpSocket::bind(bind_addr)
+            let dst_port = meta.destination.port;
+            let src_port = self.next_ephemeral_port.fetch_add(1, Ordering::Relaxed);
+            let mut seq: u32 = 1;
+            let syn = build_ipv4_tcp_packet(
+                tunnel.local_ipv4,
+                src_port,
+                dst_ip,
+                dst_port,
+                seq,
+                0,
+                0x02,
+                &[],
+            );
+            let syn_wire = tunnel.session.encrypt_transport_packet(&syn)?;
+            tunnel
+                .socket
+                .send_to(&syn_wire, tunnel.endpoint)
                 .await
                 .map_err(ZurvanError::Io)?;
-            self.send_handshake_init(&udp, endpoint).await?;
-            Err(ZurvanError::Protocol(format!(
-                "WireGuard peer '{}' ({endpoint}) handshake initiated for {}",
-                self.config.tag, meta.destination
-            )))
+            seq = seq.wrapping_add(1);
+
+            let mut raw = [0_u8; 4096];
+            let deadline = tokio::time::Instant::now() + self.config.connect_timeout;
+            let mut ack: u32 = loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let n = tokio::time::timeout(rem, tunnel.socket.recv(&mut raw))
+                    .await
+                    .map_err(|_| ZurvanError::Timeout {
+                        operation: "wireguard_tcp_synack",
+                        duration: self.config.connect_timeout,
+                    })?
+                    .map_err(ZurvanError::Io)?;
+                let Ok(plain) = tunnel.session.decrypt_transport_packet(&raw[..n]) else {
+                    continue;
+                };
+                if let Some(seg) = parse_ipv4_tcp_packet(&plain)
+                    && seg.src_port == dst_port
+                    && seg.dst_port == src_port
+                    && (seg.flags & 0x12) == 0x12
+                {
+                    break seg.seq.wrapping_add(1);
+                }
+            };
+
+            let ack_pkt = build_ipv4_tcp_packet(
+                tunnel.local_ipv4,
+                src_port,
+                dst_ip,
+                dst_port,
+                seq,
+                ack,
+                0x10,
+                &[],
+            );
+            let ack_wire = tunnel.session.encrypt_transport_packet(&ack_pkt)?;
+            tunnel
+                .socket
+                .send_to(&ack_wire, tunnel.endpoint)
+                .await
+                .map_err(ZurvanError::Io)?;
+
+            let (client_io, mut bridge_io) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move {
+                let mut tx_buf = [0_u8; 1300];
+                let mut rx_raw = [0_u8; 4096];
+                loop {
+                    tokio::select! {
+                        r = bridge_io.read(&mut tx_buf) => {
+                            match r {
+                                Ok(0) | Err(_) => {
+                                    let fin = build_ipv4_tcp_packet(
+                                        tunnel.local_ipv4, src_port, dst_ip, dst_port,
+                                        seq, ack, 0x11, &[],
+                                    );
+                                    if let Ok(w) = tunnel.session.encrypt_transport_packet(&fin) {
+                                        let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
+                                    }
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let data_pkt = build_ipv4_tcp_packet(
+                                        tunnel.local_ipv4, src_port, dst_ip, dst_port,
+                                        seq, ack, 0x18, &tx_buf[..n],
+                                    );
+                                    seq = seq.wrapping_add(n as u32);
+                                    if let Ok(w) = tunnel.session.encrypt_transport_packet(&data_pkt)
+                                        && tunnel.socket.send_to(&w, tunnel.endpoint).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        r = tunnel.socket.recv(&mut rx_raw) => {
+                            let Ok(n) = r else { break };
+                            let Ok(plain) = tunnel.session.decrypt_transport_packet(&rx_raw[..n]) else {
+                                continue;
+                            };
+                            if let Some(seg) = parse_ipv4_tcp_packet(&plain)
+                                && seg.src_port == dst_port
+                                && seg.dst_port == src_port
+                            {
+                                if !seg.payload.is_empty() {
+                                    ack = seg.seq.wrapping_add(seg.payload.len() as u32);
+                                    if bridge_io.write_all(seg.payload).await.is_err() {
+                                        break;
+                                    }
+                                    let ack_p = build_ipv4_tcp_packet(
+                                        tunnel.local_ipv4, src_port, dst_ip, dst_port,
+                                        seq, ack, 0x10, &[],
+                                    );
+                                    if let Ok(w) = tunnel.session.encrypt_transport_packet(&ack_p) {
+                                        let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
+                                    }
+                                }
+                                if (seg.flags & 0x05) != 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(Box::new(WgTcpStream {
+                inner: client_io,
+                _task: task,
+            }) as BoxedStream)
         })
     }
 
-    fn dial_udp<'a>(
-        &'a self,
-        _meta: &'a zurvan_common::SessionMeta,
-    ) -> zurvan_common::BoxFuture<'a, Result<zurvan_common::BoxedPacketConn>> {
+    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move {
-            let addrs = zurvan_net::resolve_host_cached(
-                &self.config.server,
-                self.config.server_port,
-                self.config.connect_timeout,
-            )
-            .await?;
-            let endpoint = addrs[0];
-            let bind_addr = if endpoint.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            };
-            let udp = tokio::net::UdpSocket::bind(bind_addr)
-                .await
-                .map_err(ZurvanError::Io)?;
-            self.send_handshake_init(&udp, endpoint).await?;
-            Err(ZurvanError::Protocol(format!(
-                "WireGuard UDP tunnel '{}' ({endpoint}) handshake initiated",
-                self.config.tag
-            )))
+            let tunnel = self.get_or_connect_tunnel().await?;
+            let src_port = self.next_ephemeral_port.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(WgUdpPacketConn { tunnel, src_port }) as BoxedPacketConn)
         })
     }
 }

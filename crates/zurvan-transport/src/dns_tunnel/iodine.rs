@@ -201,3 +201,179 @@ pub fn build_iodine_packet_roundtrip(
     let (_, extracted) = extract_dns_response_payload(&rbytes, rr_type, domain)?;
     Ok((qbytes, extracted))
 }
+
+#[derive(Debug, Clone)]
+pub struct IodineConfig {
+    pub domain: String,
+    pub password: String,
+    pub record_type: DnsRecordType,
+    pub encoding: IodineEncoding,
+    pub user_id: u8,
+    pub max_frag_bytes: usize,
+    pub poll_interval: Duration,
+}
+
+impl IodineConfig {
+    pub fn new(domain: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            domain: domain.into(),
+            password: password.into(),
+            record_type: DnsRecordType::Txt,
+            encoding: IodineEncoding::Base32,
+            user_id: 1,
+            max_frag_bytes: 96,
+            poll_interval: Duration::from_millis(80),
+        }
+    }
+}
+
+pub struct IodineStream {
+    inner: tokio::io::DuplexStream,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for IodineStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IodineStream").finish_non_exhaustive()
+    }
+}
+
+impl IodineStream {
+    pub fn connect(
+        config: IodineConfig,
+        resolvers: std::sync::Arc<crate::dns_tunnel::resolver::ResolverPool>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (client_side, mut bridge_side) = tokio::io::duplex(64 * 1024);
+        let child_cancel = cancel.child_token();
+
+        let task = tokio::spawn(async move {
+            let mut seq_id = 0_u8;
+            let mut tx_id = 1_u16;
+            let mut buf = vec![0_u8; 4096];
+
+            let login_hash = compute_iodine_login_hash(&config.password, 1);
+            let login_frag = IodineFragment {
+                user_id: config.user_id,
+                seq_id,
+                frag_id: 0,
+                is_last: true,
+                payload: login_hash.to_vec(),
+            };
+            if let Ok(qname) = login_frag.encode_qname(&config.domain, config.encoding)
+                && let Ok(qbytes) = build_dns_query(tx_id, &qname, config.record_type, 1232)
+            {
+                let _ = resolvers.exchange(&qbytes).await;
+                tx_id = tx_id.wrapping_add(1);
+                seq_id = seq_id.wrapping_add(1);
+            }
+
+            let mut poll_tick = tokio::time::interval(config.poll_interval);
+            loop {
+                tokio::select! {
+                    () = child_cancel.cancelled() => break,
+                    read_res = bridge_side.read(&mut buf) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let frags = fragment_ipv4_for_iodine(
+                                    config.user_id,
+                                    seq_id,
+                                    &buf[..n],
+                                    config.max_frag_bytes,
+                                );
+                                seq_id = seq_id.wrapping_add(1);
+                                for frag in frags {
+                                    if let Ok(qname) = frag.encode_qname(&config.domain, config.encoding)
+                                        && let Ok(qbytes) = build_dns_query(tx_id, &qname, config.record_type, 1232)
+                                    {
+                                        tx_id = tx_id.wrapping_add(1);
+                                        if let Ok(resp) = resolvers.exchange(&qbytes).await
+                                            && let Ok((_, down)) = extract_dns_response_payload(
+                                                &resp,
+                                                config.record_type,
+                                                &config.domain,
+                                            )
+                                            && !down.is_empty()
+                                            && bridge_side.write_all(&down).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ = poll_tick.tick() => {
+                        let poll_frag = IodineFragment {
+                            user_id: config.user_id,
+                            seq_id,
+                            frag_id: 0,
+                            is_last: true,
+                            payload: Vec::new(),
+                        };
+                        if let Ok(qname) = poll_frag.encode_qname(&config.domain, config.encoding)
+                            && let Ok(qbytes) = build_dns_query(tx_id, &qname, config.record_type, 1232)
+                        {
+                            tx_id = tx_id.wrapping_add(1);
+                            if let Ok(resp) = resolvers.exchange(&qbytes).await
+                                && let Ok((_, down)) = extract_dns_response_payload(
+                                    &resp,
+                                    config.record_type,
+                                    &config.domain,
+                                )
+                                && !down.is_empty()
+                                && bridge_side.write_all(&down).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            inner: client_side,
+            _task: task,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for IodineStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for IodineStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl zurvan_common::ProxyStream for IodineStream {}

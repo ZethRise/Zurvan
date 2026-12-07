@@ -237,34 +237,47 @@ pub struct XrayVlessEncStream<S> {
 impl<S: ProxyStream> XrayVlessEncStream<S> {
     #[allow(clippy::too_many_lines)]
     pub async fn connect(mut stream: S, config: &XrayVlessEncConfig) -> Result<Self> {
-        if config.keys.len() != 1 {
+        if config.keys.is_empty() {
             return Err(ZurvanError::Protocol(
-                "multi-relay Xray VLESS encryption keys are not yet supported".to_owned(),
+                "Xray VLESS encryption requires at least one relay key".to_owned(),
             ));
         }
 
         let mut iv = [0_u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut iv);
 
-        let (mut relay_bytes, server_key_bytes, nfs_key): (Vec<u8>, Vec<u8>, [u8; 32]) =
-            match &config.keys[0] {
-                XrayRelayKey::X25519(server_pub) => {
-                    let kp = X25519Keypair::generate();
-                    let ss = kp.diffie_hellman(server_pub);
-                    (
-                        kp.public_bytes().to_vec(),
-                        server_pub.to_vec(),
-                        *ss.as_bytes(),
-                    )
-                }
-                XrayRelayKey::MlKem768(server_ek) => {
-                    let (ct, ss) = MlKem768Keypair::encapsulate(server_ek)?;
-                    (ct, server_ek.clone(), *ss.as_bytes())
-                }
-            };
-        if config.xor_mode > 0 {
-            let mut pub_ctr = XrayCtr::new(&server_key_bytes, &iv)?;
-            pub_ctr.xor_in_place(&mut relay_bytes);
+        let mut relay_bytes = Vec::new();
+        let mut nfs_key = [0_u8; 32];
+        for (idx, relay_key) in config.keys.iter().enumerate() {
+            let (mut hop_bytes, server_key_bytes, hop_secret): (Vec<u8>, Vec<u8>, [u8; 32]) =
+                match relay_key {
+                    XrayRelayKey::X25519(server_pub) => {
+                        let kp = X25519Keypair::generate();
+                        let ss = kp.diffie_hellman(server_pub);
+                        (
+                            kp.public_bytes().to_vec(),
+                            server_pub.to_vec(),
+                            *ss.as_bytes(),
+                        )
+                    }
+                    XrayRelayKey::MlKem768(server_ek) => {
+                        let (ct, ss) = MlKem768Keypair::encapsulate(server_ek)?;
+                        (ct, server_ek.clone(), *ss.as_bytes())
+                    }
+                };
+            if config.xor_mode > 0 {
+                let mut pub_ctr = XrayCtr::new(&server_key_bytes, &iv)?;
+                pub_ctr.xor_in_place(&mut hop_bytes);
+            }
+            relay_bytes.extend_from_slice(&hop_bytes);
+            if idx == 0 {
+                nfs_key = hop_secret;
+            } else {
+                let mut mix = Vec::with_capacity(64);
+                mix.extend_from_slice(&nfs_key);
+                mix.extend_from_slice(&hop_secret);
+                nfs_key = blake3::derive_key("xray-vless-multi-relay", &mix);
+            }
         }
 
         let mut nfs_aead = XrayAead::new(&iv, &nfs_key)?;

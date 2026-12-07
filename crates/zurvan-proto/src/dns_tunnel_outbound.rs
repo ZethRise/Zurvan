@@ -11,9 +11,10 @@ use zurvan_common::{
 use zurvan_crypto::decode_hex_key;
 use zurvan_transport::dns_tunnel::{
     DnsRecordType, DnsResolverEndpoint, DnsttClient, DnsttClientConfig, DnsttServer,
-    DnsttServerConfig, MasterDnsConfig, MasterDnsEncryption, MasterDnsServer, MasterDnsStream,
-    NoizDnsConfig, ResolverPool, ResolverSchedule, SLIPSTREAM_DEFAULT_ALPN, SlipstreamClient,
-    SlipstreamClientConfig, SlipstreamServer, SlipstreamServerConfig, VayDnsConfig,
+    DnsttServerConfig, IodineConfig, IodineStream, MasterDnsConfig, MasterDnsEncryption,
+    MasterDnsServer, MasterDnsStream, NoizDnsConfig, ResolverPool, ResolverSchedule,
+    SLIPSTREAM_DEFAULT_ALPN, SlipstreamClient, SlipstreamClientConfig, SlipstreamServer,
+    SlipstreamServerConfig, VayDnsConfig,
 };
 
 use crate::inbound::SessionHandler;
@@ -25,6 +26,7 @@ pub enum DnsTunnelKind {
     Noizdns,
     Slipstream,
     Masterdns,
+    Iodine,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +170,9 @@ impl DnsTunnelOutbound {
             DnsTunnelKind::Masterdns => Err(ZurvanError::Other(
                 "masterdns uses per-stream MasterDnsStream".into(),
             )),
+            DnsTunnelKind::Iodine => Err(ZurvanError::Other(
+                "iodine uses per-stream IodineStream".into(),
+            )),
         }
     }
 }
@@ -185,6 +190,13 @@ impl Outbound for DnsTunnelOutbound {
 
     fn dial_tcp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
+            if self.cfg.kind == DnsTunnelKind::Iodine {
+                let password = self.cfg.mkey.clone().unwrap_or_default();
+                let mut icfg = IodineConfig::new(self.cfg.domain.clone(), password);
+                icfg.record_type = self.cfg.record_type;
+                let stream = IodineStream::connect(icfg, Arc::clone(&self.resolvers), &self.cancel);
+                return Ok(Box::new(stream) as BoxedStream);
+            }
             if self.cfg.kind == DnsTunnelKind::Masterdns {
                 let mkey = self
                     .cfg
@@ -317,7 +329,9 @@ impl Inbound for DnsTunnelInbound {
                             NoizDnsConfig::new(self.cfg.domain.clone(), privkey)
                                 .into_server_config()
                         }
-                        DnsTunnelKind::Slipstream | DnsTunnelKind::Masterdns => unreachable!(),
+                        DnsTunnelKind::Slipstream
+                        | DnsTunnelKind::Masterdns
+                        | DnsTunnelKind::Iodine => unreachable!(),
                     };
                     let srv = DnsttServer::new(srv_cfg, &cancel);
                     let accept_srv = Arc::clone(&srv);
@@ -393,6 +407,39 @@ impl Inbound for DnsTunnelInbound {
                         }
                     });
                     srv.serve_udp(self.cfg.bind_addr).await
+                }
+                DnsTunnelKind::Iodine => {
+                    let sock = tokio::net::UdpSocket::bind(self.cfg.bind_addr)
+                        .await
+                        .map_err(ZurvanError::Io)?;
+                    let mut reassembler =
+                        zurvan_transport::dns_tunnel::IodineReassembler::default();
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        tokio::select! {
+                            () = cancel.cancelled() => return Ok(()),
+                            res = sock.recv_from(&mut buf) => {
+                                let (n, peer) = res.map_err(ZurvanError::Io)?;
+                                if let Ok(parsed) = zurvan_transport::dns_tunnel::parse_dns_query(&buf[..n])
+                                    && let Ok(frag) = zurvan_transport::dns_tunnel::IodineFragment::decode_qname(
+                                        &parsed.qname,
+                                        &self.cfg.domain,
+                                        zurvan_transport::dns_tunnel::IodineEncoding::Base32,
+                                    )
+                                {
+                                    let reply_payload = reassembler.push(frag).unwrap_or_default();
+                                    if let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
+                                        &parsed,
+                                        self.cfg.record_type,
+                                        &self.cfg.domain,
+                                        &reply_payload,
+                                    ) {
+                                        let _ = sock.send_to(&resp, peer).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         })

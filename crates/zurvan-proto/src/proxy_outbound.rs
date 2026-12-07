@@ -25,19 +25,41 @@ pub struct Socks5OutboundConfig {
     pub connect_timeout: Duration,
 }
 
-#[derive(Debug)]
 pub struct Socks5Outbound {
     config: Socks5OutboundConfig,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for Socks5Outbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Socks5Outbound")
+            .field("config", &self.config)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish()
+    }
 }
 
 impl Socks5Outbound {
     pub const fn new(config: Socks5OutboundConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            dialer: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 
     #[allow(clippy::too_many_lines)]
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let mut tcp = zurvan_net::connect_tcp_host(
+        let mut tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
@@ -178,19 +200,41 @@ pub struct HttpOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-#[derive(Debug)]
 pub struct HttpOutbound {
     config: HttpOutboundConfig,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for HttpOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpOutbound")
+            .field("config", &self.config)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish()
+    }
 }
 
 impl HttpOutbound {
     pub const fn new(config: HttpOutboundConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            dialer: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 
     #[allow(clippy::too_many_lines)]
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let tcp = zurvan_net::connect_tcp_host(
+        let tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
@@ -204,7 +248,7 @@ impl HttpOutbound {
             })?;
             Box::new(tls_client.connect(tcp, &self.config.server).await?)
         } else {
-            Box::new(tcp)
+            tcp
         };
 
         let target = meta.destination.to_string();

@@ -836,7 +836,9 @@ fn spawn_live_inbound(
                     route_cfg.excluded_subnets.push(net);
                 }
             }
-            Arc::new(TunInbound::new(tag.clone(), tun_cfg, route_cfg, handler))
+            let tun_in = TunInbound::new(tag.clone(), tun_cfg, route_cfg, handler);
+            tun_in.open_device_now()?;
+            Arc::new(tun_in)
         }
         InboundSettings::Tproxy { network } => {
             let net = network.as_deref().unwrap_or("tcp,udp").to_ascii_lowercase();
@@ -1154,7 +1156,7 @@ pub fn build_outbounds_with_observatory(
                     },
                     _ => VlessTransport::Raw,
                 };
-                let vless_ob = VlessOutbound::new(VlessOutboundConfig {
+                let mut vless_ob = VlessOutbound::new(VlessOutboundConfig {
                     tag: ob.tag.clone(),
                     server: server.clone(),
                     server_port: *server_port,
@@ -1165,6 +1167,13 @@ pub fn build_outbounds_with_observatory(
                     transport: tr,
                     connect_timeout: Duration::from_secs(10),
                 })?;
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    vless_ob = vless_ob.with_dialer(dialer);
+                }
                 Arc::new(vless_ob)
             }
             OutboundSettings::Vmess {
@@ -1210,7 +1219,7 @@ pub fn build_outbounds_with_observatory(
                     },
                     _ => VlessTransport::Raw,
                 };
-                Arc::new(VmessOutbound::new(VmessOutboundConfig {
+                let mut vmess_ob = VmessOutbound::new(VmessOutboundConfig {
                     tag: ob.tag.clone(),
                     server: server.clone(),
                     server_port: *server_port,
@@ -1219,36 +1228,64 @@ pub fn build_outbounds_with_observatory(
                     security: sec,
                     transport: tr,
                     connect_timeout: Duration::from_secs(10),
-                })?)
+                })?;
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    vmess_ob = vmess_ob.with_dialer(dialer);
+                }
+                Arc::new(vmess_ob)
             }
             OutboundSettings::Socks {
                 server,
                 server_port,
                 username,
                 password,
-            } => Arc::new(Socks5Outbound::new(Socks5OutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                username: username.clone(),
-                password: password.as_ref().map(|p| p.expose().to_owned()),
-                connect_timeout: Duration::from_secs(10),
-            })),
+            } => {
+                let mut socks_ob = Socks5Outbound::new(Socks5OutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    username: username.clone(),
+                    password: password.as_ref().map(|p| p.expose().to_owned()),
+                    connect_timeout: Duration::from_secs(10),
+                });
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    socks_ob = socks_ob.with_dialer(dialer);
+                }
+                Arc::new(socks_ob)
+            }
             OutboundSettings::Http {
                 server,
                 server_port,
                 username,
                 password,
                 tls,
-            } => Arc::new(HttpOutbound::new(HttpOutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                username: username.clone(),
-                password: password.as_ref().map(|p| p.expose().to_owned()),
-                tls: tls.as_ref().is_some_and(|t| t.enabled),
-                connect_timeout: Duration::from_secs(10),
-            })),
+            } => {
+                let mut http_ob = HttpOutbound::new(HttpOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    username: username.clone(),
+                    password: password.as_ref().map(|p| p.expose().to_owned()),
+                    tls: tls.as_ref().is_some_and(|t| t.enabled),
+                    connect_timeout: Duration::from_secs(10),
+                });
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    http_ob = http_ob.with_dialer(dialer);
+                }
+                Arc::new(http_ob)
+            }
             OutboundSettings::WireGuard {
                 server,
                 server_port,
@@ -1357,7 +1394,7 @@ pub fn build_outbounds_with_observatory(
                     },
                     _ => VlessTransport::Raw,
                 };
-                Arc::new(TrojanOutbound::new(TrojanOutboundConfig {
+                let mut trojan_ob = TrojanOutbound::new(TrojanOutboundConfig {
                     tag: ob.tag.clone(),
                     server: server.clone(),
                     server_port: *server_port,
@@ -1365,36 +1402,64 @@ pub fn build_outbounds_with_observatory(
                     security,
                     transport: tr,
                     connect_timeout: Duration::from_secs(10),
-                })?)
+                })?;
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    trojan_ob = trojan_ob.with_dialer(dialer);
+                }
+                Arc::new(trojan_ob)
             }
             OutboundSettings::Shadowsocks {
                 server,
                 server_port,
                 method,
                 password,
-            } => Arc::new(ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                method: method.clone(),
-                password: password.expose().to_owned(),
-                connect_timeout: Duration::from_secs(10),
-            })?),
+            } => {
+                let mut ss_ob = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    method: method.clone(),
+                    password: password.expose().to_owned(),
+                    connect_timeout: Duration::from_secs(10),
+                })?;
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    ss_ob = ss_ob.with_dialer(dialer);
+                }
+                Arc::new(ss_ob)
+            }
             OutboundSettings::ShadowTls {
                 server,
                 server_port,
                 password,
                 sni,
                 version,
-            } => Arc::new(ShadowTlsOutbound::new(ShadowTlsOutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                password: password.expose().to_owned(),
-                sni: sni.clone().unwrap_or_else(|| server.clone()),
-                version: version.unwrap_or(3),
-                connect_timeout: Duration::from_secs(10),
-            })),
+            } => {
+                let mut stls_ob = ShadowTlsOutbound::new(ShadowTlsOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    password: password.expose().to_owned(),
+                    sni: sni.clone().unwrap_or_else(|| server.clone()),
+                    version: version.unwrap_or(3),
+                    connect_timeout: Duration::from_secs(10),
+                });
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    stls_ob = stls_ob.with_dialer(dialer);
+                }
+                Arc::new(stls_ob)
+            }
             OutboundSettings::Ssh {
                 server,
                 server_port,
@@ -1464,11 +1529,7 @@ pub fn build_outbounds_with_observatory(
                     DnsTunnelProtocol::Noizdns => zurvan_proto::DnsTunnelKind::Noizdns,
                     DnsTunnelProtocol::Slipstream => zurvan_proto::DnsTunnelKind::Slipstream,
                     DnsTunnelProtocol::Masterdns => zurvan_proto::DnsTunnelKind::Masterdns,
-                    DnsTunnelProtocol::Iodine => {
-                        return Err(ZurvanError::Other(
-                            "iodine operates at L3 IP-over-DNS via zurvan-transport::dns_tunnel::iodine".into(),
-                        ));
-                    }
+                    DnsTunnelProtocol::Iodine => zurvan_proto::DnsTunnelKind::Iodine,
                 };
                 let rr = match record_type.as_deref() {
                     Some(rt) => zurvan_transport::dns_tunnel::DnsRecordType::parse(rt)?,
@@ -1515,18 +1576,28 @@ pub fn build_outbounds_with_observatory(
                 server_port,
                 password,
                 tls,
-            } => Arc::new(AnyTlsOutbound::new(AnyTlsOutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                password: password.expose().to_owned(),
-                server_name: tls
-                    .as_ref()
-                    .and_then(|t| t.server_name.clone())
-                    .unwrap_or_else(|| server.clone()),
-                alpn: tls.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
-                connect_timeout: Duration::from_secs(10),
-            })?),
+            } => {
+                let mut anytls_ob = AnyTlsOutbound::new(AnyTlsOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    password: password.expose().to_owned(),
+                    server_name: tls
+                        .as_ref()
+                        .and_then(|t| t.server_name.clone())
+                        .unwrap_or_else(|| server.clone()),
+                    alpn: tls.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
+                    connect_timeout: Duration::from_secs(10),
+                })?;
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    anytls_ob = anytls_ob.with_dialer(dialer);
+                }
+                Arc::new(anytls_ob)
+            }
             OutboundSettings::Hysteria2 {
                 server,
                 server_port,

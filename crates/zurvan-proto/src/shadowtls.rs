@@ -11,13 +11,152 @@ use zurvan_common::{
     BoxFuture, BoxedPacketConn, BoxedStream, Outbound, ProxyStream, Result, SessionMeta,
     ZurvanError,
 };
-use zurvan_net::connect_tcp_host;
 use zurvan_tls::{TlsClient, TlsClientOptions};
 
+const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 const TLS_RECORD_APP_DATA: u8 = 0x17;
 const TLS_RECORD_VERSION: [u8; 2] = [0x03, 0x03];
 const SHADOWTLS_HMAC_LEN: usize = 4;
 const SHADOWTLS_MAX_PAYLOAD: usize = 16_384 - SHADOWTLS_HMAC_LEN;
+
+pub fn inject_shadowtls_client_hello_session_id(record: &[u8], password: &str) -> Result<Vec<u8>> {
+    if record.len() < 44 || record[0] != TLS_RECORD_HANDSHAKE || record[5] != 0x01 {
+        return Ok(record.to_vec());
+    }
+    let session_id_len_pos = 43;
+    let session_id_len = usize::from(record[session_id_len_pos]);
+    if session_id_len != 32 || record.len() < session_id_len_pos + 1 + 32 {
+        return Ok(record.to_vec());
+    }
+    let mut out = record.to_vec();
+    let sid_start = session_id_len_pos + 1;
+    let hmac = ShadowTlsHmac::new(password, &[]);
+    let tag = hmac.digest(&out[sid_start..sid_start + 28])?;
+    out[sid_start + 28..sid_start + 32].copy_from_slice(&tag);
+    Ok(out)
+}
+
+pub fn verify_shadowtls_client_hello_session_id(record: &[u8], password: &str) -> bool {
+    if record.len() < 44 || record[0] != TLS_RECORD_HANDSHAKE || record[5] != 0x01 {
+        return false;
+    }
+    let session_id_len_pos = 43;
+    let session_id_len = usize::from(record[session_id_len_pos]);
+    if session_id_len != 32 || record.len() < session_id_len_pos + 1 + 32 {
+        return false;
+    }
+    let sid_start = session_id_len_pos + 1;
+    let hmac = ShadowTlsHmac::new(password, &[]);
+    match hmac.digest(&record[sid_start..sid_start + 28]) {
+        Ok(expected) => &record[sid_start + 28..sid_start + 32] == expected.as_slice(),
+        Err(_) => false,
+    }
+}
+
+pub fn extract_tls_server_hello_random(record: &[u8]) -> Option<[u8; 32]> {
+    if record.len() < 43 || record[0] != TLS_RECORD_HANDSHAKE || record[5] != 0x02 {
+        return None;
+    }
+    let mut random = [0_u8; 32];
+    random.copy_from_slice(&record[11..43]);
+    Some(random)
+}
+
+struct ShadowTlsHandshakeInterceptor<S> {
+    inner: S,
+    password: String,
+    client_hello_done: bool,
+    server_random: std::sync::Arc<std::sync::Mutex<Option<[u8; 32]>>>,
+    pending_write: BytesMut,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead
+    for ShadowTlsHandshakeInterceptor<S>
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let newly_read = &buf.filled()[before..];
+            if let Ok(mut slot) = this.server_random.lock()
+                && slot.is_none()
+                && let Some(rand32) = extract_tls_server_hello_random(newly_read)
+            {
+                *slot = Some(rand32);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite
+    for ShadowTlsHandshakeInterceptor<S>
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        while !this.pending_write.is_empty() {
+            let n = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending_write))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "ShadowTLS handshake write zero",
+                )));
+            }
+            let _ = this.pending_write.split_to(n);
+        }
+        if !this.client_hello_done && buf.len() >= 44 && buf[0] == TLS_RECORD_HANDSHAKE && buf[5] == 0x01 {
+            this.client_hello_done = true;
+            if let Ok(patched) = inject_shadowtls_client_hello_session_id(buf, &this.password) {
+                this.pending_write.extend_from_slice(&patched);
+                while !this.pending_write.is_empty() {
+                    match Pin::new(&mut this.inner).poll_write(cx, &this.pending_write) {
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending | Poll::Ready(Ok(0)) => break,
+                        Poll::Ready(Ok(n)) => {
+                            let _ = this.pending_write.split_to(n);
+                        }
+                    }
+                }
+                return Poll::Ready(Ok(buf.len()));
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while !this.pending_write.is_empty() {
+            let n = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending_write))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "ShadowTLS handshake flush zero",
+                )));
+            }
+            let _ = this.pending_write.split_to(n);
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream
+    for ShadowTlsHandshakeInterceptor<S>
+{
+}
 
 #[derive(Debug, Clone)]
 pub struct ShadowTlsOutboundConfig {
@@ -88,6 +227,7 @@ impl ShadowTlsHmac {
 pub struct ShadowTlsStream<S> {
     inner: S,
     hmac: ShadowTlsHmac,
+    raw_read_buf: BytesMut,
     read_buf: BytesMut,
     write_buf: BytesMut,
 }
@@ -97,6 +237,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ShadowTlsStream<S> {
         Self {
             inner,
             hmac,
+            raw_read_buf: BytesMut::with_capacity(4096),
             read_buf: BytesMut::new(),
             write_buf: BytesMut::new(),
         }
@@ -135,16 +276,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ShadowTlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ShadowTlsStream<S> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.read_buf.is_empty() {
-            let take = self.read_buf.len().min(buf.remaining());
-            buf.put_slice(&self.read_buf.split_to(take));
-            return Poll::Ready(Ok(()));
+        let this = self.get_mut();
+        loop {
+            if !this.read_buf.is_empty() {
+                let take = this.read_buf.len().min(buf.remaining());
+                buf.put_slice(&this.read_buf.split_to(take));
+                return Poll::Ready(Ok(()));
+            }
+            while this.raw_read_buf.len() >= 5 {
+                let rec_type = this.raw_read_buf[0];
+                let body_len = usize::from(u16::from_be_bytes([
+                    this.raw_read_buf[3],
+                    this.raw_read_buf[4],
+                ]));
+                if this.raw_read_buf.len() < 5 + body_len {
+                    break;
+                }
+                let rec = this.raw_read_buf.split_to(5 + body_len);
+                if rec_type != TLS_RECORD_APP_DATA {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected ShadowTLS record type: {rec_type:#x}"),
+                    )));
+                }
+                let payload = this
+                    .hmac
+                    .verify_record_body(&rec[5..])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                this.read_buf.extend_from_slice(payload);
+            }
+            if !this.read_buf.is_empty() {
+                continue;
+            }
+            let mut tmp = [0_u8; 4096];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.raw_read_buf.extend_from_slice(filled);
+                }
+            }
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -204,14 +385,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream for ShadowTlsStream<S> {}
 
-#[derive(Debug)]
 pub struct ShadowTlsOutbound {
     config: ShadowTlsOutboundConfig,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for ShadowTlsOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsOutbound")
+            .field("config", &self.config)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish()
+    }
 }
 
 impl ShadowTlsOutbound {
     pub const fn new(config: ShadowTlsOutboundConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            dialer: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 }
 
@@ -222,18 +424,32 @@ impl Outbound for ShadowTlsOutbound {
 
     fn dial_tcp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
-            let tcp = connect_tcp_host(
+            let tcp = crate::dial_tcp_or_detour(
+                self.dialer.as_ref(),
                 &self.config.server,
                 self.config.server_port,
                 self.config.connect_timeout,
             )
             .await?;
+            let server_random = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let interceptor = ShadowTlsHandshakeInterceptor {
+                inner: tcp,
+                password: self.config.password.clone(),
+                client_hello_done: false,
+                server_random: std::sync::Arc::clone(&server_random),
+                pending_write: BytesMut::new(),
+            };
             let tls_client = TlsClient::new(TlsClientOptions {
                 alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
                 ..TlsClientOptions::default()
             })?;
-            let tls_stream = tls_client.connect(tcp, &self.config.sni).await?;
-            let hmac = ShadowTlsHmac::new(&self.config.password, self.config.sni.as_bytes());
+            let tls_stream = tls_client.connect(interceptor, &self.config.sni).await?;
+            let salt = server_random
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map_or_else(|| self.config.sni.as_bytes().to_vec(), |r| r.to_vec());
+            let hmac = ShadowTlsHmac::new(&self.config.password, &salt);
             Ok(Box::new(ShadowTlsStream::new(tls_stream, hmac)) as BoxedStream)
         })
     }

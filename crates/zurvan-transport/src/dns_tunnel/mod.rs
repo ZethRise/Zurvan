@@ -19,8 +19,8 @@ pub use dnstt::{
     encode_upstream_frame,
 };
 pub use iodine::{
-    IodineEncoding, IodineFragment, IodineReassembler, build_iodine_packet_roundtrip,
-    compute_iodine_login_hash, fragment_ipv4_for_iodine,
+    IodineConfig, IodineEncoding, IodineFragment, IodineReassembler, IodineStream,
+    build_iodine_packet_roundtrip, compute_iodine_login_hash, fragment_ipv4_for_iodine,
 };
 pub use kcp::{KcpConfig, KcpStream};
 pub use masterdns::{MasterDnsConfig, MasterDnsEncryption, MasterDnsServer, MasterDnsStream};

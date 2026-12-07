@@ -76,12 +76,21 @@ pub struct VlessOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-#[derive(Debug)]
 pub struct VlessOutbound {
     config: VlessOutboundConfig,
     utls_client: Option<UtlsClient>,
     reality_client: Option<RealityClient>,
     xray_enc: Option<XrayVlessEncConfig>,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for VlessOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlessOutbound")
+            .field("config", &self.config)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl VlessOutbound {
@@ -144,12 +153,23 @@ impl VlessOutbound {
             utls_client,
             reality_client,
             xray_enc,
+            dialer: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 
     async fn dial_transport_inner(&self) -> Result<(BoxedStream, Duration, Duration, Duration)> {
         let t0 = std::time::Instant::now();
-        let tcp = zurvan_net::connect_tcp_host(
+        let tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
@@ -160,7 +180,7 @@ impl VlessOutbound {
         {
             Box::new(zurvan_transport::FragmentedStream::new(tcp, frag_cfg))
         } else {
-            Box::new(tcp)
+            tcp
         };
 
         let secured: BoxedStream = match &self.config.security {

@@ -238,11 +238,21 @@ pub struct ShadowsocksOutboundConfig {
     pub connect_timeout: Duration,
 }
 
-#[derive(Debug)]
 pub struct ShadowsocksOutbound {
     config: ShadowsocksOutboundConfig,
     method: ShadowsocksMethod,
     master_key: Vec<u8>,
+    dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
+}
+
+impl std::fmt::Debug for ShadowsocksOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowsocksOutbound")
+            .field("config", &self.config)
+            .field("method", &self.method)
+            .field("has_dialer", &self.dialer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ShadowsocksOutbound {
@@ -257,11 +267,22 @@ impl ShadowsocksOutbound {
             config,
             method,
             master_key,
+            dialer: None,
         })
     }
 
+    #[must_use]
+    pub fn with_dialer(
+        mut self,
+        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
+    ) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
+
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let tcp = zurvan_net::connect_tcp_host(
+        let tcp = crate::dial_tcp_or_detour(
+            self.dialer.as_ref(),
             self.config.server.as_str(),
             self.config.server_port,
             self.config.connect_timeout,
