@@ -279,6 +279,7 @@ impl Inbound for TunInbound {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn run_tun_device_loop<D: TunDevice + 'static>(
     tag: &str,
     device: Arc<D>,
@@ -288,8 +289,7 @@ pub async fn run_tun_device_loop<D: TunDevice + 'static>(
 ) -> Result<()> {
     let (stack, mut channels) = TunNetStack::new(stack_cfg);
     let stack = Arc::new(stack);
-    let mut reap_tick = tokio::time::interval(Duration::from_secs(30));
-    reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let loop_cancel = cancel.child_token();
 
     info!(
         tag = %tag,
@@ -298,12 +298,70 @@ pub async fn run_tun_device_loop<D: TunDevice + 'static>(
         "TUN packet loop started"
     );
 
+    let egress_device = Arc::clone(&device);
+    let egress_cancel = loop_cancel.clone();
+    let egress_tag = tag.to_owned();
+    let mut egress_rx = channels.egress_packets;
+    let egress_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = egress_cancel.cancelled() => break,
+                maybe_pkt = egress_rx.recv() => {
+                    let Some(pkt) = maybe_pkt else {
+                        break;
+                    };
+                    if let Err(err) = egress_device.send_packet(pkt).await {
+                        warn!(tag = %egress_tag, error = %err, "TUN device write failed");
+                    }
+                }
+            }
+        }
+    });
+
+    let ingress_device = Arc::clone(&device);
+    let ingress_stack = Arc::clone(&stack);
+    let ingress_cancel = loop_cancel.clone();
+    let ingress_tag = tag.to_owned();
+    let ingress_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = ingress_cancel.cancelled() => break,
+                pkt_res = ingress_device.recv_packet() => {
+                    match pkt_res {
+                        Ok(pkt) => {
+                            if let Err(err) = ingress_stack.ingest_packet(&pkt) {
+                                debug!(tag = %ingress_tag, error = %err, "ignored non-TCP/UDP or malformed TUN packet");
+                            }
+                        }
+                        Err(err) => {
+                            warn!(tag = %ingress_tag, error = %err, "TUN device read ended");
+                            ingress_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut rto_tick = tokio::time::interval(Duration::from_millis(200));
+    rto_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reap_tick = tokio::time::interval(Duration::from_secs(30));
+    reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
+            () = loop_cancel.cancelled() => {
                 info!(tag = %tag, interface = %device.name(), "TUN packet loop stopping");
                 break;
+            }
+            _ = rto_tick.tick() => {
+                let retransmitted = stack.retransmit_expired(Instant::now(), Duration::from_millis(200));
+                if retransmitted > 0 {
+                    debug!(tag = %tag, retransmitted, "retransmitted expired TUN TCP segments");
+                }
             }
             _ = reap_tick.tick() => {
                 let (tcp_p, udp_p) = stack.prune_stale_flows(Instant::now());
@@ -311,65 +369,51 @@ pub async fn run_tun_device_loop<D: TunDevice + 'static>(
                     debug!(tag = %tag, tcp_pruned = tcp_p, udp_pruned = udp_p, "pruned stale TUN flows");
                 }
             }
-            pkt_res = device.recv_packet() => {
-                match pkt_res {
-                    Ok(pkt) => {
-                        if let Err(err) = stack.ingest_packet(&pkt) {
-                            debug!(tag = %tag, error = %err, "ignored non-TCP/UDP or malformed TUN packet");
-                        }
-                    }
-                    Err(err) => {
-                        warn!(tag = %tag, error = %err, "TUN device read ended");
-                        break;
-                    }
-                }
-            }
-            maybe_egress = channels.egress_packets.recv() => {
-                if let Some(pkt) = maybe_egress {
-                    if let Err(err) = device.send_packet(pkt).await {
-                        warn!(tag = %tag, error = %err, "TUN device write failed");
-                    }
-                } else {
-                    break;
-                }
-            }
             maybe_tcp = channels.tcp_accept.recv() => {
-                if let Some(stream) = maybe_tcp {
-                    let meta = SessionMeta::new(
-                        Network::Tcp,
-                        stream.peer_addr(),
-                        Address::from_socket_addr(stream.target_addr()),
-                        tag,
-                    );
-                    let h = Arc::clone(&handler);
-                    let conn_cancel = cancel.child_token();
-                    tokio::spawn(async move {
-                        if let Err(err) = h.handle_tcp(meta, Box::new(stream), conn_cancel).await {
-                            debug!(error = %err, "TUN TCP session ended");
-                        }
-                    });
-                }
+                let Some(stream) = maybe_tcp else {
+                    break;
+                };
+                let meta = SessionMeta::new(
+                    Network::Tcp,
+                    stream.peer_addr(),
+                    Address::from_socket_addr(stream.target_addr()),
+                    tag,
+                );
+                let h = Arc::clone(&handler);
+                let conn_cancel = loop_cancel.child_token();
+                tokio::spawn(async move {
+                    if let Err(err) = h.handle_tcp(meta, Box::new(stream), conn_cancel).await {
+                        debug!(error = %err, "TUN TCP session ended");
+                    }
+                });
             }
             maybe_udp = channels.udp_accept.recv() => {
-                if let Some(udp_sess) = maybe_udp {
-                    let meta = SessionMeta::new(
-                        Network::Udp,
-                        udp_sess.peer_addr(),
-                        Address::from_socket_addr(udp_sess.target_addr()),
-                        tag,
-                    );
-                    let conn = TunUdpPacketConn::new(udp_sess);
-                    let h = Arc::clone(&handler);
-                    let conn_cancel = cancel.child_token();
-                    tokio::spawn(async move {
-                        if let Err(err) = h.handle_udp(meta, Box::new(conn), conn_cancel).await {
-                            debug!(error = %err, "TUN UDP session ended");
-                        }
-                    });
-                }
+                let Some(udp_sess) = maybe_udp else {
+                    break;
+                };
+                let meta = SessionMeta::new(
+                    Network::Udp,
+                    udp_sess.peer_addr(),
+                    Address::from_socket_addr(udp_sess.target_addr()),
+                    tag,
+                );
+                let conn = TunUdpPacketConn::new(udp_sess);
+                let h = Arc::clone(&handler);
+                let conn_cancel = loop_cancel.child_token();
+                tokio::spawn(async move {
+                    if let Err(err) = h.handle_udp(meta, Box::new(conn), conn_cancel).await {
+                        debug!(error = %err, "TUN UDP session ended");
+                    }
+                });
             }
         }
     }
+
+    loop_cancel.cancel();
+    egress_task.abort();
+    ingress_task.abort();
+    let _ = egress_task.await;
+    let _ = ingress_task.await;
 
     Ok(())
 }

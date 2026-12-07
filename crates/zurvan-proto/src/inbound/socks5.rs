@@ -93,7 +93,7 @@ impl Inbound for Socks5Inbound {
                         let handler = Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
-                            let _ = serve_socks5_stream(
+                            if let Err(err) = serve_socks5_stream(
                                 Box::new(stream),
                                 peer,
                                 local_ip,
@@ -102,7 +102,10 @@ impl Inbound for Socks5Inbound {
                                 &handler,
                                 conn_cancel,
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::debug!("[{tag}] from {peer} closed: {err}");
+                            }
                         });
                     }
                 }

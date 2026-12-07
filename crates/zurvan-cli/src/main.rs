@@ -86,6 +86,9 @@ enum Command {
 
         #[arg(long = "format", value_enum)]
         format: Option<FormatArg>,
+
+        #[arg(long = "log-level", default_value = "info")]
+        log_level: String,
     },
 
     Check {
@@ -266,6 +269,7 @@ fn main() -> ExitCode {
             fragment,
             fakeip,
             format,
+            log_level,
         } => cmd_run(RunOptions {
             config_path: config.as_ref(),
             uri: uri.as_deref(),
@@ -278,6 +282,7 @@ fn main() -> ExitCode {
             fragment: fragment.as_deref(),
             fakeip,
             format,
+            log_level: &log_level,
         }),
         Command::Check {
             config,
@@ -362,6 +367,7 @@ struct RunOptions<'a> {
     fragment: Option<&'a str>,
     fakeip: bool,
     format: Option<FormatArg>,
+    log_level: &'a str,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -378,11 +384,13 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         fragment,
         fakeip,
         format,
+        log_level,
     } = opts;
     let _ = tracing_subscriber::fmt()
+        .with_target(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level)),
         )
         .try_init();
 
@@ -578,7 +586,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             }
         }
 
-        let _sysproxy_guard = if system_proxy {
+        let sysproxy_guard = if system_proxy {
             let local_proxy = cfg.inbounds.iter().find(|ib| {
                 matches!(
                     ib.settings,
@@ -664,9 +672,11 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                     }
                 }
                 Ok(zurvan_core::SignalEvent::Shutdown) | Err(_) => {
+                    drop(sysproxy_guard);
                     #[cfg(feature = "full")]
                     api_cancel.cancel();
                     let remaining = engine.shutdown(std::time::Duration::from_millis(250)).await;
+                    drop(engine);
                     println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
                     return ExitCode::SUCCESS;
                 }

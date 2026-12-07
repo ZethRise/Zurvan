@@ -217,6 +217,32 @@ impl OutboundManager {
             }
         }
     }
+
+    pub async fn dial_tcp_direct(
+        &self,
+        tag: &str,
+        meta: &SessionMeta,
+    ) -> Result<Box<dyn ProxyStream>> {
+        let ob = self
+            .get(tag)
+            .ok_or_else(|| ZurvanError::Other(format!("outbound '{tag}' not found")))?;
+        let breaker = self.breaker(tag);
+        let start = Instant::now();
+        match ob.dial_tcp(meta).await {
+            Ok(stream) => {
+                if let Some(b) = &breaker {
+                    b.record_success(start.elapsed());
+                }
+                Ok(stream)
+            }
+            Err(err) => {
+                if let Some(b) = &breaker {
+                    b.record_failure(Instant::now());
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 pub struct DetourDialer {

@@ -77,7 +77,7 @@ impl Inbound for HttpInbound {
                         let handler = Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
-                            let _ = serve_http_stream(
+                            if let Err(err) = serve_http_stream(
                                 Box::new(stream),
                                 peer,
                                 &tag,
@@ -85,7 +85,10 @@ impl Inbound for HttpInbound {
                                 &handler,
                                 conn_cancel,
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::debug!("[{tag}] from {peer} closed: {err}");
+                            }
                         });
                     }
                 }

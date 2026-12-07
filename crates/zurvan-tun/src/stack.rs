@@ -10,6 +10,7 @@ use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+use tokio_util::sync::PollSender;
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 
 use crate::packet::{
@@ -17,11 +18,28 @@ use crate::packet::{
     build_tcp_packet, build_udp_packet, parse_ip_packet, tcp_flags,
 };
 
-const MAX_OOO_SEGMENTS: usize = 64;
+const MAX_OOO_SEGMENTS: usize = 128;
 
-const MAX_UNACKED_SEGMENTS: usize = 64;
+const MAX_UNACKED_SEGMENTS: usize = 256;
 
 const DEFAULT_TCP_RTO: Duration = Duration::from_millis(200);
+
+fn is_non_routable_tun_dest(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4 == std::net::Ipv4Addr::new(172, 19, 0, 3)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
 
 #[inline]
 const fn seq_lt(a: u32, b: u32) -> bool {
@@ -94,7 +112,7 @@ pub struct TunTcpStream {
     key: FlowKey,
     rx: mpsc::Receiver<Bytes>,
     pending_read: BytesMut,
-    egress_tx: mpsc::Sender<Bytes>,
+    egress_tx: PollSender<Bytes>,
     server_seq: Arc<AtomicU32>,
     client_ack: Arc<AtomicU32>,
     unacked: Arc<StdMutex<VecDeque<UnackedSegment>>>,
@@ -152,13 +170,24 @@ impl AsyncRead for TunTcpStream {
 
 impl AsyncWrite for TunTcpStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        match self.egress_tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "TUN egress channel closed",
+                )));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+
         let chunk_len = buf.len().min(self.tcp_mss);
         let seq = self
             .server_seq
@@ -174,37 +203,45 @@ impl AsyncWrite for TunTcpStream {
             &buf[..chunk_len],
         ) {
             Ok(p) => p.freeze(),
-            Err(err) => return Poll::Ready(Err(std::io::Error::other(err.to_string()))),
+            Err(err) => {
+                self.egress_tx.abort_send();
+                return Poll::Ready(Err(std::io::Error::other(err.to_string())));
+            }
         };
 
-        match self.egress_tx.try_send(pkt.clone()) {
-            Ok(()) => {
-                if let Ok(mut q) = self.unacked.lock() {
-                    if q.len() >= MAX_UNACKED_SEGMENTS {
-                        q.pop_front();
-                    }
-                    q.push_back(UnackedSegment {
-                        seq_end: seq.wrapping_add(chunk_len as u32),
-                        packet: pkt,
-                        sent_at: Instant::now(),
-                    });
-                }
-                Poll::Ready(Ok(chunk_len))
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(std::io::Error::new(
+        if self.egress_tx.send_item(pkt.clone()).is_err() {
+            return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "TUN egress channel closed",
-            ))),
+            )));
         }
+        if let Ok(mut q) = self.unacked.lock() {
+            if q.len() >= MAX_UNACKED_SEGMENTS {
+                q.pop_front();
+            }
+            q.push_back(UnackedSegment {
+                seq_end: seq.wrapping_add(chunk_len as u32),
+                packet: pkt,
+                sent_at: Instant::now(),
+            });
+        }
+        Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if !self.fin_sent {
+            match self.egress_tx.poll_reserve(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => {
+                    self.fin_sent = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
             self.fin_sent = true;
             let seq = self.server_seq.fetch_add(1, Ordering::AcqRel);
             let ack = self.client_ack.load(Ordering::Acquire);
@@ -217,7 +254,9 @@ impl AsyncWrite for TunTcpStream {
                 65_535,
                 &[],
             ) {
-                let _ = self.egress_tx.try_send(pkt.freeze());
+                let _ = self.egress_tx.send_item(pkt.freeze());
+            } else {
+                self.egress_tx.abort_send();
             }
         }
         Poll::Ready(Ok(()))
@@ -283,7 +322,7 @@ impl TunNetStack {
     pub fn new(config: TunStackConfig) -> (Self, TunStackChannels) {
         let (new_tcp_tx, tcp_accept) = mpsc::channel(1024);
         let (new_udp_tx, udp_accept) = mpsc::channel(1024);
-        let (egress_tx, egress_packets) = mpsc::channel(4096);
+        let (egress_tx, egress_packets) = mpsc::channel(8192);
         (
             Self {
                 config,
@@ -331,6 +370,9 @@ impl TunNetStack {
 
     #[allow(clippy::too_many_lines)]
     fn handle_tcp(&self, seg: TcpPacketView<'_>) -> Result<()> {
+        if is_non_routable_tun_dest(seg.dst.ip()) {
+            return Ok(());
+        }
         let key = FlowKey {
             src: seg.src,
             dst: seg.dst,
@@ -351,7 +393,7 @@ impl TunNetStack {
                     ));
                 }
             }
-            let (to_app_tx, to_app_rx) = mpsc::channel(256);
+            let (to_app_tx, to_app_rx) = mpsc::channel(1024);
             let initial_server_seq = 0x1000_0000_u32;
             let client_ack_num = seg.seq.wrapping_add(1);
             let server_seq = Arc::new(AtomicU32::new(initial_server_seq.wrapping_add(1)));
@@ -387,7 +429,7 @@ impl TunNetStack {
                 key,
                 rx: to_app_rx,
                 pending_read: BytesMut::new(),
-                egress_tx: self.egress_tx.clone(),
+                egress_tx: PollSender::new(self.egress_tx.clone()),
                 server_seq,
                 client_ack,
                 unacked,
@@ -434,17 +476,35 @@ impl TunNetStack {
 
             if !seg.payload.is_empty() {
                 let mut expected = entry.client_ack.load(Ordering::Acquire);
+                let mut zero_window = false;
                 if seg.seq == expected {
-                    expected = expected.wrapping_add(seg.payload.len() as u32);
-                    let _ = entry
+                    match entry
                         .to_app_tx
-                        .try_send(Bytes::copy_from_slice(seg.payload));
-
-                    while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
-                        expected = expected.wrapping_add(next_chunk.len() as u32);
-                        let _ = entry.to_app_tx.try_send(next_chunk);
+                        .try_send(Bytes::copy_from_slice(seg.payload))
+                    {
+                        Ok(()) => {
+                            expected = expected.wrapping_add(seg.payload.len() as u32);
+                            while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
+                                let chunk_len = next_chunk.len() as u32;
+                                match entry.to_app_tx.try_send(next_chunk) {
+                                    Ok(()) => {
+                                        expected = expected.wrapping_add(chunk_len);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                                        entry.ooo_segments.insert(expected, returned);
+                                        zero_window = true;
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            }
+                            entry.client_ack.store(expected, Ordering::Release);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            zero_window = true;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
                     }
-                    entry.client_ack.store(expected, Ordering::Release);
                 } else if seq_lt(expected, seg.seq) {
                     if entry.ooo_segments.len() < MAX_OOO_SEGMENTS {
                         entry
@@ -458,24 +518,53 @@ impl TunNetStack {
                         let skip = expected.wrapping_sub(seg.seq) as usize;
                         if skip < seg.payload.len() {
                             let tail = &seg.payload[skip..];
-                            expected = expected.wrapping_add(tail.len() as u32);
-                            let _ = entry.to_app_tx.try_send(Bytes::copy_from_slice(tail));
-                            while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
-                                expected = expected.wrapping_add(next_chunk.len() as u32);
-                                let _ = entry.to_app_tx.try_send(next_chunk);
+                            match entry.to_app_tx.try_send(Bytes::copy_from_slice(tail)) {
+                                Ok(()) => {
+                                    expected = expected.wrapping_add(tail.len() as u32);
+                                    while let Some(next_chunk) =
+                                        entry.ooo_segments.remove(&expected)
+                                    {
+                                        let chunk_len = next_chunk.len() as u32;
+                                        match entry.to_app_tx.try_send(next_chunk) {
+                                            Ok(()) => {
+                                                expected = expected.wrapping_add(chunk_len);
+                                            }
+                                            Err(mpsc::error::TrySendError::Full(returned)) => {
+                                                entry.ooo_segments.insert(expected, returned);
+                                                zero_window = true;
+                                                break;
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                        }
+                                    }
+                                    entry.client_ack.store(expected, Ordering::Release);
+                                }
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    zero_window = true;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {}
                             }
-                            entry.client_ack.store(expected, Ordering::Release);
                         }
                     }
                 }
 
+                let adv_window = if zero_window {
+                    0
+                } else {
+                    let avail = entry
+                        .to_app_tx
+                        .capacity()
+                        .saturating_mul(self.config.tcp_mss)
+                        .min(65_535);
+                    u16::try_from(avail).unwrap_or(65_535)
+                };
                 let ack_pkt = build_tcp_packet(
                     key.dst,
                     key.src,
                     entry.server_seq.load(Ordering::Acquire),
                     expected,
                     tcp_flags::ACK,
-                    65_535,
+                    adv_window,
                     &[],
                 )?;
                 let _ = self.egress_tx.try_send(ack_pkt.freeze());
@@ -502,6 +591,9 @@ impl TunNetStack {
     }
 
     fn handle_udp(&self, dgram: UdpPacketView<'_>) -> Result<()> {
+        if is_non_routable_tun_dest(dgram.dst.ip()) {
+            return Ok(());
+        }
         let key = FlowKey {
             src: dgram.src,
             dst: dgram.dst,

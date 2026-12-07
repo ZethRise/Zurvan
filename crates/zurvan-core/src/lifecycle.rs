@@ -210,26 +210,30 @@ impl SessionHandler for LiveSessionHandler {
                 wifi_bssid: bssid.as_deref(),
             };
             let decision = snap.router.route(&ctx);
-            debug!(
-                inbound = %meta.inbound_tag,
-                dest = %meta.destination,
-                outbound = %decision.outbound,
-                action = ?decision.action,
-                process = ?proc_info.as_ref().map(|p| p.name.as_str()),
-                "routing TCP session"
-            );
-
             match decision.action {
                 RouteActionKind::Reject => {
+                    warn!(
+                        "from {} rejected tcp:{} [{} -> {}]",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound
+                    );
                     return Err(ZurvanError::Other(format!(
                         "connection to {} rejected by routing rule",
                         meta.destination
                     )));
                 }
                 RouteActionKind::RejectDrop => {
+                    warn!(
+                        "from {} dropped tcp:{} [{} -> {}]",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound
+                    );
                     return Ok(());
                 }
-                RouteActionKind::Route => {}
+                RouteActionKind::Route => {
+                    info!(
+                        "from {} accepted tcp:{} [{} -> {}]",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound
+                    );
+                }
             }
 
             let svc = self.root_cancel.child_service(meta.inbound_tag.as_ref());
@@ -239,10 +243,19 @@ impl SessionHandler for LiveSessionHandler {
             let mut outbound_stream = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
-                res = snap.outbounds.dial_tcp_checked(&decision.outbound, &meta) => res?,
+                res = snap.outbounds.dial_tcp_direct(&decision.outbound, &meta) => match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            "from {} failed tcp:{} [{} -> {}]: {}",
+                            meta.source, meta.destination, meta.inbound_tag, decision.outbound, err
+                        );
+                        return Err(err);
+                    }
+                },
             };
 
-            let _stats = copy_bidirectional_with_hook(
+            match copy_bidirectional_with_hook(
                 &mut inbound_stream,
                 &mut outbound_stream,
                 &guard.counters(),
@@ -250,11 +263,28 @@ impl SessionHandler for LiveSessionHandler {
                 RelayConfig::default(),
                 &LinuxSpliceFastPath::default(),
             )
-            .await?;
-            Ok(())
+            .await
+            {
+                Ok(_)
+                | Err(
+                    ZurvanError::Timeout {
+                        operation: "half-close" | "idle relay",
+                        ..
+                    }
+                    | ZurvanError::Cancelled,
+                ) => Ok(()),
+                Err(err) => {
+                    warn!(
+                        "tcp:{} relay error [{} -> {}]: {}",
+                        meta.destination, meta.inbound_tag, decision.outbound, err
+                    );
+                    Err(err)
+                }
+            }
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_udp(
         &self,
         mut meta: SessionMeta,
@@ -271,7 +301,11 @@ impl SessionHandler for LiveSessionHandler {
                         biased;
                         () = cancel.cancelled() => return Ok(()),
                         res = client_pkt.recv_from(&mut dns_buf) => {
-                            let (n, target) = res?;
+                            let (n, target) = match res {
+                                Ok(pair) => pair,
+                                Err(ZurvanError::Closed(_) | ZurvanError::Cancelled) => return Ok(()),
+                                Err(err) => return Err(err),
+                            };
                             if let Some(dns) = &snap.dns_engine {
                                 if let Ok(reply) = dns.answer_raw_packet(&dns_buf[..n]).await {
                                     let _ = client_pkt.send_to(&reply, &target).await;
@@ -320,10 +354,44 @@ impl SessionHandler for LiveSessionHandler {
                 wifi_bssid: bssid.as_deref(),
             };
             let decision = snap.router.route(&ctx);
+            match decision.action {
+                RouteActionKind::Reject => {
+                    warn!(
+                        "from {} rejected udp:{} [{} -> {}]",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound
+                    );
+                    return Err(ZurvanError::Other(format!(
+                        "UDP connection to {} rejected by routing rule",
+                        meta.destination
+                    )));
+                }
+                RouteActionKind::RejectDrop => {
+                    warn!(
+                        "from {} dropped udp:{} [{} -> {}]",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound
+                    );
+                    return Ok(());
+                }
+                RouteActionKind::Route => {
+                    info!(
+                        "from {} accepted udp:{} [{} -> {}]",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound
+                    );
+                }
+            }
             let outbound = snap.outbounds.get(&decision.outbound).ok_or_else(|| {
                 ZurvanError::Other(format!("outbound '{}' not found", decision.outbound))
             })?;
-            let outbound_pkt = outbound.dial_udp(&meta).await?;
+            let outbound_pkt = match outbound.dial_udp(&meta).await {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    warn!(
+                        "from {} failed udp:{} [{} -> {}]: {}",
+                        meta.source, meta.destination, meta.inbound_tag, decision.outbound, err
+                    );
+                    return Err(err);
+                }
+            };
 
             let mut up_buf = vec![0_u8; 65_535];
             let mut down_buf = vec![0_u8; 65_535];
@@ -332,12 +400,49 @@ impl SessionHandler for LiveSessionHandler {
                     biased;
                     () = cancel.cancelled() => break,
                     res = client_pkt.recv_from(&mut up_buf) => {
-                        let (n, target) = res?;
-                        let _ = outbound_pkt.send_to(&up_buf[..n], &target).await?;
+                        let (n, target) = match res {
+                            Ok(pair) => pair,
+                            Err(ZurvanError::Closed(_) | ZurvanError::Cancelled) => return Ok(()),
+                            Err(err) => {
+                                warn!(
+                                    "udp:{} client recv error [{} -> {}]: {}",
+                                    meta.destination, meta.inbound_tag, decision.outbound, err
+                                );
+                                return Err(err);
+                            }
+                        };
+                        if let Err(err) = outbound_pkt.send_to(&up_buf[..n], &target).await {
+                            warn!(
+                                "udp:{} packet send error to {} [{} -> {}]: {}",
+                                meta.destination, target, meta.inbound_tag, decision.outbound, err
+                            );
+                            return Err(err);
+                        }
                     }
                     res = outbound_pkt.recv_from(&mut down_buf) => {
-                        let (n, src) = res?;
-                        let _ = client_pkt.send_to(&down_buf[..n], &src).await?;
+                        let (n, src) = match res {
+                            Ok(pair) => pair,
+                            Err(ZurvanError::Closed(_) | ZurvanError::Cancelled) => return Ok(()),
+                            Err(ZurvanError::Io(io_err))
+                                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                            {
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "udp:{} upstream recv error [{} -> {}]: {}",
+                                    meta.destination, meta.inbound_tag, decision.outbound, err
+                                );
+                                return Err(err);
+                            }
+                        };
+                        if let Err(err) = client_pkt.send_to(&down_buf[..n], &src).await {
+                            warn!(
+                                "udp:{} client send error from {} [{} -> {}]: {}",
+                                meta.destination, src, meta.inbound_tag, decision.outbound, err
+                            );
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -426,13 +531,18 @@ impl ZurvanEngine {
                     InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
                 )
             });
+            let upstream_ips = if needs_bypass {
+                prewarm_and_collect_outbound_ips(&config).await
+            } else {
+                Vec::new()
+            };
             configure_tun_egress_bypass(needs_bypass);
             for inbound_cfg in &config.inbounds {
                 if let Some(spec) = ListenerSpec::from_inbound(inbound_cfg) {
                     let active = spawn_live_inbound(
                         inbound_cfg,
                         &spec,
-                        &[],
+                        &upstream_ips,
                         Arc::clone(&handler),
                         &root_cancel.token(),
                     )?;
@@ -492,13 +602,18 @@ impl ZurvanEngine {
                     InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
                 )
             });
+            let upstream_ips = if needs_bypass {
+                prewarm_and_collect_outbound_ips(&new_config).await
+            } else {
+                Vec::new()
+            };
             configure_tun_egress_bypass(needs_bypass);
             for spec in &diff.added {
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
                     let active = spawn_live_inbound(
                         inbound_cfg,
                         spec,
-                        &[],
+                        &upstream_ips,
                         Arc::clone(&handler),
                         &self.root_cancel.token(),
                     )?;
@@ -1965,15 +2080,185 @@ impl zurvan_common::Dialer for OutboundDnsDialer {
 }
 
 #[allow(clippy::too_many_lines)]
+async fn prewarm_and_collect_outbound_ips(cfg: &Config) -> Vec<IpAddr> {
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    for ob in &cfg.outbounds {
+        match &ob.settings {
+            OutboundSettings::Vless {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Vmess {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Trojan {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Shadowsocks {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Hysteria2 {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Tuic {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::AnyTls {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Socks {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Http {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::ShadowTls {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Ssh {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::WireGuard {
+                server,
+                server_port,
+                ..
+            } => {
+                if !server.is_empty() {
+                    targets.push((server.clone(), *server_port));
+                }
+            }
+            OutboundSettings::DnsTunnel { resolvers, .. } => {
+                for r in resolvers {
+                    let (host, port) = parse_host_port_default(r, 53);
+                    if !host.is_empty() {
+                        targets.push((host, port));
+                    }
+                }
+            }
+            OutboundSettings::Direct { .. }
+            | OutboundSettings::Block { .. }
+            | OutboundSettings::Selector { .. }
+            | OutboundSettings::UrlTest { .. }
+            | OutboundSettings::Fallback { .. }
+            | OutboundSettings::LoadBalance { .. } => {}
+        }
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let timeout = Duration::from_secs(4);
+    for (host, port) in targets {
+        join_set.spawn(async move { zurvan_net::resolve_host_cached(&host, port, timeout).await });
+    }
+
+    let mut ips: Vec<IpAddr> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Ok(addrs)) = res {
+            for sock in addrs {
+                let ip = sock.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
+#[allow(clippy::too_many_lines)]
 fn build_dns_engine_from_config(
     cfg: &Config,
     fakeip: Option<Arc<FakeIpPool>>,
     outbounds: &Arc<OutboundManager>,
 ) -> Option<Arc<DnsEngine>> {
-    let dns_cfg = cfg.dns.as_ref()?;
-    if dns_cfg.servers.is_empty() {
-        return None;
-    }
+    let has_tun = cfg
+        .inbounds
+        .iter()
+        .any(|ib| matches!(ib.settings, InboundSettings::Tun { .. }));
+    let Some(dns_cfg) = cfg.dns.as_ref().filter(|d| !d.servers.is_empty()) else {
+        if !has_tun {
+            return None;
+        }
+        let mut builder = DnsEngineBuilder::new();
+        let timeout = Duration::from_secs(5);
+        let direct_dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(
+            zurvan_net::HappyEyeballsDialer::new(zurvan_net::HappyEyeballsConfig::default()),
+        );
+        let proxy_tag = cfg
+            .route
+            .final_outbound
+            .as_deref()
+            .filter(|t| *t != "direct" && *t != "block" && outbounds.get(t).is_some())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                cfg.outbounds
+                    .iter()
+                    .find(|ob| {
+                        !matches!(
+                            ob.settings,
+                            OutboundSettings::Direct { .. } | OutboundSettings::Block { .. }
+                        )
+                    })
+                    .map(|ob| ob.tag.clone())
+            });
+        let dialer: Arc<dyn zurvan_common::Dialer> = match proxy_tag {
+            Some(detour_tag) => Arc::new(OutboundDnsDialer {
+                outbounds: Arc::clone(outbounds),
+                detour_tag,
+            }),
+            None => direct_dialer,
+        };
+        if let Some(pool) = fakeip.as_ref() {
+            builder = builder.add_upstream(Arc::new(FakeIpUpstream::new(
+                "default-fakeip".to_owned(),
+                Arc::clone(pool),
+            )));
+            builder = builder.final_server("default-fakeip".to_owned());
+            builder = builder.fakeip_pool(Arc::clone(pool));
+        } else {
+            builder = builder.add_upstream(Arc::new(TcpUpstream::new(
+                "default-cf".to_owned(),
+                zurvan_common::Address::from_socket_addr(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    53,
+                )),
+                Arc::clone(&dialer),
+                timeout,
+            )));
+            builder = builder.add_upstream(Arc::new(TcpUpstream::new(
+                "default-google".to_owned(),
+                zurvan_common::Address::from_socket_addr(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                    53,
+                )),
+                dialer,
+                timeout,
+            )));
+            builder = builder.final_server("default-cf".to_owned());
+        }
+        builder = builder.strategy(zurvan_net::DomainStrategy::PreferIpv4);
+        return builder.build().ok();
+    };
     let mut builder = DnsEngineBuilder::new();
     let timeout = Duration::from_secs(5);
     let direct_dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(

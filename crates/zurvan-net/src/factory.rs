@@ -5,7 +5,9 @@ use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use zurvan_common::{Result, ZurvanError};
 
-use crate::options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
+#[cfg(not(windows))]
+use crate::options::KeepaliveOptions;
+use crate::options::{TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
 use crate::platform;
 
 #[derive(Debug, Clone)]
@@ -53,6 +55,7 @@ impl TcpListenerFactory {
         if self.options.nodelay {
             socket.set_tcp_nodelay(true)?;
         }
+        #[cfg(not(windows))]
         if let Some(ka) = self.options.keepalive {
             apply_keepalive(&socket, ka)?;
         }
@@ -118,6 +121,7 @@ impl TcpDialer {
         if let Some(snd) = self.options.send_buffer_size {
             socket.set_send_buffer_size(snd)?;
         }
+        #[cfg(not(windows))]
         if let Some(ka) = self.options.keepalive {
             apply_keepalive(&socket, ka)?;
         }
@@ -146,6 +150,16 @@ impl TcpDialer {
                 let _ = platform::set_bind_address_no_port(&socket, true);
             }
             socket.bind(&SockAddr::from(bind_addr))?;
+        } else {
+            #[cfg(windows)]
+            {
+                let any_addr = if domain == Domain::IPV6 {
+                    SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                };
+                socket.bind(&SockAddr::from(any_addr))?;
+            }
         }
 
         let std_stream: std::net::TcpStream = socket.into();
@@ -174,6 +188,16 @@ impl TcpDialer {
         #[cfg(not(target_os = "linux"))]
         if self.options.nodelay {
             stream.set_nodelay(true)?;
+        }
+
+        #[cfg(windows)]
+        if let Some(ka) = self.options.keepalive {
+            let sock_ref = socket2::SockRef::from(&stream);
+            let mut cfg = TcpKeepalive::new().with_time(ka.time);
+            if let Some(interval) = ka.interval {
+                cfg = cfg.with_interval(interval);
+            }
+            let _ = sock_ref.set_tcp_keepalive(&cfg);
         }
 
         Ok(stream)
@@ -251,6 +275,7 @@ impl UdpSocketFactory {
     }
 }
 
+#[cfg(not(windows))]
 fn apply_keepalive(socket: &Socket, ka: KeepaliveOptions) -> io::Result<()> {
     let mut cfg = TcpKeepalive::new().with_time(ka.time);
     #[cfg(any(
@@ -307,7 +332,9 @@ static DEFAULT_OUTBOUND_IF_INDEX: std::sync::atomic::AtomicU32 =
 
 type DnsCacheMap = std::collections::HashMap<(String, u16), (Vec<SocketAddr>, std::time::Instant)>;
 static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<DnsCacheMap>> = std::sync::OnceLock::new();
-const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+static DNS_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u16)>>> =
+    std::sync::OnceLock::new();
+const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub fn set_default_outbound_fwmark(mark: Option<u32>) {
     DEFAULT_OUTBOUND_FWMARK.store(mark.unwrap_or(0), std::sync::atomic::Ordering::Release);
@@ -377,12 +404,49 @@ pub async fn resolve_host_cached(
 
     let cache = DNS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let key = (host.to_owned(), port);
+    let mut stale_addrs: Option<Vec<SocketAddr>> = None;
     if let Ok(guard) = cache.lock()
         && let Some((addrs, ts)) = guard.get(&key)
-        && ts.elapsed() < DNS_CACHE_TTL
         && !addrs.is_empty()
     {
-        return Ok(addrs.clone());
+        if ts.elapsed() < DNS_CACHE_TTL {
+            return Ok(addrs.clone());
+        }
+        stale_addrs = Some(addrs.clone());
+    }
+
+    if let Some(cached) = stale_addrs {
+        let inflight =
+            DNS_INFLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let should_spawn = inflight.lock().is_ok_and(|mut set| set.insert(key.clone()));
+        if should_spawn {
+            let bg_host = key.0.clone();
+            let bg_key = key;
+            let bg_timeout = timeout.min(std::time::Duration::from_secs(5));
+            tokio::spawn(async move {
+                if let Ok(Ok(resolved)) = tokio::time::timeout(
+                    bg_timeout,
+                    tokio::net::lookup_host((bg_host.as_str(), port)),
+                )
+                .await
+                {
+                    let mut addrs: Vec<SocketAddr> = resolved.collect();
+                    addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+                    if !addrs.is_empty()
+                        && let Some(c) = DNS_CACHE.get()
+                        && let Ok(mut guard) = c.lock()
+                    {
+                        guard.insert(bg_key.clone(), (addrs, std::time::Instant::now()));
+                    }
+                }
+                if let Some(inf) = DNS_INFLIGHT.get()
+                    && let Ok(mut set) = inf.lock()
+                {
+                    set.remove(&bg_key);
+                }
+            });
+        }
+        return Ok(cached);
     }
 
     let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))

@@ -110,7 +110,17 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     let (userinfo_raw, host_port) = authority_clean
         .rsplit_once('@')
         .ok_or_else(|| uri_err("missing userinfo@host:port"))?;
-    let (server, server_port) = split_host_port(host_port)?;
+    let (server, server_port) = match split_host_port(host_port) {
+        Ok(pair) => pair,
+        Err(_) if scheme_lc == "ssh" && !host_port.is_empty() => {
+            let host = host_port
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host_port);
+            (host.to_owned(), 22)
+        }
+        Err(err) => return Err(err),
+    };
     let tag = frag
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{scheme_lc}-{server}-{server_port}"));

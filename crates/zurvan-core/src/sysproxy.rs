@@ -948,12 +948,15 @@ impl SystemProxyGuard {
         cfg: &SystemProxyConfig,
         store: Arc<dyn WindowsProxyStore>,
     ) -> Result<Self> {
-        let previous = store.read_snapshot()?;
+        let mut previous = store.read_snapshot()?;
         let desired = WindowsProxySnapshot {
             proxy_enable: Some(1),
             proxy_server: Some(format_windows_proxy_server(cfg)),
             proxy_override: Some(format_windows_proxy_override(&cfg.bypass)),
         };
+        if previous.proxy_enable == Some(1) && previous.proxy_server == desired.proxy_server {
+            previous.proxy_enable = Some(0);
+        }
         if let Err(err) = store.write_snapshot(&desired) {
             warn!(error = %err, "Windows system proxy registry write failed; rolling back");
             let _ = store.write_snapshot(&previous);

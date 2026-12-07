@@ -274,15 +274,47 @@ impl DnsEngine {
             }
         };
 
-        for &rtype in record_types {
-            let query = build_query(domain, rtype, self.ecs)?;
-            let resp = upstream.exchange(&query).await?;
-            let (ips, ttl, nxdomain) = extract_ips_and_ttl(&resp);
-            saw_nxdomain |= nxdomain;
-            if !ips.is_empty() {
-                min_ttl = min_ttl.min(ttl);
-                all_ips.extend(ips);
+        let mut last_err: Option<ZurvanError> = None;
+        let mut any_ok = false;
+        if record_types.len() == 2 {
+            let q0 = build_query(domain, record_types[0], self.ecs)?;
+            let q1 = build_query(domain, record_types[1], self.ecs)?;
+            let (r0, r1) = tokio::join!(upstream.exchange(&q0), upstream.exchange(&q1));
+            for res in [r0, r1] {
+                match res {
+                    Ok(resp) => {
+                        any_ok = true;
+                        let (ips, ttl, nxdomain) = extract_ips_and_ttl(&resp);
+                        saw_nxdomain |= nxdomain;
+                        if !ips.is_empty() {
+                            min_ttl = min_ttl.min(ttl);
+                            all_ips.extend(ips);
+                        }
+                    }
+                    Err(err) => last_err = Some(err),
+                }
             }
+        } else {
+            for &rtype in record_types {
+                let query = build_query(domain, rtype, self.ecs)?;
+                match upstream.exchange(&query).await {
+                    Ok(resp) => {
+                        any_ok = true;
+                        let (ips, ttl, nxdomain) = extract_ips_and_ttl(&resp);
+                        saw_nxdomain |= nxdomain;
+                        if !ips.is_empty() {
+                            min_ttl = min_ttl.min(ttl);
+                            all_ips.extend(ips);
+                        }
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+        if !any_ok
+            && let Some(err) = last_err
+        {
+            return Err(err);
         }
 
         let ordered = order_addresses(&all_ips, self.strategy);
@@ -326,10 +358,14 @@ impl DnsEngine {
         resp.set_recursion_available(true);
 
         let mut any_answer = false;
+        let mut domain_exists = false;
         for q in query.queries() {
             resp.add_query(q.clone());
             let domain = q.name().to_utf8();
             if let Ok(ips) = self.resolve_domain(&domain).await {
+                if !ips.is_empty() {
+                    domain_exists = true;
+                }
                 for ip in ips {
                     match (q.query_type(), ip) {
                         (RecordType::A, IpAddr::V4(v4)) => {
@@ -353,7 +389,7 @@ impl DnsEngine {
                 }
             }
         }
-        if !any_answer {
+        if !any_answer && !domain_exists {
             resp.set_response_code(ResponseCode::NXDomain);
         }
         resp.to_bytes()
