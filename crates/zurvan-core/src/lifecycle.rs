@@ -926,12 +926,7 @@ fn spawn_live_inbound(
                 DnsTunnelProtocol::Noizdns => zurvan_proto::DnsTunnelKind::Noizdns,
                 DnsTunnelProtocol::Slipstream => zurvan_proto::DnsTunnelKind::Slipstream,
                 DnsTunnelProtocol::Masterdns => zurvan_proto::DnsTunnelKind::Masterdns,
-                DnsTunnelProtocol::Iodine => {
-                    return Err(ZurvanError::Other(
-                        "iodine L3 inbound is handled via zurvan-transport::dns_tunnel::iodine"
-                            .into(),
-                    ));
-                }
+                DnsTunnelProtocol::Iodine => zurvan_proto::DnsTunnelKind::Iodine,
             };
             let rr = match record_type.as_deref() {
                 Some(rt) => zurvan_transport::dns_tunnel::DnsRecordType::parse(rt)?,

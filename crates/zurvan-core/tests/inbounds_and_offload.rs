@@ -264,3 +264,80 @@ fn wireguard_ipv6_packets_grpc_gzip_and_ktls_validation() {
         assert!(bad.is_err());
     }
 }
+
+#[tokio::test]
+async fn iodine_dns_tunnel_inbound_and_outbound_live_e2e() {
+    use zurvan_proto::{
+        DnsTunnelInbound, DnsTunnelInboundConfig, DnsTunnelKind, DnsTunnelOutbound,
+        DnsTunnelOutboundConfig,
+    };
+    use zurvan_transport::dns_tunnel::{DnsRecordType, MasterDnsEncryption, ResolverSchedule};
+
+    let bind_addr = pick_free_udp_addr().await;
+    let cancel = CancellationToken::new();
+    let handler: Arc<dyn SessionHandler> = Arc::new(EchoSessionHandler);
+    let inbound = DnsTunnelInbound::new(
+        DnsTunnelInboundConfig {
+            tag: "iodine-in".to_owned(),
+            bind_addr,
+            kind: DnsTunnelKind::Iodine,
+            domain: "i.example.com".to_owned(),
+            privkey_hex: None,
+            record_type: DnsRecordType::Txt,
+            clientid_size: 2,
+            max_qname_len: 253,
+            dnstt_compat: false,
+            mkey: Some("iodine-pass".to_owned()),
+            encryption: MasterDnsEncryption::ChaCha20Poly1305,
+            cert_pem: None,
+            key_pem: None,
+            alpn: None,
+        },
+        handler,
+    );
+    let srv_cancel = cancel.child_token();
+    let srv = tokio::spawn(async move {
+        let _ = inbound.start(srv_cancel).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let outbound = DnsTunnelOutbound::new(DnsTunnelOutboundConfig {
+        tag: "iodine-out".to_owned(),
+        kind: DnsTunnelKind::Iodine,
+        domain: "i.example.com".to_owned(),
+        resolvers: vec![format!("udp://{bind_addr}")],
+        pubkey_hex: None,
+        record_type: DnsRecordType::Txt,
+        clientid_size: 2,
+        max_qname_len: 253,
+        dnstt_compat: false,
+        cert_pem: None,
+        alpn: None,
+        sni: None,
+        mkey: Some("iodine-pass".to_owned()),
+        encryption: MasterDnsEncryption::ChaCha20Poly1305,
+        schedule: ResolverSchedule::LowestRtt,
+        timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+
+    let meta = SessionMeta::new(
+        Network::Tcp,
+        SocketAddr::from(([127, 0, 0, 1], 45678)),
+        Address::from_socket_addr(SocketAddr::from(([127, 0, 0, 1], 80))),
+        "test",
+    );
+    let mut stream = outbound.dial_tcp(&meta).await.unwrap();
+    stream.write_all(b"iodine-live-echo-payload").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reply = [0_u8; 24];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"iodine-live-echo-payload");
+
+    cancel.cancel();
+    let _ = srv.await;
+}
