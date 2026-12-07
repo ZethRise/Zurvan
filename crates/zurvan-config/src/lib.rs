@@ -350,6 +350,7 @@ port_range = ["443:80"]
             "ss://2022-blake3-aes-128-gcm:c2VjcmV0@ss.example.com:8388#ss-node",
             "trojan://trojanpass@trojan.example.com:443?sni=trojan.example.com#trojan-node",
             "anytls://anypass@any.example.com:443?sni=any.example.com#anytls-node",
+            "ssh://alice:sshpass@ssh.example.com:2222?host_key=SHA256:abc123&keepalive=15&keepalive_max=4#ssh-node",
         ];
 
         for uri in uris {

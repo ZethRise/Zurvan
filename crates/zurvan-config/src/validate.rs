@@ -553,10 +553,37 @@ fn validate_outbound_settings(
             server,
             server_port,
             user,
+            private_key_path,
+            keepalive_interval_secs,
+            keepalive_max,
             ..
         } => {
             validate_remote_endpoint(prefix, server, *server_port, issues);
             validate_non_empty(format!("{prefix}.user"), user, "SSH user", issues);
+            if let Some(path) = private_key_path
+                && path.trim().is_empty()
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.private_key_path"),
+                    "SSH private_key_path must not be empty when set",
+                ));
+            }
+            if let Some(interval) = keepalive_interval_secs
+                && *interval == 0
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.keepalive_interval_secs"),
+                    "SSH keepalive_interval_secs must be >= 1",
+                ));
+            }
+            if let Some(max_count) = keepalive_max
+                && *max_count == 0
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.keepalive_max"),
+                    "SSH keepalive_max must be >= 1",
+                ));
+            }
         }
         OutboundSettings::DnsTunnel {
             domain,

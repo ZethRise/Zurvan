@@ -476,7 +476,19 @@ pub enum OutboundSettings {
         #[serde(default)]
         private_key: Option<SecretString>,
         #[serde(default)]
+        private_key_path: Option<String>,
+        #[serde(default)]
+        private_key_passphrase: Option<SecretString>,
+        #[serde(default)]
+        host_key: Vec<String>,
+        #[serde(default)]
+        host_key_algorithms: Vec<String>,
+        #[serde(default)]
         client_version: Option<String>,
+        #[serde(default)]
+        keepalive_interval_secs: Option<u64>,
+        #[serde(default)]
+        keepalive_max: Option<usize>,
     },
     Hysteria2 {
         server: String,

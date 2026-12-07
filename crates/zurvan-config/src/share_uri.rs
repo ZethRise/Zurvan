@@ -294,6 +294,96 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                 },
             }
         }
+        "ssh" => {
+            let decoded = percent_decode(userinfo_raw);
+            let (user, password) = match decoded.split_once(':') {
+                Some((u, p)) => (
+                    u.to_owned(),
+                    if p.is_empty() {
+                        None
+                    } else {
+                        Some(SecretString::new(p))
+                    },
+                ),
+                None => (decoded, None),
+            };
+            if user.trim().is_empty() {
+                return Err(uri_err("ssh:// missing username"));
+            }
+            let password = password.or_else(|| {
+                params
+                    .get("password")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .map(SecretString::new)
+            });
+            let private_key = params
+                .get("pk")
+                .or_else(|| params.get("private_key"))
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    if raw.contains("BEGIN ") {
+                        SecretString::new(raw.clone())
+                    } else {
+                        SecretString::new(decode_b64_flex(raw).unwrap_or_else(|| raw.clone()))
+                    }
+                });
+            let private_key_path = params
+                .get("pk_path")
+                .or_else(|| params.get("private_key_path"))
+                .filter(|s| !s.is_empty())
+                .cloned();
+            let private_key_passphrase = params
+                .get("passphrase")
+                .or_else(|| params.get("private_key_passphrase"))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .map(SecretString::new);
+            let host_key = params
+                .get("host_key")
+                .or_else(|| params.get("hk"))
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let host_key_algorithms = params
+                .get("host_key_algorithms")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let client_version = params
+                .get("client_version")
+                .filter(|s| !s.is_empty())
+                .cloned();
+            let keepalive_interval_secs = params
+                .get("keepalive")
+                .or_else(|| params.get("keepalive_interval_secs"))
+                .and_then(|v| v.parse().ok());
+            let keepalive_max = params.get("keepalive_max").and_then(|v| v.parse().ok());
+            OutboundSettings::Ssh {
+                server,
+                server_port,
+                user,
+                password,
+                private_key,
+                private_key_path,
+                private_key_passphrase,
+                host_key,
+                host_key_algorithms,
+                client_version,
+                keepalive_interval_secs,
+                keepalive_max,
+            }
+        }
         other => return Err(uri_err(format!("unsupported share URI scheme '{other}'"))),
     };
 
@@ -564,6 +654,62 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 outbound.tag
             ))
         }
+        OutboundSettings::Ssh {
+            server,
+            server_port,
+            user,
+            password,
+            private_key,
+            private_key_path,
+            private_key_passphrase,
+            host_key,
+            host_key_algorithms,
+            client_version,
+            keepalive_interval_secs,
+            keepalive_max,
+        } => {
+            let mut q = Vec::new();
+            if let Some(pk) = private_key {
+                q.push(format!("pk={}", URL_SAFE_NO_PAD.encode(pk.expose().as_bytes())));
+            }
+            if let Some(path) = private_key_path {
+                q.push(format!("private_key_path={path}"));
+            }
+            if let Some(pass) = private_key_passphrase {
+                q.push(format!("passphrase={}", pass.expose()));
+            }
+            if !host_key.is_empty() {
+                q.push(format!("host_key={}", host_key.join(",")));
+            }
+            if !host_key_algorithms.is_empty() {
+                q.push(format!(
+                    "host_key_algorithms={}",
+                    host_key_algorithms.join(",")
+                ));
+            }
+            if let Some(cv) = client_version {
+                q.push(format!("client_version={cv}"));
+            }
+            if let Some(interval) = keepalive_interval_secs {
+                q.push(format!("keepalive={interval}"));
+            }
+            if let Some(max) = keepalive_max {
+                q.push(format!("keepalive_max={max}"));
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            let userinfo = match password {
+                Some(p) => format!("{user}:{}", p.expose()),
+                None => user.clone(),
+            };
+            Ok(format!(
+                "ssh://{userinfo}@{server}:{server_port}{qs}#{}",
+                outbound.tag
+            ))
+        }
         OutboundSettings::DnsTunnel {
             protocol,
             domain,
@@ -799,7 +945,25 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
                         user,
                         password: params.get("password").cloned().map(SecretString::new),
                         private_key: params.get("pk").cloned().map(SecretString::new),
+                        private_key_path: params.get("pk_path").cloned(),
+                        private_key_passphrase: params
+                            .get("passphrase")
+                            .cloned()
+                            .map(SecretString::new),
+                        host_key: params
+                            .get("host_key")
+                            .map(|s| {
+                                s.split(',')
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        host_key_algorithms: Vec::new(),
                         client_version: None,
+                        keepalive_interval_secs: None,
+                        keepalive_max: None,
                     },
                 });
             }

@@ -40,7 +40,7 @@ zurvan-core = { path = "crates/zurvan-core" }
 zurvan-api = { path = "crates/zurvan-api" }
 zurvan-ffi = { path = "crates/zurvan-ffi" }
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["io", "codec", "net", "rt"] }
 bytes = "1"
 futures-util = "0.3"
@@ -60,7 +60,7 @@ moka = { version = "0.12", features = ["future"] }
 hickory-proto = "0.25"
 prefix-trie = "0.7"
 aho-corasick = "1"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf-literal", "perf-cache"] }
 rkyv = { version = "0.8", features = ["bytecheck"] }
 memmap2 = "0.9"
 
@@ -76,6 +76,7 @@ md-5 = "0.10"
 ml-kem = "0.2"
 rand = "0.8"
 rcgen = "0.13"
+russh = { version = "0.66", default-features = false, features = ["aws-lc-rs", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pemfile = "2"
 sha1 = "0.10"
@@ -130,11 +131,17 @@ doc_markdown = "allow"
 struct_excessive_bools = "allow"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.zurvan-common]
+opt-level = 3
+
+[profile.release.package.zurvan-crypto]
+opt-level = 3
 
 [profile.embedded]
 inherits = "release"

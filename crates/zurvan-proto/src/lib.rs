@@ -58,8 +58,8 @@ pub use ss2022::{
     Ss2022Cipher, Ss2022Codec, Ss2022IdentityTable, decode_psk, derive_session_subkey,
 };
 pub use ssh::{
-    SSH_MSG_CHANNEL_OPEN, SshOutbound, SshOutboundConfig, decode_ssh_direct_tcpip_open,
-    encode_ssh_direct_tcpip_open,
+    SSH_MSG_CHANNEL_OPEN, SshChannelStream, SshOutbound, SshOutboundConfig,
+    decode_ssh_direct_tcpip_open, encode_ssh_direct_tcpip_open, verify_host_key,
 };
 pub use trojan::{
     TrojanAcceptOutcome, TrojanCommand, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,

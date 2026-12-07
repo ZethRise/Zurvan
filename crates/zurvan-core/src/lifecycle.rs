@@ -1401,19 +1401,46 @@ pub fn build_outbounds_with_observatory(
                 user,
                 password,
                 private_key,
+                private_key_path,
+                private_key_passphrase,
+                host_key,
+                host_key_algorithms,
                 client_version,
-            } => Arc::new(SshOutbound::new(SshOutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                user: user.clone(),
-                password: password.as_ref().map(|s| s.expose().to_owned()),
-                private_key: private_key.as_ref().map(|s| s.expose().to_owned()),
-                client_version: client_version
-                    .clone()
-                    .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.0".to_owned()),
-                connect_timeout: Duration::from_secs(10),
-            })),
+                keepalive_interval_secs,
+                keepalive_max,
+            } => {
+                let ssh_cfg = SshOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    user: user.clone(),
+                    password: password.as_ref().map(|s| s.expose().to_owned()),
+                    private_key: private_key.as_ref().map(|s| s.expose().to_owned()),
+                    private_key_path: private_key_path.clone(),
+                    private_key_passphrase: private_key_passphrase
+                        .as_ref()
+                        .map(|s| s.expose().to_owned()),
+                    host_key: host_key.clone(),
+                    host_key_algorithms: host_key_algorithms.clone(),
+                    client_version: client_version
+                        .clone()
+                        .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.0".to_owned()),
+                    keepalive_interval: keepalive_interval_secs
+                        .map(Duration::from_secs)
+                        .or(Some(Duration::from_secs(30))),
+                    keepalive_max: keepalive_max.unwrap_or(3),
+                    connect_timeout: Duration::from_secs(10),
+                };
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    Arc::new(SshOutbound::with_dialer(ssh_cfg, dialer))
+                } else {
+                    Arc::new(SshOutbound::new(ssh_cfg))
+                }
+            }
             OutboundSettings::DnsTunnel {
                 protocol,
                 domain,
