@@ -40,10 +40,18 @@ const fn active_allocator() -> &'static str {
     }
 }
 
+const VERSION_DISPLAY: &str = concat!(
+    "v",
+    env!("CARGO_PKG_VERSION"),
+    " Build ",
+    env!("ZURVAN_BUILD_NUMBER")
+);
+
 #[derive(Debug, Parser)]
 #[command(
-    name = "zurvan",
-    version,
+    name = "Zurvan",
+    bin_name = "zurvan",
+    version = VERSION_DISPLAY,
     about = "Zurvan — Next-generation high-performance Rust proxy core"
 )]
 struct Cli {
@@ -331,8 +339,8 @@ fn main() -> ExitCode {
         } => cmd_geodata(&url, &output, timeout_ms),
         Command::Version => {
             println!(
-                "zurvan {} (allocator: {}, profile: {}, target: {}/{})",
-                env!("CARGO_PKG_VERSION"),
+                "Zurvan {} (allocator: {}, profile: {}, target: {}/{})",
+                VERSION_DISPLAY,
                 active_allocator(),
                 if cfg!(feature = "full") {
                     "full"
@@ -631,16 +639,16 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             match &ib.settings {
                 InboundSettings::Tun { interface_name, .. } => {
                     println!(
-                        "Zurvan v{} TUN active on {} [{}]",
-                        env!("CARGO_PKG_VERSION"),
+                        "Zurvan {} TUN active on {} [{}]",
+                        VERSION_DISPLAY,
                         interface_name.as_deref().unwrap_or("zurvan0"),
                         ib.tag
                     );
                 }
                 _ => {
                     println!(
-                        "Zurvan v{} listening on {}:{} [{}]",
-                        env!("CARGO_PKG_VERSION"),
+                        "Zurvan {} listening on {}:{} [{}]",
+                        VERSION_DISPLAY,
                         ib.listen,
                         ib.listen_port,
                         ib.tag

@@ -6,10 +6,15 @@ use std::process::Command;
 fn zurvan_version_and_check_cli_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_zurvan");
 
+    let flag_out = Command::new(bin).arg("--version").output().unwrap();
+    assert!(flag_out.status.success());
+    let flag_stdout = String::from_utf8(flag_out.stdout).unwrap();
+    assert!(flag_stdout.starts_with("Zurvan v0.1.0 Build "));
+
     let ver_out = Command::new(bin).arg("version").output().unwrap();
     assert!(ver_out.status.success());
     let ver_stdout = String::from_utf8(ver_out.stdout).unwrap();
-    assert!(ver_stdout.contains("zurvan 0.1.0"));
+    assert!(ver_stdout.contains("Zurvan v0.1.0 Build "));
     assert!(ver_stdout.contains("allocator: mimalloc"));
 
     let valid_file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
