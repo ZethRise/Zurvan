@@ -74,14 +74,14 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
     if cfg.enable_tcp {
         let _ = writeln!(
             out,
-            "    meta l4proto tcp tproxy to :{} meta mark set {:#x} accept",
+            "    meta nfproto ipv4 meta l4proto tcp tproxy ip to :{} meta mark set {:#x} accept",
             cfg.tproxy_port, cfg.tproxy_fwmark
         );
     }
     if cfg.enable_udp {
         let _ = writeln!(
             out,
-            "    meta l4proto udp tproxy to :{} meta mark set {:#x} accept",
+            "    meta nfproto ipv4 meta l4proto udp tproxy ip to :{} meta mark set {:#x} accept",
             cfg.tproxy_port, cfg.tproxy_fwmark
         );
     }
@@ -103,14 +103,14 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
     if cfg.enable_tcp {
         let _ = writeln!(
             out,
-            "    meta l4proto tcp meta mark set {:#x} accept",
+            "    meta nfproto ipv4 meta l4proto tcp meta mark set {:#x} accept",
             cfg.tproxy_fwmark
         );
     }
     if cfg.enable_udp {
         let _ = writeln!(
             out,
-            "    meta l4proto udp meta mark set {:#x} accept",
+            "    meta nfproto ipv4 meta l4proto udp meta mark set {:#x} accept",
             cfg.tproxy_fwmark
         );
     }

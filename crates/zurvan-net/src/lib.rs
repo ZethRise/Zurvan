@@ -306,7 +306,7 @@ mod tests {
         let nft = generate_nftables_ruleset(&cfg);
         assert!(nft.contains("table inet zurvan_tproxy"));
         assert!(nft.contains("meta mark 0xff return"));
-        assert!(nft.contains("tproxy to :12345"));
+        assert!(nft.contains("tproxy ip to :12345"));
 
         let (apply, teardown) = generate_tproxy_ip_rules(&cfg);
         assert_eq!(apply.len(), 4);

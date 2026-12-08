@@ -2191,14 +2191,16 @@ fn build_dns_engine_from_config(
     fakeip: Option<Arc<FakeIpPool>>,
     outbounds: &Arc<OutboundManager>,
 ) -> Option<Arc<DnsEngine>> {
-    let has_transparent = cfg.inbounds.iter().any(|ib| {
-        matches!(
-            ib.settings,
-            InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
-        )
-    });
+    let has_tun = cfg
+        .inbounds
+        .iter()
+        .any(|ib| matches!(ib.settings, InboundSettings::Tun { .. }));
+    let has_tproxy = cfg
+        .inbounds
+        .iter()
+        .any(|ib| matches!(ib.settings, InboundSettings::Tproxy { .. }));
     let Some(dns_cfg) = cfg.dns.as_ref().filter(|d| !d.servers.is_empty()) else {
-        if !has_transparent {
+        if !has_tun && !has_tproxy {
             return None;
         }
         let mut builder = DnsEngineBuilder::new();
@@ -2258,7 +2260,12 @@ fn build_dns_engine_from_config(
             )));
             builder = builder.final_server("default-cf".to_owned());
         }
-        builder = builder.strategy(zurvan_net::DomainStrategy::PreferIpv4);
+        let default_strategy = if has_tproxy && !has_tun {
+            zurvan_net::DomainStrategy::Ipv4Only
+        } else {
+            zurvan_net::DomainStrategy::PreferIpv4
+        };
+        builder = builder.strategy(default_strategy);
         return builder.build().ok();
     };
     let mut builder = DnsEngineBuilder::new();
