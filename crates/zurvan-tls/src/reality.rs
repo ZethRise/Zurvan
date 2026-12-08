@@ -1,10 +1,14 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rand::RngCore as _;
-use rustls::pki_types::CertificateDer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use zurvan_common::{
@@ -17,11 +21,9 @@ use zurvan_crypto::{
 };
 use zurvan_route::sniff::tls::sniff_tls_single_record;
 
-use crate::core::{
-    SniCertResolver, TlsClient, TlsClientOptions, TlsServer, TlsServerOptions,
-    generate_self_signed_pem, load_certified_key_from_pem,
-};
-use crate::fingerprint::{BrowserProfile, build_fingerprinted_client_hello};
+use crate::core::{SniCertResolver, TlsClient, TlsClientOptions, TlsServer, TlsServerOptions};
+use crate::fingerprint::BrowserProfile;
+use crate::utls::{UtlsClient, UtlsClientOptions};
 
 pub const REALITY_PROTO_VERSION: [u8; 3] = [1, 8, 24];
 
@@ -199,22 +201,15 @@ impl RealityServer {
         peek_buf.truncate(n);
 
         if let Some((auth_key, sni)) = self.try_authenticate_client_hello(&peek_buf) {
-            let (cert_pem, key_pem) = generate_self_signed_pem(vec![sni.clone()])?;
-            let cert_key = load_certified_key_from_pem(&cert_pem, &key_pem)?;
-            let proof = hmac_sha512(auth_key.as_bytes(), &cert_pem)?;
-
-            let cert_len = u16::try_from(cert_pem.len())
-                .map_err(|_| ZurvanError::Protocol("ephemeral cert exceeds 64 KiB".to_owned()))?;
-            let mut banner = Vec::with_capacity(2 + cert_pem.len() + 64);
-            banner.extend_from_slice(&cert_len.to_be_bytes());
-            banner.extend_from_slice(&cert_pem);
-            banner.extend_from_slice(&proof);
-            stream.write_all(&banner).await?;
-            stream.flush().await?;
-
+            let cert_key = build_reality_ed25519_certified_key(&sni, auth_key.as_bytes())?;
             let resolver = SniCertResolver::new(Some(cert_key), HashMap::new());
             let tls_server = TlsServer::new(resolver, TlsServerOptions::default())?;
-            let tls_stream = tls_server.accept(stream).await?;
+            let prefixed = PrefixedRealityStream {
+                prefix: peek_buf,
+                pos: 0,
+                inner: stream,
+            };
+            let tls_stream = tls_server.accept(prefixed).await?;
             return Ok(RealityAcceptOutcome::Authorized(Box::new(tls_stream)));
         }
 
@@ -257,13 +252,14 @@ impl RealityServer {
         let shared = self.keypair.diffie_hellman(&fields.x25519_pub);
         let auth_key = derive_reality_auth_key(&shared, &fields.random).ok()?;
 
-        let payload = open_session_id(
-            &auth_key,
-            &fields.random,
-            &fields.session_id,
-            sni.as_bytes(),
-        )
-        .ok()?;
+        let rec_len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+        if 5 + rec_len > record.len() || rec_len < 71 {
+            return None;
+        }
+        let mut aad = record[5..5 + rec_len].to_vec();
+        aad[39..71].fill(0);
+
+        let payload = open_session_id(&auth_key, &fields.random, &fields.session_id, &aad).ok()?;
 
         let now = unix_now_secs();
         let diff = now.abs_diff(u64::from(payload.timestamp));
@@ -303,73 +299,91 @@ impl RealityClient {
         Self { config }
     }
 
-    pub async fn connect<S: ProxyStream>(&self, mut stream: S) -> Result<BoxedStream> {
-        let ephemeral = X25519Keypair::generate();
-        let mut random = [0_u8; 32];
-        rand::thread_rng().fill_bytes(&mut random);
-
-        let shared = ephemeral.diffie_hellman(&self.config.public_key);
-        let auth_key = derive_reality_auth_key(&shared, &random)?;
-
-        let payload = RealityAuthPayload {
-            version: REALITY_PROTO_VERSION,
-            timestamp: unix_now_secs() as u32,
-            short_id: self.config.short_id,
-        };
-        let session_id = seal_session_id(
-            &auth_key,
-            &random,
-            &payload,
-            self.config.server_name.as_bytes(),
-        )?;
-
-        let spec = self.config.fingerprint.spec();
-        let client_hello = build_fingerprinted_client_hello(
-            &spec,
+    pub async fn connect<S: ProxyStream>(&self, stream: S) -> Result<BoxedStream> {
+        let utls = UtlsClient::new(UtlsClientOptions::default());
+        let fut = utls.connect_reality(
+            stream,
             &self.config.server_name,
-            &random,
-            &session_id,
-            ephemeral.public_bytes(),
+            self.config.public_key,
+            self.config.short_id,
         );
-
-        let fut = async {
-            stream.write_all(&client_hello).await?;
-            stream.flush().await?;
-
-            let cert_len = usize::from(stream.read_u16().await?);
-            if cert_len == 0 || cert_len > 16 * 1024 {
-                return Err(ZurvanError::Protocol(
-                    "REALITY server rejected auth or returned non-REALITY response".to_owned(),
-                ));
-            }
-            let mut cert_pem = vec![0_u8; cert_len];
-            stream.read_exact(&mut cert_pem).await?;
-            let mut proof = [0_u8; 64];
-            stream.read_exact(&mut proof).await?;
-
-            let expected_proof = hmac_sha512(auth_key.as_bytes(), &cert_pem)?;
-            if !constant_time_eq(&proof, &expected_proof) {
-                return Err(ZurvanError::Protocol(
-                    "REALITY server certificate HMAC proof mismatch (possible active MITM)"
-                        .to_owned(),
-                ));
-            }
-
-            let tls_client = TlsClient::new(TlsClientOptions {
-                custom_ca_pem: Some(cert_pem),
-                ..TlsClientOptions::default()
-            })?;
-            let tls_stream = tls_client.connect(stream, &self.config.server_name).await?;
-            Ok(Box::new(tls_stream) as BoxedStream)
-        };
-
-        tokio::time::timeout(self.config.handshake_timeout, fut)
+        let tls_stream = tokio::time::timeout(self.config.handshake_timeout, fut)
             .await
             .map_err(|_| ZurvanError::Timeout {
                 operation: "REALITY client handshake",
                 duration: self.config.handshake_timeout,
-            })?
+            })??;
+        Ok(Box::new(tls_stream) as BoxedStream)
     }
+}
+
+struct PrefixedRealityStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: BoxedStream,
+}
+
+impl AsyncRead for PrefixedRealityStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedRealityStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl ProxyStream for PrefixedRealityStream {}
+
+fn build_reality_ed25519_certified_key(sni: &str, auth_key: &[u8; 32]) -> Result<Arc<CertifiedKey>> {
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
+        .map_err(|e| ZurvanError::Protocol(format!("Ed25519 keygen failed: {e}")))?;
+    let params = rcgen::CertificateParams::new(vec![sni.to_owned()])
+        .map_err(|e| ZurvanError::Protocol(format!("REALITY cert params failed: {e}")))?;
+    let cert = params
+        .self_signed(&kp)
+        .map_err(|e| ZurvanError::Protocol(format!("REALITY cert sign failed: {e}")))?;
+    let mut cert_der = cert.der().to_vec();
+    if cert_der.len() < 67 || cert_der[cert_der.len() - 67..cert_der.len() - 64] != [0x03, 0x41, 0x00]
+    {
+        return Err(ZurvanError::Protocol(
+            "unexpected Ed25519 X.509 DER signature layout".to_owned(),
+        ));
+    }
+    let hmac_sig = hmac_sha512(auth_key, kp.public_key_raw())?;
+    let sig_off = cert_der.len() - 64;
+    cert_der[sig_off..].copy_from_slice(&hmac_sig);
+    let key_der = PrivateKeyDer::Pkcs8(kp.serialize_der().into());
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)
+        .map_err(|e| ZurvanError::Protocol(format!("Ed25519 signing key load failed: {e}")))?;
+    Ok(Arc::new(CertifiedKey::new(
+        vec![CertificateDer::from(cert_der)],
+        signing_key,
+    )))
 }
 
 #[derive(Debug, Clone)]

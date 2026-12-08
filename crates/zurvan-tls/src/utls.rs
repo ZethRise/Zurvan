@@ -78,28 +78,86 @@ impl UtlsClient {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    pub async fn connect_reality<S: ProxyStream>(
+        &self,
+        stream: S,
+        server_name: &str,
+        public_key: [u8; 32],
+        short_id: [u8; 8],
+    ) -> Result<UtlsClientStream<S>> {
+        self.connect_inner(stream, server_name, Some((public_key, short_id)))
+            .await
+    }
+
     pub async fn connect<S: ProxyStream>(
+        &self,
+        stream: S,
+        server_name: &str,
+    ) -> Result<UtlsClientStream<S>> {
+        self.connect_inner(stream, server_name, None).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn connect_inner<S: ProxyStream>(
         &self,
         mut stream: S,
         server_name: &str,
+        reality: Option<([u8; 32], [u8; 8])>,
     ) -> Result<UtlsClientStream<S>> {
-        let cached_ticket = self
-            .tickets
-            .read()
-            .ok()
-            .and_then(|map| map.get(server_name).cloned())
-            .filter(|t| t.received_at.elapsed() < t.lifetime);
+        let cached_ticket = if reality.is_some() {
+            None
+        } else {
+            self.tickets
+                .read()
+                .ok()
+                .and_then(|map| map.get(server_name).cloned())
+                .filter(|t| t.received_at.elapsed() < t.lifetime)
+        };
 
         let mlkem_kp = MlKem768Keypair::generate();
         let x25519_kp = X25519Keypair::generate();
-        let ch_hs = build_chrome_client_hello(
+        let mlkem_ek = mlkem_kp.encapsulation_key_bytes();
+        let mut ch_hs = build_chrome_client_hello(
             server_name,
             &self.options.alpn,
-            &mlkem_kp.encapsulation_key_bytes(),
+            &mlkem_ek,
             x25519_kp.public_bytes(),
             cached_ticket.as_ref(),
         )?;
+
+        let reality_auth_key: Option<[u8; 32]> = if let Some((pbk, sid)) = reality {
+            if ch_hs.len() < 71 || ch_hs[38] != 32 {
+                return Err(ZurvanError::Protocol(
+                    "invalid ClientHello layout for REALITY".to_owned(),
+                ));
+            }
+            ch_hs[39..71].fill(0);
+            let shared = x25519_kp.diffie_hellman(&pbk);
+            let hk = Hkdf::<Sha256>::new(Some(&ch_hs[6..26]), shared.as_bytes());
+            let mut auth_key = [0_u8; 32];
+            hk.expand(b"REALITY", &mut auth_key)
+                .map_err(|_| ZurvanError::Protocol("REALITY HKDF expand failed".to_owned()))?;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()) as u32;
+            let mut sealed = Vec::with_capacity(32);
+            sealed.extend_from_slice(&[26, 12, 1, 0]);
+            sealed.extend_from_slice(&now_secs.to_be_bytes());
+            sealed.extend_from_slice(&sid);
+            let mut nonce = [0_u8; 12];
+            nonce.copy_from_slice(&ch_hs[26..38]);
+            let cipher = AeadCipher::new(AeadAlgorithm::Aes256Gcm, &auth_key)?;
+            cipher.encrypt_in_place(&nonce, &ch_hs, &mut sealed)?;
+            if sealed.len() != 32 {
+                return Err(ZurvanError::Protocol(
+                    "unexpected REALITY SessionId ciphertext length".to_owned(),
+                ));
+            }
+            ch_hs[39..71].copy_from_slice(&sealed);
+            Some(auth_key)
+        } else {
+            None
+        };
 
         let ch_len = u16::try_from(ch_hs.len())
             .map_err(|_| ZurvanError::Protocol("uTLS ClientHello exceeds 64 KiB".to_owned()))?;
@@ -112,9 +170,15 @@ impl UtlsClient {
 
         stream.write_all(&ch_rec).await?;
         stream.flush().await?;
+        tracing::debug!(len = ch_rec.len(), reality = reality.is_some(), "uTLS ClientHello sent");
 
         let sh_hs = read_plain_handshake_msg(&mut stream, HS_SERVER_HELLO).await?;
         let sh = parse_server_hello(&sh_hs)?;
+        tracing::debug!(
+            suite = format_args!("{:#06x}", sh.cipher_suite),
+            group = format_args!("{:#06x}", sh.key_share_group),
+            "uTLS ServerHello received"
+        );
 
         let suite = Tls13Suite::from_id(sh.cipher_suite)?;
         let shared_secret = match sh.key_share_group {
@@ -176,12 +240,18 @@ impl UtlsClient {
         let mut hs_buf = BytesMut::new();
         let mut negotiated_alpn: Option<Vec<u8>> = None;
         let mut got_server_finished = false;
+        let mut reality_cert_verified = reality_auth_key.is_none();
 
         while !got_server_finished {
             while let Some((msg_type, raw_msg)) = pop_handshake_message(&mut hs_buf) {
                 if msg_type == 0x08 {
                     if let Some(alpn) = parse_encrypted_extensions_alpn(&raw_msg[4..]) {
                         negotiated_alpn = Some(alpn);
+                    }
+                    transcript.update(&raw_msg);
+                } else if msg_type == 0x0b {
+                    if let Some(auth_key) = &reality_auth_key {
+                        reality_cert_verified = verify_reality_certificate_msg(&raw_msg[4..], auth_key);
                     }
                     transcript.update(&raw_msg);
                 } else if msg_type == HS_FINISHED {
@@ -191,6 +261,12 @@ impl UtlsClient {
                     if !constant_time_eq(verify_data, &expected) {
                         return Err(ZurvanError::Protocol(
                             "uTLS server Finished MAC verification failed".to_owned(),
+                        ));
+                    }
+                    if !reality_cert_verified {
+                        return Err(ZurvanError::Protocol(
+                            "REALITY server certificate HMAC verification failed (server fell back or invalid pbk/sid)"
+                                .to_owned(),
                         ));
                     }
                     transcript.update(&raw_msg);
@@ -592,13 +668,14 @@ fn build_chrome_client_hello(
     middle_exts.push((0xff01, vec![0x00]));
 
     {
-        let groups = [
-            grease_grp,
-            GROUP_X25519_MLKEM768,
-            GROUP_X25519,
-            0x0017,
-            0x0018,
-        ];
+        let mut groups = Vec::with_capacity(5);
+        groups.push(grease_grp);
+        if !mlkem_ek.is_empty() {
+            groups.push(GROUP_X25519_MLKEM768);
+        }
+        groups.push(GROUP_X25519);
+        groups.push(0x0017);
+        groups.push(0x0018);
         let mut d = Vec::with_capacity(2 + groups.len() * 2);
         d.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
         for g in groups {
@@ -630,8 +707,8 @@ fn build_chrome_client_hello(
     middle_exts.push((0x0005, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
 
     {
-        let sigs: [u16; 8] = [
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        let sigs: [u16; 9] = [
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
         ];
         let mut d = Vec::with_capacity(2 + sigs.len() * 2);
         d.extend_from_slice(&((sigs.len() * 2) as u16).to_be_bytes());
@@ -650,10 +727,12 @@ fn build_chrome_client_hello(
         ks.extend_from_slice(&1_u16.to_be_bytes());
         ks.push(0x00);
 
-        ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
-        ks.extend_from_slice(&((mlkem_ek.len() + 32) as u16).to_be_bytes());
-        ks.extend_from_slice(mlkem_ek);
-        ks.extend_from_slice(x25519_pub);
+        if !mlkem_ek.is_empty() {
+            ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+            ks.extend_from_slice(&((mlkem_ek.len() + 32) as u16).to_be_bytes());
+            ks.extend_from_slice(mlkem_ek);
+            ks.extend_from_slice(x25519_pub);
+        }
 
         ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
         ks.extend_from_slice(&32_u16.to_be_bytes());
@@ -677,7 +756,7 @@ fn build_chrome_client_hello(
 
     middle_exts.push((0x001b, vec![0x02, 0x00, 0x02]));
 
-    {
+    if !mlkem_ek.is_empty() {
         let mut ech = vec![0_u8; 186];
         ech[0] = 0x00;
         ech[1] = 0x00;
@@ -1192,6 +1271,56 @@ impl Tls13RecordCipher {
         })?;
         Ok((inner_type, buf))
     }
+}
+
+fn verify_reality_certificate_msg(body: &[u8], auth_key: &[u8; 32]) -> bool {
+    const ED25519_SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    if body.is_empty() {
+        return false;
+    }
+    let ctx_len = usize::from(body[0]);
+    let list_off = 1 + ctx_len;
+    if list_off + 6 > body.len() {
+        return false;
+    }
+    let list_len = ((usize::from(body[list_off]) << 16)
+        | (usize::from(body[list_off + 1]) << 8)
+        | usize::from(body[list_off + 2]))
+    .min(body.len().saturating_sub(list_off + 3));
+    if list_len < 3 {
+        return false;
+    }
+    let cert_off = list_off + 3;
+    let cert_len = (usize::from(body[cert_off]) << 16)
+        | (usize::from(body[cert_off + 1]) << 8)
+        | usize::from(body[cert_off + 2]);
+    let cert_start = cert_off + 3;
+    if cert_start + cert_len > body.len() || cert_len < 67 {
+        return false;
+    }
+    let cert_der = &body[cert_start..cert_start + cert_len];
+    let Some(spki_pos) = cert_der
+        .windows(ED25519_SPKI_PREFIX.len())
+        .position(|w| w == ED25519_SPKI_PREFIX)
+    else {
+        return false;
+    };
+    let pub_start = spki_pos + ED25519_SPKI_PREFIX.len();
+    if pub_start + 32 > cert_der.len() {
+        return false;
+    }
+    let ed25519_pub = &cert_der[pub_start..pub_start + 32];
+    let sig_start = cert_der.len() - 64;
+    if cert_der[sig_start - 3..sig_start] != [0x03, 0x41, 0x00] {
+        return false;
+    }
+    let cert_sig = &cert_der[sig_start..];
+    let Ok(expected) = zurvan_crypto::hmac_sha512(auth_key, ed25519_pub) else {
+        return false;
+    };
+    constant_time_eq(cert_sig, &expected)
 }
 
 #[cfg(test)]
