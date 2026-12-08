@@ -21,7 +21,6 @@ use zurvan_dns::{
     DoTUpstream, FakeIpPool, FakeIpPoolConfig, FakeIpUpstream, SystemUpstream, TcpUpstream,
     UdpUpstream, answer_fakeip_dns_packet,
 };
-use zurvan_net::LinuxSpliceFastPath;
 use zurvan_proto::{
     AnyTlsInbound, AnyTlsOutbound, AnyTlsOutboundConfig, AuthStore, BlockMode, BlockOutbound,
     DirectOutbound, DirectOutboundConfig, HttpInbound, HttpOutbound, HttpOutboundConfig,
@@ -261,7 +260,7 @@ impl SessionHandler for LiveSessionHandler {
                 &guard.counters(),
                 &cancel,
                 RelayConfig::default(),
-                &LinuxSpliceFastPath::default(),
+                &zurvan_net::LinuxSpliceFastPath::default(),
             )
             .await
             {

@@ -11,8 +11,8 @@ pub struct LinuxSpliceFastPath {
 impl Default for LinuxSpliceFastPath {
     fn default() -> Self {
         Self {
-            pipe_capacity: 256 * 1024,
-            chunk_size: 256 * 1024,
+            pipe_capacity: 512 * 1024,
+            chunk_size: 512 * 1024,
         }
     }
 }
@@ -94,8 +94,8 @@ mod linux_impl {
         capacity: usize,
     }
 
-    const MAX_TLS_PIPES: usize = 4;
-    const MAX_POOLED_PIPES: usize = 32;
+    const MAX_TLS_PIPES: usize = 2;
+    const MAX_POOLED_PIPES: usize = 8;
     static PIPE_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<PipePair>>> =
         std::sync::OnceLock::new();
 
@@ -225,16 +225,19 @@ mod linux_impl {
         is_up: bool,
         cancel: &CancellationToken,
     ) -> Result<u64> {
-        let pipe = PipePair::acquire(pipe_cap)?;
         let src_fd = src.as_raw_fd();
         let dst_fd = dst.as_raw_fd();
         let mut total = 0_u64;
         let mut in_pipe = 0_usize;
+        let mut pipe: Option<PipePair> = None;
 
         let res: Result<u64> = 'relay: loop {
             while in_pipe > 0 {
+                let Some(ref p) = pipe else {
+                    break;
+                };
                 match dst.try_io(Interest::WRITABLE, || {
-                    splice_once(pipe.read_fd, dst_fd, in_pipe)
+                    splice_once(p.read_fd, dst_fd, in_pipe)
                 }) {
                     Ok(0) => {
                         break 'relay Err(ZurvanError::Io(io::Error::new(
@@ -264,8 +267,22 @@ mod linux_impl {
                 }
             }
 
+            if pipe.is_none() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
+                    res = src.readable() => if let Err(e) = res {
+                        break 'relay Err(ZurvanError::Io(e));
+                    },
+                }
+                pipe = Some(PipePair::acquire(pipe_cap)?);
+            }
+            let Some(ref p) = pipe else {
+                break 'relay Ok(total);
+            };
+
             match src.try_io(Interest::READABLE, || {
-                splice_once(src_fd, pipe.write_fd, chunk_size)
+                splice_once(src_fd, p.write_fd, chunk_size)
             }) {
                 Ok(0) => {
                     shutdown_wr(dst_fd);
@@ -287,8 +304,10 @@ mod linux_impl {
             }
         };
 
-        if in_pipe == 0 {
-            pipe.release_clean();
+        if let Some(p) = pipe
+            && in_pipe == 0
+        {
+            p.release_clean();
         }
         res
     }

@@ -536,7 +536,18 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         });
     }
 
+    let default_workers = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 4);
+    let workers = std::env::var("ZURVAN_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers);
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_stack_size(512 * 1024)
         .enable_all()
         .build()
     {
@@ -923,7 +934,18 @@ fn cmd_ping(
         return ExitCode::FAILURE;
     };
 
+    let default_workers = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 4);
+    let workers = std::env::var("ZURVAN_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers);
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_stack_size(512 * 1024)
         .enable_all()
         .build()
     {

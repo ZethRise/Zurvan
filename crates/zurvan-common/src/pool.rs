@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::BytesMut;
 
-pub const DEFAULT_MAX_SLABS_PER_BUCKET: usize = 64;
+pub const DEFAULT_MAX_SLABS_PER_BUCKET: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(usize)]

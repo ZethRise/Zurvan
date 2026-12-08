@@ -34,7 +34,7 @@ impl Default for RelayConfig {
         Self {
             initial_class: SizeClass::Small,
             max_class: SizeClass::XLarge,
-            scale_up_streak: 2,
+            scale_up_streak: 1,
             idle_shrink_after: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(300),
             half_close_timeout: Duration::from_secs(15),
@@ -131,6 +131,7 @@ where
 
     let idle_sleep = tokio::time::sleep_until(now + config.idle_timeout);
     tokio::pin!(idle_sleep);
+    let mut active_since_arm = false;
     let half_close_sleep = tokio::time::sleep_until(now + config.idle_timeout);
     tokio::pin!(half_close_sleep);
     let mut half_close_armed = false;
@@ -184,15 +185,20 @@ where
         }
 
         if made_progress {
-            let new_deadline = Instant::now() + config.idle_timeout;
-            idle_sleep.as_mut().reset(new_deadline);
-
-            let _ = idle_sleep.as_mut().poll(cx);
+            active_since_arm = true;
         } else if idle_sleep.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(ZurvanError::Timeout {
-                operation: "idle relay",
-                duration: config.idle_timeout,
-            }));
+            if active_since_arm {
+                active_since_arm = false;
+                idle_sleep
+                    .as_mut()
+                    .reset(Instant::now() + config.idle_timeout);
+                let _ = idle_sleep.as_mut().poll(cx);
+            } else {
+                return Poll::Ready(Err(ZurvanError::Timeout {
+                    operation: "idle relay",
+                    duration: config.idle_timeout,
+                }));
+            }
         }
 
         Poll::Pending
@@ -257,27 +263,27 @@ impl HalfRelay {
     }
 
     fn adapt_after_read(&mut self, bytes_read: usize) {
-        let now = Instant::now();
         let slab_size = self.class.bytes();
 
-        if self.class > self.config.initial_class
-            && now.duration_since(self.last_activity) >= self.config.idle_shrink_after
-        {
-            self.class = self.config.initial_class;
-            self.saturated_streak = 0;
-        } else if bytes_read >= (slab_size * 7) / 8 {
-            self.saturated_streak = self.saturated_streak.saturating_add(1);
-            if self.saturated_streak >= self.config.scale_up_streak
-                && self.class < self.config.max_class
-            {
-                self.class = self.class.scale_up(self.config.max_class);
-                self.saturated_streak = 0;
+        if bytes_read >= (slab_size * 7) / 8 {
+            if self.class < self.config.max_class {
+                self.saturated_streak = self.saturated_streak.saturating_add(1);
+                if self.saturated_streak >= self.config.scale_up_streak {
+                    self.class = self.class.scale_up(self.config.max_class);
+                    self.saturated_streak = 0;
+                }
             }
-        } else {
-            self.saturated_streak = 0;
+            return;
         }
 
-        self.last_activity = now;
+        self.saturated_streak = 0;
+        if self.class > self.config.initial_class {
+            let now = Instant::now();
+            if now.duration_since(self.last_activity) >= self.config.idle_shrink_after {
+                self.class = self.config.initial_class;
+            }
+            self.last_activity = now;
+        }
     }
 
     fn maybe_resize_slab(&mut self) {
