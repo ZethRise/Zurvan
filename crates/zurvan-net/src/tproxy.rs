@@ -66,7 +66,7 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
     if cfg.enable_udp {
         let _ = writeln!(
             out,
-            "    ip daddr != 127.0.0.0/8 udp dport 53 tproxy to :{} meta mark set {:#x} accept",
+            "    ip daddr != 127.0.0.0/8 udp dport 53 tproxy ip to :{} meta mark set {:#x} accept",
             cfg.tproxy_port, cfg.tproxy_fwmark
         );
     }
