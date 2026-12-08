@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.0-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.0"></a>
+  <a href="#cross-platform-support"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android-2d3436?style=for-the-badge" alt="Supported Platforms: Linux, Windows, macOS, Android"></a>
   <a href="https://github.com/ZethRise/Zurvan/releases"><img src="https://img.shields.io/github/downloads/ZethRise/Zurvan/total?style=for-the-badge&color=00b894" alt="Downloads"></a>
   <a href="https://github.com/ZethRise/Zurvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Zurvan?style=for-the-badge&color=0984e3" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-6c5ce7?style=for-the-badge" alt="MPL-2.0 License"></a>
