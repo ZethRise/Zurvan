@@ -63,6 +63,13 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
         "    type filter hook prerouting priority mangle; policy accept;"
     );
     let _ = writeln!(out, "    meta mark {:#x} return", cfg.bypass_fwmark);
+    if cfg.enable_udp {
+        let _ = writeln!(
+            out,
+            "    ip daddr != 127.0.0.0/8 udp dport 53 tproxy to :{} meta mark set {:#x} accept",
+            cfg.tproxy_port, cfg.tproxy_fwmark
+        );
+    }
     let _ = writeln!(out, "    ip daddr @bypass_v4 return");
     if cfg.enable_tcp {
         let _ = writeln!(
@@ -85,6 +92,13 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
         "    type route hook output priority mangle; policy accept;"
     );
     let _ = writeln!(out, "    meta mark {:#x} return", cfg.bypass_fwmark);
+    if cfg.enable_udp {
+        let _ = writeln!(
+            out,
+            "    ip daddr != 127.0.0.0/8 udp dport 53 meta mark set {:#x} accept",
+            cfg.tproxy_fwmark
+        );
+    }
     let _ = writeln!(out, "    ip daddr @bypass_v4 return");
     if cfg.enable_tcp {
         let _ = writeln!(

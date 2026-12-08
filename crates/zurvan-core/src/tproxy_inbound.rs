@@ -97,7 +97,9 @@ impl PacketConn for TproxyUdpPacketConn {
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
         Box::pin(async move {
             let mut rx = self.rx.lock().await;
-            let Some(pkt) = rx.recv().await else {
+            let Ok(Some(pkt)) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv()).await
+            else {
                 return Err(ZurvanError::Closed("TPROXY UDP session closed"));
             };
             let n = pkt.len().min(buf.len());

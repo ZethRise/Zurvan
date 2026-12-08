@@ -97,7 +97,10 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     }
 
     let (before_frag, frag) = match rest.split_once('#') {
-        Some((a, b)) => (a, Some(percent_decode(b))),
+        Some((a, b)) => (
+            a,
+            Some(percent_decode(b).replace(['\r', '\n'], "").trim().to_owned()),
+        ),
         None => (rest, None),
     };
     let (authority_part, query_str) = match before_frag.split_once('?') {
@@ -829,7 +832,10 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
         .or_else(|| trimmed.strip_prefix("DNST://"))
         .ok_or_else(|| uri_err("expected dnst:// scheme"))?;
     let (before_frag, frag) = match rest.split_once('#') {
-        Some((a, b)) => (a, Some(percent_decode(b))),
+        Some((a, b)) => (
+            a,
+            Some(percent_decode(b).replace(['\r', '\n'], "").trim().to_owned()),
+        ),
         None => (rest, None),
     };
     let (path_part, query_str) = match before_frag.split_once('?') {

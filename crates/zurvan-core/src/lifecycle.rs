@@ -2192,12 +2192,14 @@ fn build_dns_engine_from_config(
     fakeip: Option<Arc<FakeIpPool>>,
     outbounds: &Arc<OutboundManager>,
 ) -> Option<Arc<DnsEngine>> {
-    let has_tun = cfg
-        .inbounds
-        .iter()
-        .any(|ib| matches!(ib.settings, InboundSettings::Tun { .. }));
+    let has_transparent = cfg.inbounds.iter().any(|ib| {
+        matches!(
+            ib.settings,
+            InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
+        )
+    });
     let Some(dns_cfg) = cfg.dns.as_ref().filter(|d| !d.servers.is_empty()) else {
-        if !has_tun {
+        if !has_transparent {
             return None;
         }
         let mut builder = DnsEngineBuilder::new();
