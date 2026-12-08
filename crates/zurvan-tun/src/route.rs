@@ -105,6 +105,20 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                 rollback_cmd: format!("{ip_cmd} rule del to {subnet} lookup main pref 8400"),
             });
         }
+        actions.push(RouteAction {
+            apply_cmd: format!(
+                "ip -6 rule add not fwmark {:#x} table {} pref 8500",
+                cfg.bypass_fwmark, cfg.route_table
+            ),
+            rollback_cmd: format!(
+                "ip -6 rule del not fwmark {:#x} table {} pref 8500",
+                cfg.bypass_fwmark, cfg.route_table
+            ),
+        });
+        actions.push(RouteAction {
+            apply_cmd: "ip -6 rule add to fe80::/10 lookup main pref 8400".to_owned(),
+            rollback_cmd: "ip -6 rule del to fe80::/10 lookup main pref 8400".to_owned(),
+        });
         if cfg.strict_route {
             actions.push(RouteAction {
                 apply_cmd: format!(
@@ -114,6 +128,17 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                 rollback_cmd: format!(
                     "ip -6 route del default dev {} table {}",
                     cfg.interface, cfg.route_table
+                ),
+            });
+        } else {
+            actions.push(RouteAction {
+                apply_cmd: format!(
+                    "ip -6 route replace prohibit default table {}",
+                    cfg.route_table
+                ),
+                rollback_cmd: format!(
+                    "ip -6 route del prohibit default table {}",
+                    cfg.route_table
                 ),
             });
         }

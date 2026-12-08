@@ -69,6 +69,8 @@ fn tproxy_guard_generates_output_chain_and_tears_down_on_drop() {
     let nft = generate_nftables_ruleset(&cfg);
     assert!(nft.contains("chain prerouting"));
     assert!(nft.contains("chain output"));
+    assert!(nft.contains("chain output_v6_guard"));
+    assert!(nft.contains("set bypass_v6"));
     assert!(nft.contains("tproxy ip to :12345"));
     assert!(nft.contains("meta mark 0xff return"));
 

@@ -57,6 +57,14 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
         let _ = writeln!(out, "    elements = {{ {joined} }}");
     }
     let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  set bypass_v6 {{");
+    let _ = writeln!(out, "    type ipv6_addr");
+    let _ = writeln!(out, "    flags interval");
+    let _ = writeln!(
+        out,
+        "    elements = {{ ::1/128, fc00::/7, fe80::/10, ff00::/8 }}"
+    );
+    let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "  chain prerouting {{");
     let _ = writeln!(
         out,
@@ -114,6 +122,18 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
             cfg.tproxy_fwmark
         );
     }
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  chain output_v6_guard {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook output priority filter; policy accept;"
+    );
+    let _ = writeln!(out, "    meta mark {:#x} return", cfg.bypass_fwmark);
+    let _ = writeln!(out, "    ip6 daddr @bypass_v6 return");
+    let _ = writeln!(
+        out,
+        "    meta nfproto ipv6 reject with icmpx type admin-prohibited"
+    );
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}");
     out
