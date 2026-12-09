@@ -464,7 +464,10 @@ pub async fn recv_tproxy_udp(
             msg.msg_iov = &raw mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-            msg.msg_controllen = cmsg_buf.len();
+            #[allow(clippy::useless_conversion)]
+            {
+                msg.msg_controllen = cmsg_buf.len().try_into().unwrap_or(0);
+            }
 
             let n = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
             if n < 0 {
