@@ -1,144 +1,89 @@
-name: Release
+name: Release Zurvan
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      prerelease:
+        description: "Mark draft release as prerelease"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
-  build-linux:
+  build:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            profile: full
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            profile: lite
-    runs-on: ${{ matrix.os }}
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build zurvan (${{ matrix.profile }})
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build zurvan release binary
+        run: cargo build --release -p zurvan-cli
+
+      - name: Package release archive
         run: |
-          if [ "${{ matrix.profile }}" = "lite" ]; then
-            cargo build --profile embedded -p zurvan-cli --no-default-features --features lite
-            cp target/embedded/zurvan "zurvan-lite-${{ matrix.target }}"
-            sha256sum "zurvan-lite-${{ matrix.target }}" > "zurvan-lite-${{ matrix.target }}.sha256"
-          else
-            cargo build --release -p zurvan-cli
-            cp target/release/zurvan "zurvan-${{ matrix.target }}"
-            sha256sum "zurvan-${{ matrix.target }}" > "zurvan-${{ matrix.target }}.sha256"
-          fi
-      - name: Upload Release Assets
+          STAGE="zurvan-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE"
+          cp target/release/zurvan "$STAGE/zurvan"
+          chmod +x "$STAGE/zurvan"
+          tar -czf "${STAGE}.tar.gz" -C "$STAGE" .
+          sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zurvan-linux-${{ matrix.arch }}
+          path: |
+            zurvan-linux-${{ matrix.arch }}.tar.gz
+            zurvan-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  draft-release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag }}
+          name: Zurvan ${{ inputs.tag }}
+          draft: true
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
           files: |
-            zurvan-*
-
-  build-windows:
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            arch_name: x86_64
-            wintun_arch: amd64
-          - target: aarch64-pc-windows-msvc
-            arch_name: aarch64
-            wintun_arch: arm64
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build zurvan.exe (${{ matrix.target }})
-        run: cargo build --release -p zurvan-cli --target ${{ matrix.target }}
-      - name: Download official signed wintun.dll & create release archive
-        shell: pwsh
-        run: |
-          $wintunZip = "wintun-0.14.1.zip"
-          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip
-          Expand-Archive -Path $wintunZip -DestinationPath "wintun-dist" -Force
-
-          $stage = "zurvan-windows-${{ matrix.arch_name }}"
-          New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/zurvan.exe" "$stage/zurvan.exe"
-          Copy-Item "wintun-dist/wintun/bin/${{ matrix.wintun_arch }}/wintun.dll" "$stage/wintun.dll"
-          Copy-Item "packaging/install-windows-service.ps1" "$stage/install-windows-service.ps1"
-          Copy-Item "LICENSE" "$stage/LICENSE"
-
-          $archive = "$stage.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
-          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
-      - name: Upload Windows Release Assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            zurvan-windows-*.zip
-            zurvan-windows-*.zip.sha256
-
-  build-macos:
-    strategy:
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch_name: aarch64
-          - target: x86_64-apple-darwin
-            arch_name: x86_64
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build zurvan (${{ matrix.target }})
-        run: cargo build --release -p zurvan-cli --target ${{ matrix.target }}
-      - name: Package macOS release tarball
-        run: |
-          stage="zurvan-macos-${{ matrix.arch_name }}"
-          mkdir -p "$stage"
-          cp "target/${{ matrix.target }}/release/zurvan" "$stage/zurvan"
-          cp packaging/com.zurvan.proxy.plist "$stage/com.zurvan.proxy.plist"
-          cp packaging/install-macos-service.sh "$stage/install-macos-service.sh"
-          chmod +x "$stage/zurvan" "$stage/install-macos-service.sh"
-          cp LICENSE "$stage/LICENSE"
-          tar -czf "${stage}.tar.gz" -C "$stage" .
-          shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
-      - name: Upload macOS Release Assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            zurvan-macos-*.tar.gz
-            zurvan-macos-*.tar.gz.sha256
-
-  build-android:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android, x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-ndk & build Android SDK (arm64-v8a + x86_64)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-          ANDROID_ABIS: "arm64-v8a x86_64"
-        run: |
-          cargo install cargo-ndk --locked
-          ./packaging/android/build-android.sh
-          tar -czf zurvan-android-sdk.tar.gz -C dist/android .
-          sha256sum zurvan-android-sdk.tar.gz > zurvan-android-sdk.tar.gz.sha256
-      - name: Upload Android SDK Release Assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            zurvan-android-sdk.tar.gz
-            zurvan-android-sdk.tar.gz.sha256
+            dist/zurvan-linux-amd64.tar.gz
+            dist/zurvan-linux-arm64.tar.gz
+            dist/SHA256SUMS.txt
