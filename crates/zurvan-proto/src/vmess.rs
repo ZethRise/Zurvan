@@ -21,8 +21,9 @@ use zurvan_tls::{
     parse_short_id_hex,
 };
 use zurvan_transport::{
-    AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream,
-    XhttpH2Stream, default_tcp_fragment, httpupgrade_connect,
+    AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig,
+    TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream,
+    default_tcp_fragment, httpupgrade_connect,
 };
 
 use crate::vless::{VlessSecurity, VlessTransport};
@@ -209,6 +210,13 @@ impl VmessOutbound {
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+            }
+            VlessTransport::TcpHttp { path, host } => {
+                let cfg = TcpHttpHeaderConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                };
+                Box::new(TcpHttpHeaderStream::new(secured, &cfg))
             }
             VlessTransport::HttpUpgrade { path, host } => {
                 let hu_cfg = HttpUpgradeConfig {

@@ -334,8 +334,9 @@ impl TrojanOutbound {
     ) -> Result<zurvan_common::BoxedStream> {
         use crate::vless::{VlessSecurity, VlessTransport};
         use zurvan_transport::{
-            AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig, WsConfig,
-            WsStream, XhttpH2Stream, default_tcp_fragment, httpupgrade_connect,
+            AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig,
+            TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream,
+            default_tcp_fragment, httpupgrade_connect,
         };
 
         let tcp = crate::dial_tcp_or_detour(
@@ -384,6 +385,13 @@ impl TrojanOutbound {
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
             }
+            VlessTransport::TcpHttp { path, host } => {
+                let cfg = TcpHttpHeaderConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                };
+                Box::new(TcpHttpHeaderStream::new(secured, &cfg))
+            }
             VlessTransport::HttpUpgrade { path, host } => {
                 let hu_cfg = HttpUpgradeConfig {
                     host: host.clone().unwrap_or_else(|| self.config.server.clone()),
@@ -419,8 +427,8 @@ impl TrojanOutbound {
     ) -> Result<zurvan_common::BoxedPacketConn> {
         use crate::vless::{VlessSecurity, VlessTransport};
         use zurvan_transport::{
-            AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream,
-            XhttpH2Stream, httpupgrade_connect,
+            AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
+            TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, httpupgrade_connect,
         };
 
         let base_io = crate::dial_tcp_or_detour(
@@ -462,6 +470,13 @@ impl TrojanOutbound {
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+            }
+            VlessTransport::TcpHttp { path, host } => {
+                let cfg = TcpHttpHeaderConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                };
+                Box::new(TcpHttpHeaderStream::new(secured, &cfg))
             }
             VlessTransport::HttpUpgrade { path, host } => {
                 let hu_cfg = HttpUpgradeConfig {

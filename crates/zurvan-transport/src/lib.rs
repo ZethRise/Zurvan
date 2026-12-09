@@ -2,6 +2,7 @@
 
 pub mod dns_tunnel;
 pub mod grpc;
+pub mod http_header;
 pub mod httpupgrade;
 pub mod mask;
 pub mod mux;
@@ -12,6 +13,7 @@ pub mod xhttp;
 pub use grpc::{
     GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame, encode_grpc_gun_frame_gzip,
 };
+pub use http_header::{TcpHttpHeaderConfig, TcpHttpHeaderStream};
 pub use httpupgrade::{
     HttpUpgradeConfig, HttpUpgradeStream, httpupgrade_accept, httpupgrade_connect,
 };

@@ -388,6 +388,8 @@ fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
 
     let dns_ok = std::process::Command::new("resolvectl")
         .args(["dns", &cfg.interface, &dns_ip])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if !dns_ok {
@@ -395,12 +397,18 @@ fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
     }
     let _ = std::process::Command::new("resolvectl")
         .args(["domain", &cfg.interface, "~."])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     let _ = std::process::Command::new("resolvectl")
         .args(["default-route", &cfg.interface, "true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     let _ = std::process::Command::new("resolvectl")
         .arg("flush-caches")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     debug!(interface = %cfg.interface, dns = %dns_ip, "configured Linux systemd-resolved DNS on TUN interface");
     Some(cfg.interface.clone())
@@ -410,9 +418,13 @@ fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
 fn rollback_linux_tun_dns(interface: &str) {
     let _ = std::process::Command::new("resolvectl")
         .args(["revert", interface])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     let _ = std::process::Command::new("resolvectl")
         .arg("flush-caches")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
 }
 

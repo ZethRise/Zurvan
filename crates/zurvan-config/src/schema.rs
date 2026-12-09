@@ -698,9 +698,17 @@ pub enum TransportConfig {
         #[serde(default)]
         path: Option<String>,
         #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
         early_data_header: Option<String>,
         #[serde(default)]
         max_early_data: Option<usize>,
+    },
+    TcpHttp {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
     },
     HttpUpgrade {
         #[serde(default)]

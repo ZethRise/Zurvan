@@ -149,13 +149,14 @@ impl Inbound for TunInbound {
 
                 let res = run_tun_device_loop(
                     &self.tag,
-                    device,
+                    Arc::clone(&device),
                     self.stack_cfg,
                     Arc::clone(&self.handler),
                     cancel,
                 )
                 .await;
                 drop(route_guard);
+                drop(device);
                 res
             }
             #[cfg(target_os = "windows")]
@@ -193,15 +194,17 @@ impl Inbound for TunInbound {
                     None
                 };
 
+                let device = Arc::new(device);
                 let res = run_tun_device_loop(
                     &self.tag,
-                    Arc::new(device),
+                    Arc::clone(&device),
                     self.stack_cfg,
                     Arc::clone(&self.handler),
                     cancel,
                 )
                 .await;
                 drop(route_guard);
+                drop(device);
                 res
             }
             #[cfg(target_os = "macos")]
@@ -234,15 +237,17 @@ impl Inbound for TunInbound {
                     None
                 };
 
+                let device = Arc::new(device);
                 let res = run_tun_device_loop(
                     &self.tag,
-                    Arc::new(device),
+                    Arc::clone(&device),
                     self.stack_cfg,
                     Arc::clone(&self.handler),
                     cancel,
                 )
                 .await;
                 drop(route_guard);
+                drop(device);
                 res
             }
             #[cfg(target_os = "android")]

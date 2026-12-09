@@ -856,9 +856,44 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
                     .and_then(|v| v.get("path"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                host: w
+                    .and_then(|v| {
+                        v.get("host").or_else(|| {
+                            v.get("headers")
+                                .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+                        })
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 early_data_header: None,
                 max_early_data: None,
             })
+        }
+        Some("tcp" | "raw") => {
+            let hdr = s.get("tcpSettings").and_then(|t| t.get("header"));
+            let is_http = hdr
+                .and_then(|h| h.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("http"));
+            if !is_http {
+                return None;
+            }
+            let req = hdr.and_then(|h| h.get("request"));
+            let path = req
+                .and_then(|r| r.get("path"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let host = req
+                .and_then(|r| r.get("headers"))
+                .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                })
+                .map(str::to_owned);
+            Some(TransportConfig::TcpHttp { path, host })
         }
         Some("grpc") => {
             let g = s.get("grpcSettings");

@@ -822,7 +822,7 @@ fn spawn_live_inbound(
                 Some(TransportConfig::Grpc { service_name }) => ServerTransport::Grpc {
                     service_name: service_name.clone().unwrap_or_default(),
                 },
-                None => ServerTransport::Raw,
+                Some(TransportConfig::TcpHttp { .. }) | None => ServerTransport::Raw,
             };
             Arc::new(VmessInbound::new(
                 tag.clone(),
@@ -1268,9 +1268,13 @@ pub fn build_outbounds_with_observatory(
                     _ => VlessSecurity::None,
                 };
                 let tr = match transport {
-                    Some(TransportConfig::Ws { path, .. }) => VlessTransport::Ws {
+                    Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
-                        host: None,
+                        host: host.clone(),
+                    },
+                    Some(TransportConfig::TcpHttp { path, host }) => VlessTransport::TcpHttp {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: host.clone(),
                     },
                     Some(TransportConfig::HttpUpgrade { path, host }) => {
                         VlessTransport::HttpUpgrade {
@@ -1331,9 +1335,13 @@ pub fn build_outbounds_with_observatory(
                     _ => VlessSecurity::None,
                 };
                 let tr = match transport {
-                    Some(TransportConfig::Ws { path, .. }) => VlessTransport::Ws {
+                    Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
-                        host: None,
+                        host: host.clone(),
+                    },
+                    Some(TransportConfig::TcpHttp { path, host }) => VlessTransport::TcpHttp {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: host.clone(),
                     },
                     Some(TransportConfig::HttpUpgrade { path, host }) => {
                         VlessTransport::HttpUpgrade {
@@ -1506,9 +1514,13 @@ pub fn build_outbounds_with_observatory(
                     },
                 };
                 let tr = match transport {
-                    Some(TransportConfig::Ws { path, .. }) => VlessTransport::Ws {
+                    Some(TransportConfig::Ws { path, host, .. }) => VlessTransport::Ws {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
-                        host: None,
+                        host: host.clone(),
+                    },
+                    Some(TransportConfig::TcpHttp { path, host }) => VlessTransport::TcpHttp {
+                        path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                        host: host.clone(),
                     },
                     Some(TransportConfig::HttpUpgrade { path, host }) => {
                         VlessTransport::HttpUpgrade {

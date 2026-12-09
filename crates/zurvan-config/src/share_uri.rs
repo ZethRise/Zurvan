@@ -172,6 +172,7 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
             }),
             Some("ws") => Some(TransportConfig::Ws {
                 path: params.get("path").cloned(),
+                host: params.get("host").cloned(),
                 early_data_header: params.get("edh").cloned(),
                 max_early_data: params.get("ed").and_then(|v| v.parse().ok()),
             }),
@@ -185,6 +186,20 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                     .or_else(|| params.get("servicename"))
                     .cloned(),
             }),
+            Some("http") => Some(TransportConfig::TcpHttp {
+                path: params.get("path").cloned(),
+                host: params.get("host").cloned(),
+            }),
+            Some("tcp" | "raw") | None
+                if params
+                    .get("headertype")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("http")) =>
+            {
+                Some(TransportConfig::TcpHttp {
+                    path: params.get("path").cloned(),
+                    host: params.get("host").cloned(),
+                })
+            }
             _ => None,
         }
     };
@@ -490,9 +505,14 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let header_type = v
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("none");
     let transport = match net {
         "ws" => Some(TransportConfig::Ws {
             path,
+            host,
             early_data_header: None,
             max_early_data: None,
         }),
@@ -503,6 +523,10 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
             host,
             mode: None,
         }),
+        "http" => Some(TransportConfig::TcpHttp { path, host }),
+        "tcp" | "raw" if header_type.eq_ignore_ascii_case("http") => {
+            Some(TransportConfig::TcpHttp { path, host })
+        }
         _ => None,
     };
 

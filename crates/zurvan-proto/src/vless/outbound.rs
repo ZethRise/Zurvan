@@ -17,8 +17,8 @@ use zurvan_tls::{
     UtlsClientOptions, parse_short_id_hex,
 };
 use zurvan_transport::{
-    AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, XhttpH2Stream,
-    httpupgrade_connect,
+    AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
+    TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, httpupgrade_connect,
 };
 
 use crate::vless::codec::{
@@ -45,6 +45,10 @@ pub enum VlessSecurity {
 pub enum VlessTransport {
     Raw,
     Ws {
+        path: String,
+        host: Option<String>,
+    },
+    TcpHttp {
         path: String,
         host: Option<String>,
     },
@@ -102,11 +106,11 @@ impl VlessOutbound {
             VlessSecurity::None => {}
             VlessSecurity::Tls { alpn, .. } => {
                 let opts = match &config.transport {
-                    VlessTransport::Ws { .. } | VlessTransport::HttpUpgrade { .. } => {
-                        UtlsClientOptions {
-                            alpn: vec![b"http/1.1".to_vec()],
-                        }
-                    }
+                    VlessTransport::Ws { .. }
+                    | VlessTransport::TcpHttp { .. }
+                    | VlessTransport::HttpUpgrade { .. } => UtlsClientOptions {
+                        alpn: vec![b"http/1.1".to_vec()],
+                    },
                     VlessTransport::Grpc { .. } | VlessTransport::Xhttp { .. } => {
                         let tcp_alpn: Vec<Vec<u8>> = alpn
                             .iter()
@@ -251,6 +255,13 @@ impl VlessOutbound {
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+            }
+            VlessTransport::TcpHttp { path, host } => {
+                let cfg = TcpHttpHeaderConfig {
+                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                    path: path.clone(),
+                };
+                Box::new(TcpHttpHeaderStream::new(secured, &cfg))
             }
             VlessTransport::HttpUpgrade { path, host } => {
                 let hu_cfg = HttpUpgradeConfig {
