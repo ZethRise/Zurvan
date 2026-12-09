@@ -71,7 +71,10 @@ impl LinuxTunDevice {
                 _pad: [0; 22],
             };
             for (dst, &byte) in ifr.ifr_name.iter_mut().zip(cfg.name.as_bytes()) {
-                *dst = byte.cast_signed();
+                #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+                {
+                    *dst = byte as libc::c_char;
+                }
             }
 
             let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) };
@@ -83,7 +86,12 @@ impl LinuxTunDevice {
                 .ifr_name
                 .iter()
                 .take_while(|&&c| c != 0)
-                .map(|&c| c.cast_unsigned())
+                .map(|&c| {
+                    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+                    {
+                        c as u8
+                    }
+                })
                 .collect();
             let actual_name = String::from_utf8(name_bytes).unwrap_or_else(|_| cfg.name.clone());
             (fd, actual_name)
