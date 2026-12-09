@@ -378,12 +378,6 @@ fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
             IpAddr::V4(v4) => Some(v4.to_string()),
             IpAddr::V6(_) => None,
         })
-        .or_else(|| {
-            cfg.inet4_address.map(|net| {
-                let peer = u32::from(net.addr()) ^ 3;
-                std::net::Ipv4Addr::from(peer).to_string()
-            })
-        })
         .unwrap_or_else(|| "1.1.1.1".to_owned());
 
     let dns_ok = std::process::Command::new("resolvectl")
@@ -748,11 +742,11 @@ mod windows_route {
         let dns_servers: Vec<IpAddr> = if cfg.dns_servers.is_empty() {
             let mut defaults = Vec::new();
             if cfg.inet4_address.is_some() {
-                defaults.push(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)));
+                defaults.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
             }
             if cfg.inet6_address.is_some() {
                 defaults.push(IpAddr::V6(Ipv6Addr::new(
-                    0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2,
+                    0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
                 )));
             }
             defaults

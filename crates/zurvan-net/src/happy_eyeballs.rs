@@ -286,7 +286,8 @@ impl Dialer for HappyEyeballsDialer {
     fn dial_tcp<'a>(&'a self, addr: &'a Address) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
             let stream = self.connect_tcp(addr).await?;
-            if let Some(dm) = crate::default_dial_mode()
+            if addr.port != 53
+                && let Some(dm) = crate::default_dial_mode()
                 && !dm.is_empty()
             {
                 return Ok(Box::new(crate::DialModeStream::new(stream, &dm)) as BoxedStream);

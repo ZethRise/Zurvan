@@ -125,7 +125,11 @@ impl TcpDialer {
         if let Some(ka) = self.options.keepalive {
             apply_keepalive(&socket, ka)?;
         }
-        if let Some(mark) = self.options.fwmark {
+        if let Some(mark) = self.options.fwmark.or_else(|| {
+            (!target.ip().is_loopback())
+                .then(default_outbound_fwmark)
+                .flatten()
+        }) {
             platform::set_fwmark(&socket, mark)?;
         }
         if let Some(iface) = &self.options.bind_interface {
@@ -246,7 +250,11 @@ impl UdpSocketFactory {
         if let Some(snd) = self.options.send_buffer_size {
             socket.set_send_buffer_size(snd)?;
         }
-        if let Some(mark) = self.options.fwmark {
+        if let Some(mark) = self.options.fwmark.or_else(|| {
+            (!addr.ip().is_loopback())
+                .then(default_outbound_fwmark)
+                .flatten()
+        }) {
             platform::set_fwmark(&socket, mark)?;
         }
         if let Some(iface) = &self.options.bind_interface {

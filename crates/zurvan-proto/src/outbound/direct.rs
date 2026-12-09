@@ -155,7 +155,7 @@ impl Outbound for DirectOutbound {
             let target = meta.effective_destination(true);
             let stream = self.dialer.dial_tcp(&target).await?;
             let fm = zurvan_transport::default_tcp_finalmask();
-            if !fm.is_empty() {
+            if target.port != 53 && !fm.is_empty() {
                 return Ok(zurvan_transport::wrap_tcp_finalmask(stream, &fm));
             }
             Ok(stream)
