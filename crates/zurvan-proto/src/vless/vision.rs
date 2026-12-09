@@ -6,6 +6,7 @@ use rand::Rng as _;
 use rand::RngCore as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
+use zurvan_tls::TlsDirectBypass;
 
 pub const FLOW_XTLS_RPRX_VISION: &str = "xtls-rprx-vision";
 
@@ -62,9 +63,28 @@ pub enum InnerTlsState {
 }
 
 pub fn inspect_inner_tls(buf: &[u8]) -> InnerTlsState {
-    if buf.len() >= 3 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03 {
+    let is_app_data = (buf.len() >= 3 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03)
+        || (buf.len() >= 9
+            && buf[0] == 0x14
+            && buf[1] == 0x03
+            && buf[2] == 0x03
+            && buf[3] == 0x00
+            && buf[4] == 0x01
+            && buf[5] == 0x01
+            && buf[6] == 0x17
+            && buf[7] == 0x03
+            && buf[8] == 0x03);
+    if is_app_data {
         InnerTlsState::ApplicationData
-    } else if buf.len() >= 6 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04 {
+    } else if (buf.len() >= 6 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04)
+        || (buf.len() == 6
+            && buf[0] == 0x14
+            && buf[1] == 0x03
+            && buf[2] == 0x03
+            && buf[3] == 0x00
+            && buf[4] == 0x01
+            && buf[5] == 0x01)
+    {
         InnerTlsState::Handshake
     } else {
         InnerTlsState::Unknown
@@ -75,8 +95,10 @@ pub fn inspect_inner_tls(buf: &[u8]) -> InnerTlsState {
 pub struct VisionStream<S> {
     inner: S,
     uuid: [u8; 16],
+    tls_bypass: Option<TlsDirectBypass>,
 
     tx_direct: bool,
+    tx_pending_tls_direct: bool,
     tx_uuid_sent: bool,
     tx_blocks_padded: u8,
     tx_buf: Vec<u8>,
@@ -98,7 +120,9 @@ impl<S> VisionStream<S> {
         Self {
             inner,
             uuid,
+            tls_bypass: None,
             tx_direct: false,
+            tx_pending_tls_direct: false,
             tx_uuid_sent: false,
             tx_blocks_padded: 0,
             tx_buf: Vec::new(),
@@ -115,12 +139,19 @@ impl<S> VisionStream<S> {
         }
     }
 
+    #[must_use]
+    pub fn with_tls_bypass(mut self, bypass: TlsDirectBypass) -> Self {
+        self.tls_bypass = Some(bypass);
+        self
+    }
+
     pub const fn is_direct_mode(&self) -> bool {
         self.tx_direct && self.rx_direct
     }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
+    #[allow(clippy::too_many_lines)]
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -167,14 +198,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                 }
             }
 
-            if let Some(cmd) = this.rx_pending_cmd.take()
-                && matches!(
-                    cmd,
-                    VisionCommand::PaddingEnd | VisionCommand::PaddingDirect
-                )
-            {
-                this.rx_direct = true;
-                continue;
+            if let Some(cmd) = this.rx_pending_cmd.take() {
+                match cmd {
+                    VisionCommand::PaddingContinue => {}
+                    VisionCommand::PaddingEnd => {
+                        this.rx_direct = true;
+                        continue;
+                    }
+                    VisionCommand::PaddingDirect => {
+                        this.rx_direct = true;
+                        if let Some(bypass) = &this.tls_bypass {
+                            bypass.enable_rx_direct();
+                        }
+                        continue;
+                    }
+                }
             }
 
             if !this.rx_uuid_checked {
@@ -252,6 +290,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         }
         this.tx_buf.clear();
         this.tx_pos = 0;
+        if this.tx_pending_tls_direct {
+            this.tx_pending_tls_direct = false;
+            if let Some(bypass) = &this.tls_bypass {
+                bypass.enable_tx_direct();
+            }
+        }
 
         if this.tx_direct {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
@@ -268,6 +312,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         let cmd = match tls_state {
             InnerTlsState::ApplicationData => {
                 this.tx_direct = true;
+                this.tx_pending_tls_direct = true;
                 VisionCommand::PaddingDirect
             }
             InnerTlsState::Handshake if this.tx_blocks_padded < 6 => VisionCommand::PaddingContinue,
@@ -315,6 +360,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if this.tx_pos == this.tx_buf.len() {
             this.tx_buf.clear();
             this.tx_pos = 0;
+            if this.tx_pending_tls_direct {
+                this.tx_pending_tls_direct = false;
+                if let Some(bypass) = &this.tls_bypass {
+                    bypass.enable_tx_direct();
+                }
+            }
         }
         Poll::Ready(Ok(chunk_len))
     }
@@ -336,6 +387,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         }
         this.tx_buf.clear();
         this.tx_pos = 0;
+        if this.tx_pending_tls_direct {
+            this.tx_pending_tls_direct = false;
+            if let Some(bypass) = &this.tls_bypass {
+                bypass.enable_tx_direct();
+            }
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -38,6 +39,30 @@ const GREASE_TABLE: [u16; 16] = [
     0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a, 0x8a8a, 0x9a9a, 0xaaaa, 0xbaba,
     0xcaca, 0xdada, 0xeaea, 0xfafa,
 ];
+
+#[derive(Debug, Clone, Default)]
+pub struct TlsDirectBypass {
+    rx_direct: Arc<AtomicBool>,
+    tx_direct: Arc<AtomicBool>,
+}
+
+impl TlsDirectBypass {
+    pub fn enable_rx_direct(&self) {
+        self.rx_direct.store(true, Ordering::Release);
+    }
+
+    pub fn enable_tx_direct(&self) {
+        self.tx_direct.store(true, Ordering::Release);
+    }
+
+    pub fn is_rx_direct(&self) -> bool {
+        self.rx_direct.load(Ordering::Acquire)
+    }
+
+    pub fn is_tx_direct(&self) -> bool {
+        self.tx_direct.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct UtlsClientOptions {
@@ -341,6 +366,7 @@ impl UtlsClient {
             plain_read_buf: BytesMut::new(),
             wire_write_buf: BytesMut::new(),
             pending_write_plain: 0,
+            direct_bypass: TlsDirectBypass::default(),
         })
     }
 }
@@ -375,9 +401,14 @@ pub struct UtlsClientStream<S> {
     plain_read_buf: BytesMut,
     wire_write_buf: BytesMut,
     pending_write_plain: usize,
+    direct_bypass: TlsDirectBypass,
 }
 
 impl<S> UtlsClientStream<S> {
+    pub fn direct_bypass(&self) -> TlsDirectBypass {
+        self.direct_bypass.clone()
+    }
+
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
     }
@@ -405,6 +436,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for UtlsClientStream<S> {
                 let chunk = this.plain_read_buf.split_to(take);
                 buf.put_slice(&chunk);
                 return Poll::Ready(Ok(()));
+            }
+            if this.direct_bypass.is_rx_direct() {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
             }
 
             match &mut this.read_phase {
@@ -548,6 +582,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if this.wire_write_buf.is_empty() {
+            if this.direct_bypass.is_tx_direct() {
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
@@ -593,7 +630,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
     }
 }
 
-impl<S: ProxyStream> ProxyStream for UtlsClientStream<S> {}
+impl<S: ProxyStream> ProxyStream for UtlsClientStream<S> {
+    #[cfg(unix)]
+    fn splice_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        if self.direct_bypass.is_rx_direct()
+            && self.direct_bypass.is_tx_direct()
+            && self.plain_read_buf.is_empty()
+            && self.wire_write_buf.is_empty()
+        {
+            self.inner.splice_raw_fd()
+        } else {
+            None
+        }
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 fn build_chrome_client_hello(

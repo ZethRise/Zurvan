@@ -13,8 +13,8 @@ use zurvan_common::{
     SessionMeta, ZurvanError,
 };
 use zurvan_tls::{
-    BrowserProfile, RealityClient, RealityClientConfig, UtlsClient, UtlsClientOptions,
-    parse_short_id_hex,
+    BrowserProfile, RealityClient, RealityClientConfig, TlsDirectBypass, UtlsClient,
+    UtlsClientOptions, parse_short_id_hex,
 };
 use zurvan_transport::{
     AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, WsConfig, WsStream, XhttpH2Stream,
@@ -189,7 +189,15 @@ impl VlessOutbound {
         self
     }
 
-    async fn dial_transport_inner(&self) -> Result<(BoxedStream, Duration, Duration, Duration)> {
+    async fn dial_transport_inner(
+        &self,
+    ) -> Result<(
+        BoxedStream,
+        Option<TlsDirectBypass>,
+        Duration,
+        Duration,
+        Duration,
+    )> {
         let t0 = std::time::Instant::now();
         let tcp = crate::dial_tcp_or_detour(
             self.dialer.as_ref(),
@@ -206,8 +214,9 @@ impl VlessOutbound {
             tcp
         };
 
-        let secured: BoxedStream = match &self.config.security {
-            VlessSecurity::None => base_io,
+        let (secured, tls_bypass): (BoxedStream, Option<TlsDirectBypass>) = match &self.config.security
+        {
+            VlessSecurity::None => (base_io, None),
             VlessSecurity::Tls { server_name, .. } => {
                 let client = self
                     .utls_client
@@ -218,14 +227,17 @@ impl VlessOutbound {
                 } else {
                     server_name.as_str()
                 };
-                Box::new(client.connect(base_io, sni).await?)
+                let utls_stream = client.connect(base_io, sni).await?;
+                let bypass = utls_stream.direct_bypass();
+                (Box::new(utls_stream), Some(bypass))
             }
             VlessSecurity::Reality { .. } => {
                 let client = self
                     .reality_client
                     .as_ref()
                     .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
-                client.connect(base_io).await?
+                let (stream, bypass) = client.connect_with_bypass(base_io).await?;
+                (stream, Some(bypass))
             }
         };
         let t_tls = t0.elapsed();
@@ -265,11 +277,12 @@ impl VlessOutbound {
             transport_stream
         };
         let t_enc = t0.elapsed();
-        Ok((transport_stream, t_tcp, t_tls, t_enc))
+        Ok((transport_stream, tls_bypass, t_tcp, t_tls, t_enc))
     }
 
     async fn dial_tcp_inner(&self, meta: &SessionMeta) -> Result<BoxedStream> {
-        let (mut transport_stream, t_tcp, t_tls, t_enc) = self.dial_transport_inner().await?;
+        let (mut transport_stream, tls_bypass, t_tcp, t_tls, t_enc) =
+            self.dial_transport_inner().await?;
 
         let flow = self.config.flow.clone().unwrap_or_default();
         let req = VlessRequest {
@@ -292,7 +305,11 @@ impl VlessOutbound {
         if flow == "xtls-rprx-vision" {
             write_vless_request(&mut transport_stream, &req).await?;
             let vless_stream = VlessClientStream::new(transport_stream);
-            Ok(Box::new(VisionStream::new(vless_stream, self.config.uuid)))
+            let mut vision = VisionStream::new(vless_stream, self.config.uuid);
+            if let Some(bypass) = tls_bypass {
+                vision = vision.with_tls_bypass(bypass);
+            }
+            Ok(Box::new(vision))
         } else {
             let req_bytes = encode_vless_request(&req)?;
             Ok(Box::new(VlessClientStream::with_pending_header(
@@ -303,7 +320,7 @@ impl VlessOutbound {
     }
 
     async fn dial_udp_inner(&self, meta: &SessionMeta) -> Result<BoxedPacketConn> {
-        let (mut transport_stream, _, _, _) = self.dial_transport_inner().await?;
+        let (mut transport_stream, _, _, _, _) = self.dial_transport_inner().await?;
         let req = VlessRequest {
             uuid: self.config.uuid,
             addons: VlessAddons::default(),

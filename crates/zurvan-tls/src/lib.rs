@@ -20,7 +20,7 @@ pub use reality::{
     RealityClient, RealityClientConfig, RealityServer, RealityServerConfig, check_reality_target,
     derive_reality_auth_key, open_session_id, parse_short_id_hex, seal_session_id,
 };
-pub use utls::{UtlsClient, UtlsClientOptions, UtlsClientStream};
+pub use utls::{TlsDirectBypass, UtlsClient, UtlsClientOptions, UtlsClientStream};
 
 #[cfg(test)]
 mod tests {

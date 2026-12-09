@@ -23,7 +23,7 @@ use zurvan_route::sniff::tls::sniff_tls_single_record;
 
 use crate::core::{SniCertResolver, TlsClient, TlsClientOptions, TlsServer, TlsServerOptions};
 use crate::fingerprint::BrowserProfile;
-use crate::utls::{UtlsClient, UtlsClientOptions};
+use crate::utls::{TlsDirectBypass, UtlsClient, UtlsClientOptions};
 
 pub const REALITY_PROTO_VERSION: [u8; 3] = [1, 8, 24];
 
@@ -300,6 +300,14 @@ impl RealityClient {
     }
 
     pub async fn connect<S: ProxyStream>(&self, stream: S) -> Result<BoxedStream> {
+        let (tls_stream, _) = self.connect_with_bypass(stream).await?;
+        Ok(tls_stream)
+    }
+
+    pub async fn connect_with_bypass<S: ProxyStream>(
+        &self,
+        stream: S,
+    ) -> Result<(BoxedStream, TlsDirectBypass)> {
         let utls = UtlsClient::new(UtlsClientOptions::default());
         let fut = utls.connect_reality(
             stream,
@@ -313,7 +321,8 @@ impl RealityClient {
                 operation: "REALITY client handshake",
                 duration: self.config.handshake_timeout,
             })??;
-        Ok(Box::new(tls_stream) as BoxedStream)
+        let bypass = tls_stream.direct_bypass();
+        Ok((Box::new(tls_stream) as BoxedStream, bypass))
     }
 }
 
