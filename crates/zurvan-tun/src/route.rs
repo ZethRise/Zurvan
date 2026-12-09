@@ -218,6 +218,8 @@ pub struct RouteGuard {
     applied: Mutex<Vec<RouteAction>>,
     executor: RollbackExecutor,
     use_ip_batch: bool,
+    #[cfg(target_os = "linux")]
+    linux_dns_interface: Mutex<Option<String>>,
     #[cfg(windows)]
     windows_rollback: Mutex<Option<windows_route::WindowsRouteState>>,
     #[cfg(target_os = "macos")]
@@ -258,6 +260,8 @@ impl RouteGuard {
             applied: Mutex::new(applied),
             executor: rollback_exec,
             use_ip_batch: false,
+            #[cfg(target_os = "linux")]
+            linux_dns_interface: Mutex::new(None),
             #[cfg(windows)]
             windows_rollback: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -305,10 +309,14 @@ impl RouteGuard {
                     let _ = run_ip_batch(&rb_refs, true);
                     return Err(err);
                 }
+                #[cfg(target_os = "linux")]
+                let dns_iface = apply_linux_tun_dns(cfg);
                 return Ok(Self {
                     applied: Mutex::new(plan),
                     executor: rollback_exec,
                     use_ip_batch: true,
+                    #[cfg(target_os = "linux")]
+                    linux_dns_interface: Mutex::new(dns_iface),
                 });
             }
 
@@ -317,6 +325,12 @@ impl RouteGuard {
     }
 
     pub fn rollback_now(&self) {
+        #[cfg(target_os = "linux")]
+        if let Ok(mut slot) = self.linux_dns_interface.lock()
+            && let Some(iface) = slot.take()
+        {
+            rollback_linux_tun_dns(&iface);
+        }
         #[cfg(windows)]
         if let Ok(mut slot) = self.windows_rollback.lock()
             && let Some(state) = slot.take()
@@ -353,6 +367,53 @@ impl Drop for RouteGuard {
     fn drop(&mut self) {
         self.rollback_now();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
+    let dns_ip = cfg
+        .dns_servers
+        .iter()
+        .find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4.to_string()),
+            IpAddr::V6(_) => None,
+        })
+        .or_else(|| {
+            cfg.inet4_address.map(|net| {
+                let peer = u32::from(net.addr()) ^ 3;
+                std::net::Ipv4Addr::from(peer).to_string()
+            })
+        })
+        .unwrap_or_else(|| "1.1.1.1".to_owned());
+
+    let dns_ok = std::process::Command::new("resolvectl")
+        .args(["dns", &cfg.interface, &dns_ip])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !dns_ok {
+        return None;
+    }
+    let _ = std::process::Command::new("resolvectl")
+        .args(["domain", &cfg.interface, "~."])
+        .status();
+    let _ = std::process::Command::new("resolvectl")
+        .args(["default-route", &cfg.interface, "true"])
+        .status();
+    let _ = std::process::Command::new("resolvectl")
+        .arg("flush-caches")
+        .status();
+    debug!(interface = %cfg.interface, dns = %dns_ip, "configured Linux systemd-resolved DNS on TUN interface");
+    Some(cfg.interface.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn rollback_linux_tun_dns(interface: &str) {
+    let _ = std::process::Command::new("resolvectl")
+        .args(["revert", interface])
+        .status();
+    let _ = std::process::Command::new("resolvectl")
+        .arg("flush-caches")
+        .status();
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
