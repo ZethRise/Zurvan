@@ -101,15 +101,38 @@ impl VlessOutbound {
         match &config.security {
             VlessSecurity::None => {}
             VlessSecurity::Tls { alpn, .. } => {
-                let tcp_alpn: Vec<Vec<u8>> = alpn
-                    .iter()
-                    .filter(|a| !a.eq_ignore_ascii_case("h3"))
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect();
-                let opts = if tcp_alpn.is_empty() {
-                    UtlsClientOptions::default()
-                } else {
-                    UtlsClientOptions { alpn: tcp_alpn }
+                let opts = match &config.transport {
+                    VlessTransport::Ws { .. } | VlessTransport::HttpUpgrade { .. } => {
+                        UtlsClientOptions {
+                            alpn: vec![b"http/1.1".to_vec()],
+                        }
+                    }
+                    VlessTransport::Grpc { .. } | VlessTransport::Xhttp { .. } => {
+                        let tcp_alpn: Vec<Vec<u8>> = alpn
+                            .iter()
+                            .filter(|a| !a.eq_ignore_ascii_case("h3"))
+                            .map(|a| a.as_bytes().to_vec())
+                            .collect();
+                        if tcp_alpn.is_empty() {
+                            UtlsClientOptions {
+                                alpn: vec![b"h2".to_vec()],
+                            }
+                        } else {
+                            UtlsClientOptions { alpn: tcp_alpn }
+                        }
+                    }
+                    VlessTransport::Raw => {
+                        let tcp_alpn: Vec<Vec<u8>> = alpn
+                            .iter()
+                            .filter(|a| !a.eq_ignore_ascii_case("h3"))
+                            .map(|a| a.as_bytes().to_vec())
+                            .collect();
+                        if tcp_alpn.is_empty() {
+                            UtlsClientOptions::default()
+                        } else {
+                            UtlsClientOptions { alpn: tcp_alpn }
+                        }
+                    }
                 };
                 utls_client = Some(UtlsClient::new(opts));
             }

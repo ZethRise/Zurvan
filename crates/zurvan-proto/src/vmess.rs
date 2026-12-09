@@ -99,11 +99,16 @@ impl VmessOutbound {
         match &config.security {
             VlessSecurity::None => {}
             VlessSecurity::Tls { alpn, .. } => {
-                let tcp_alpn: Vec<Vec<u8>> = alpn
-                    .iter()
-                    .filter(|a| !a.eq_ignore_ascii_case("h3"))
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect();
+                let tcp_alpn: Vec<Vec<u8>> = match &config.transport {
+                    VlessTransport::Ws { .. } | VlessTransport::HttpUpgrade { .. } => {
+                        vec![b"http/1.1".to_vec()]
+                    }
+                    _ => alpn
+                        .iter()
+                        .filter(|a| !a.eq_ignore_ascii_case("h3"))
+                        .map(|a| a.as_bytes().to_vec())
+                        .collect(),
+                };
                 tls_client = Some(TlsClient::new(TlsClientOptions {
                     alpn: tcp_alpn,
                     ..TlsClientOptions::default()

@@ -263,11 +263,17 @@ impl TrojanOutbound {
         match &config.security {
             VlessSecurity::None => {}
             VlessSecurity::Tls { alpn, .. } => {
-                let tcp_alpn: Vec<Vec<u8>> = alpn
-                    .iter()
-                    .filter(|a| !a.eq_ignore_ascii_case("h3"))
-                    .map(|a| a.as_bytes().to_vec())
-                    .collect();
+                let tcp_alpn: Vec<Vec<u8>> = match &config.transport {
+                    crate::vless::VlessTransport::Ws { .. }
+                    | crate::vless::VlessTransport::HttpUpgrade { .. } => {
+                        vec![b"http/1.1".to_vec()]
+                    }
+                    _ => alpn
+                        .iter()
+                        .filter(|a| !a.eq_ignore_ascii_case("h3"))
+                        .map(|a| a.as_bytes().to_vec())
+                        .collect(),
+                };
                 tls_client = Some(zurvan_tls::TlsClient::new(zurvan_tls::TlsClientOptions {
                     alpn: tcp_alpn,
                     ..zurvan_tls::TlsClientOptions::default()
