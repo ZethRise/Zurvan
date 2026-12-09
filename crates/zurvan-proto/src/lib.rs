@@ -114,7 +114,19 @@ pub async fn dial_tcp_or_detour(
             })?
     } else {
         let tcp = zurvan_net::connect_tcp_host(host, port, timeout).await?;
-        Ok(Box::new(tcp) as zurvan_common::BoxedStream)
+        let mut stream: zurvan_common::BoxedStream =
+            if let Some(dm) = zurvan_net::default_dial_mode()
+                && !dm.is_empty()
+            {
+                Box::new(zurvan_net::DialModeStream::new(tcp, &dm))
+            } else {
+                Box::new(tcp)
+            };
+        let fm = zurvan_transport::default_tcp_finalmask();
+        if !fm.is_empty() {
+            stream = zurvan_transport::wrap_tcp_finalmask(stream, &fm);
+        }
+        Ok(stream)
     }
 }
 

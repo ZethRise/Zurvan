@@ -153,7 +153,12 @@ impl Outbound for DirectOutbound {
     fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
             let target = meta.effective_destination(true);
-            self.dialer.dial_tcp(&target).await
+            let stream = self.dialer.dial_tcp(&target).await?;
+            let fm = zurvan_transport::default_tcp_finalmask();
+            if !fm.is_empty() {
+                return Ok(zurvan_transport::wrap_tcp_finalmask(stream, &fm));
+            }
+            Ok(stream)
         })
     }
 

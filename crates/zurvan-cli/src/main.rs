@@ -89,6 +89,12 @@ enum Command {
         #[arg(long = "fragment", num_args = 0..=1, default_missing_value = "auto")]
         fragment: Option<String>,
 
+        #[arg(long = "ff", num_args = 0..=1, default_missing_value = "oob")]
+        ff: Option<String>,
+
+        #[arg(long = "dial-mode")]
+        dial_mode: Option<String>,
+
         #[arg(long = "fakeip")]
         fakeip: bool,
 
@@ -260,6 +266,7 @@ impl From<FormatArg> for ConfigFormat {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     zurvan_core::init_console_utf8();
     let cli = Cli::parse();
@@ -275,6 +282,8 @@ fn main() -> ExitCode {
             tproxy,
             tproxy_port,
             fragment,
+            ff,
+            dial_mode,
             fakeip,
             format,
             log_level,
@@ -288,6 +297,8 @@ fn main() -> ExitCode {
             tproxy,
             tproxy_port,
             fragment: fragment.as_deref(),
+            ff: ff.as_deref(),
+            dial_mode: dial_mode.as_deref(),
             fakeip,
             format,
             log_level: &log_level,
@@ -373,6 +384,8 @@ struct RunOptions<'a> {
     tproxy: bool,
     tproxy_port: u16,
     fragment: Option<&'a str>,
+    ff: Option<&'a str>,
+    dial_mode: Option<&'a str>,
     fakeip: bool,
     format: Option<FormatArg>,
     log_level: &'a str,
@@ -390,6 +403,8 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         tproxy,
         tproxy_port,
         fragment,
+        ff,
+        dial_mode,
         fakeip,
         format,
         log_level,
@@ -453,10 +468,79 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             },
             ..Config::default()
         }
+    } else if ff.is_some() || dial_mode.is_some() {
+        let listen_addr: std::net::SocketAddr = match listen.parse() {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("error: invalid --listen address '{listen}': {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        Config {
+            inbounds: vec![InboundConfig {
+                tag: "mixed-in".to_owned(),
+                listen: listen_addr.ip().to_string(),
+                listen_port: listen_addr.port(),
+                sniff: true,
+                sniff_override_destination: false,
+                settings: InboundSettings::Mixed { users: Vec::new() },
+            }],
+            outbounds: vec![OutboundConfig {
+                tag: "direct".to_owned(),
+                detour: None,
+                settings: OutboundSettings::Direct {
+                    bind_interface: None,
+                    routing_mark: None,
+                    domain_strategy: None,
+                },
+            }],
+            route: RouteConfig {
+                final_outbound: Some("direct".to_owned()),
+                ..RouteConfig::default()
+            },
+            ..Config::default()
+        }
     } else {
-        eprintln!("error: pass either `-c <config>` or `--uri <share-uri>`");
+        eprintln!("error: pass `-c <config>`, `--uri <share-uri>`, or `--ff <preset>`");
         return ExitCode::FAILURE;
     };
+
+    if let Some(preset) = ff {
+        match zurvan_transport::parse_ff_preset(preset) {
+            Ok((preset_dm, steps)) => {
+                zurvan_transport::set_default_tcp_finalmask(steps);
+                if dial_mode.is_none()
+                    && let Some(dm_spec) = preset_dm
+                {
+                    match zurvan_net::DialModeOptions::parse(&dm_spec) {
+                        Ok(dm) => zurvan_net::set_default_dial_mode(Some(dm)),
+                        Err(err) => {
+                            eprintln!("error: invalid preset dialMode '{dm_spec}': {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                println!("F&F DPI-bypass preset enabled: {preset}");
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(dm_spec) = dial_mode {
+        match zurvan_net::DialModeOptions::parse(dm_spec) {
+            Ok(dm) => {
+                zurvan_net::set_default_dial_mode(Some(dm));
+                println!("TCP dialMode enabled: {dm_spec}");
+            }
+            Err(err) => {
+                eprintln!("error: invalid --dial-mode '{dm_spec}': {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if let Some(frag_spec) = fragment {
         match zurvan_transport::TcpFragmentConfig::parse_spec(frag_spec) {

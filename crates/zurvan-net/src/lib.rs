@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod dial_mode;
 pub mod factory;
 pub mod happy_eyeballs;
 pub mod offload;
@@ -7,6 +8,10 @@ mod platform;
 pub mod tproxy;
 
 pub use backend::{AsyncTcpListener, IoBackend, IoBackendKind, TokioIoBackend};
+pub use dial_mode::{
+    DialModeOption, DialModeOptions, DialModeStream, DialStep, default_dial_mode,
+    set_default_dial_mode,
+};
 pub use factory::{
     SocketProtector, TcpDialer, TcpListenerFactory, UdpSocketFactory, connect_tcp_host,
     default_outbound_fwmark, default_outbound_if_index, protect_raw_fd, resolve_host_cached,

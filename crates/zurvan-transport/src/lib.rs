@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dns_tunnel;
+pub mod finalmask;
 pub mod grpc;
 pub mod http_header;
 pub mod httpupgrade;
@@ -10,6 +11,12 @@ pub mod quic;
 pub mod ws;
 pub mod xhttp;
 
+pub use finalmask::{
+    BorrowStream, FinalmaskFragmentStream, FragmentPackets, MergeStream, TcpBorrowConfig,
+    TcpFinalmaskFragmentConfig, TcpFinalmaskStep, TcpMergeConfig, default_tcp_finalmask,
+    parse_ff_preset, parse_hex_bytes, parse_range_u64, parse_range_usize,
+    set_default_tcp_finalmask, wrap_tcp_finalmask,
+};
 pub use grpc::{
     GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame, encode_grpc_gun_frame_gzip,
 };
