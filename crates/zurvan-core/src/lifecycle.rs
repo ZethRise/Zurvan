@@ -117,6 +117,8 @@ pub struct CoreSnapshot {
     pub dns_engine: Option<Arc<DnsEngine>>,
     pub inbound_sniff: BTreeMap<String, (bool, bool)>,
     pub has_process_rules: bool,
+    pub relay_config: RelayConfig,
+    pub reverse_portals: BTreeMap<String, Arc<zurvan_proto::ReversePortal>>,
 }
 
 impl std::fmt::Debug for CoreSnapshot {
@@ -247,6 +249,13 @@ impl SessionHandler for LiveSessionHandler {
                 wifi_ssid: ssid.as_deref(),
                 wifi_bssid: bssid.as_deref(),
             };
+            if let Host::Domain(dom) = &meta.destination.host
+                && let Some(portal) = snap.reverse_portals.get(dom)
+            {
+                let _ = portal.push_bridge_stream(inbound_stream).await;
+                return Ok(());
+            }
+
             let decision = snap.router.route(&ctx);
             match decision.action {
                 RouteActionKind::Reject => {
@@ -298,7 +307,7 @@ impl SessionHandler for LiveSessionHandler {
                 &mut outbound_stream,
                 &guard.counters(),
                 &cancel,
-                RelayConfig::default(),
+                snap.relay_config,
                 &zurvan_net::LinuxSpliceFastPath::default(),
             )
             .await
@@ -511,7 +520,7 @@ impl std::fmt::Debug for ZurvanEngine {
 }
 
 impl ZurvanEngine {
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl, clippy::too_many_lines)]
     pub async fn start(
         config: Config,
         tracker: Arc<ConnectionTracker>,
@@ -561,6 +570,8 @@ impl ZurvanEngine {
             .rules
             .iter()
             .any(|r| !r.process_name.is_empty() || !r.process_uid.is_empty());
+        let relay_config = build_relay_config(&config);
+        let reverse_portals = build_reverse_portals(&config, &outbounds);
         let snap = Arc::new(ArcSwap::from_pointee(CoreSnapshot {
             generation: gen_id,
             config: config.clone(),
@@ -571,7 +582,14 @@ impl ZurvanEngine {
             dns_engine,
             inbound_sniff,
             has_process_rules,
+            relay_config,
+            reverse_portals,
         }));
+
+        if bind_sockets {
+            spawn_derp_services(&config, &root_cancel.token());
+            spawn_reverse_bridges(&config, &snap, &root_cancel.token());
+        }
 
         let mut active_map = BTreeMap::new();
         if bind_sockets {
@@ -685,6 +703,8 @@ impl ZurvanEngine {
             .rules
             .iter()
             .any(|r| !r.process_name.is_empty() || !r.process_uid.is_empty());
+        let relay_config = build_relay_config(&new_config);
+        let reverse_portals = build_reverse_portals(&new_config, &new_outbounds);
         let new_snap = Arc::new(CoreSnapshot {
             generation: gen_id,
             config: new_config,
@@ -695,6 +715,8 @@ impl ZurvanEngine {
             dns_engine,
             inbound_sniff,
             has_process_rules,
+            relay_config,
+            reverse_portals,
         });
 
         self.snapshot.store(new_snap);
@@ -2307,17 +2329,63 @@ fn build_outbounds_full(
                 outbounds,
                 strategy,
             } => {
-                let strat = match strategy.as_deref() {
-                    Some("round-robin" | "round_robin") => LoadBalanceStrategy::RoundRobin,
-                    _ => LoadBalanceStrategy::ConsistentHash,
-                };
-                let group = Arc::new(LoadBalanceOutbound::new(
-                    ob.tag.clone(),
-                    outbounds.clone(),
-                    strat,
-                    Arc::clone(&mgr),
-                ));
-                mgr.register_shared(group, ob.detour.clone());
+                match strategy.as_deref() {
+                    Some("leastLoad" | "least-load" | "least_load") => {
+                        let bal = Arc::new(crate::BalancerGroup::new(
+                            ob.tag.clone(),
+                            crate::BalancerStrategy::LeastLoad,
+                            None,
+                        ));
+                        let group = Arc::new(BalancerOutbound {
+                            tag: ob.tag.clone(),
+                            members: outbounds.clone(),
+                            balancer: bal,
+                            mgr: Arc::clone(&mgr),
+                        });
+                        mgr.register_shared(group, ob.detour.clone());
+                    }
+                    Some("leastPing" | "least-ping" | "least_ping") => {
+                        let bal = Arc::new(crate::BalancerGroup::new(
+                            ob.tag.clone(),
+                            crate::BalancerStrategy::LeastPing,
+                            None,
+                        ));
+                        let group = Arc::new(BalancerOutbound {
+                            tag: ob.tag.clone(),
+                            members: outbounds.clone(),
+                            balancer: bal,
+                            mgr: Arc::clone(&mgr),
+                        });
+                        mgr.register_shared(group, ob.detour.clone());
+                    }
+                    Some("random") => {
+                        let bal = Arc::new(crate::BalancerGroup::new(
+                            ob.tag.clone(),
+                            crate::BalancerStrategy::Random,
+                            None,
+                        ));
+                        let group = Arc::new(BalancerOutbound {
+                            tag: ob.tag.clone(),
+                            members: outbounds.clone(),
+                            balancer: bal,
+                            mgr: Arc::clone(&mgr),
+                        });
+                        mgr.register_shared(group, ob.detour.clone());
+                    }
+                    other => {
+                        let strat = match other {
+                            Some("round-robin" | "round_robin") => LoadBalanceStrategy::RoundRobin,
+                            _ => LoadBalanceStrategy::ConsistentHash,
+                        };
+                        let group = Arc::new(LoadBalanceOutbound::new(
+                            ob.tag.clone(),
+                            outbounds.clone(),
+                            strat,
+                            Arc::clone(&mgr),
+                        ));
+                        mgr.register_shared(group, ob.detour.clone());
+                    }
+                }
             }
             _ => {}
         }
@@ -2380,6 +2448,7 @@ fn build_outbounds_full(
     Ok((mgr, obs_groups, ts_outbounds))
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_finalmask_steps(
     cfg_steps: &[zurvan_config::FinalmaskTcpStepConfig],
 ) -> Vec<zurvan_transport::TcpFinalmaskStep> {
@@ -2452,6 +2521,34 @@ fn build_finalmask_steps(
                         },
                     ));
                 }
+            }
+            zurvan_config::FinalmaskTcpStepConfig::HeaderCustom {
+                client_hex,
+                server_hex,
+            } => {
+                let client_prefix = client_hex
+                    .as_deref()
+                    .and_then(|s| zurvan_transport::parse_hex_bytes(s).ok())
+                    .unwrap_or_default();
+                let server_prefix = server_hex
+                    .as_deref()
+                    .and_then(|s| zurvan_transport::parse_hex_bytes(s).ok())
+                    .unwrap_or_default();
+                out.push(zurvan_transport::TcpFinalmaskStep::HeaderCustom(
+                    zurvan_transport::HeaderCustomMask {
+                        client_prefix,
+                        server_prefix,
+                    },
+                ));
+            }
+            zurvan_config::FinalmaskTcpStepConfig::Sudoku {
+                password,
+                ascii_bias,
+            } => {
+                let pw = password.as_deref().unwrap_or("zurvan");
+                out.push(zurvan_transport::TcpFinalmaskStep::Sudoku(
+                    zurvan_transport::SudokuMask::new(pw, *ascii_bias),
+                ));
             }
         }
     }
@@ -2931,6 +3028,26 @@ fn build_dns_engine_from_config(
         } else if addr_str.eq_ignore_ascii_case("local") || addr_str.eq_ignore_ascii_case("system")
         {
             Arc::new(SystemUpstream::new(srv.tag.clone()))
+        } else if addr_str.eq_ignore_ascii_case("hosts") {
+            Arc::new(zurvan_dns::HostsUpstream::from_system_hosts(srv.tag.clone()))
+        } else if addr_str.eq_ignore_ascii_case("tailscale") {
+            Arc::new(zurvan_dns::TailscaleDnsUpstream::new(
+                srv.tag.clone(),
+                zurvan_dns::TailscaleDnsResolver::new(),
+            ))
+        } else if let Some(rest) = addr_str.strip_prefix("rcode://") {
+            let code = match rest.trim().to_ascii_lowercase().as_str() {
+                "success" | "noerror" | "0" => 0,
+                "formerr" | "1" => 1,
+                "servfail" | "2" => 2,
+                "refused" | "5" => 5,
+                _ => 3,
+            };
+            Arc::new(zurvan_dns::RcodeUpstream::new(srv.tag.clone(), code))
+        } else if let Some(rest) = addr_str.strip_prefix("dhcp://") {
+            let iface = (!rest.is_empty() && !rest.eq_ignore_ascii_case("auto"))
+                .then(|| rest.to_owned());
+            Arc::new(zurvan_dns::DhcpUpstream::new(srv.tag.clone(), iface, timeout))
         } else if let Some(rest) = addr_str.strip_prefix("https://") {
             let (host_port, path) = match rest.find('/') {
                 Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -3118,4 +3235,243 @@ pub async fn wait_for_signal() -> Result<SignalEvent> {
 pub async fn wait_for_signal() -> Result<SignalEvent> {
     tokio::signal::ctrl_c().await.map_err(ZurvanError::Io)?;
     Ok(SignalEvent::Shutdown)
+}
+
+struct BalancerOutbound {
+    tag: String,
+    members: Vec<String>,
+    balancer: Arc<crate::BalancerGroup>,
+    mgr: Arc<OutboundManager>,
+}
+
+impl std::fmt::Debug for BalancerOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BalancerOutbound")
+            .field("tag", &self.tag)
+            .field("members", &self.members.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BalancerOutbound {
+    fn pick_member(&self) -> Result<String> {
+        let nodes: Vec<crate::NodeHealth> = self
+            .members
+            .iter()
+            .map(|t| crate::NodeHealth {
+                tag: t.clone(),
+                rtt: Duration::from_millis(50),
+                error_rate: 0.0,
+                alive: true,
+            })
+            .collect();
+        self.balancer
+            .select(&nodes)
+            .or_else(|| self.members.first().cloned())
+            .ok_or_else(|| ZurvanError::Other(format!("balancer '{}' has no members", self.tag)))
+    }
+}
+
+impl zurvan_common::Outbound for BalancerOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(async move {
+            let target = self.pick_member()?;
+            self.mgr.dial_tcp_direct(&target, meta).await
+        })
+    }
+
+    fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async move {
+            let target = self.pick_member()?;
+            let ob = self
+                .mgr
+                .get(&target)
+                .ok_or_else(|| ZurvanError::Other(format!("balancer target '{target}' not found")))?;
+            ob.dial_udp(meta).await
+        })
+    }
+}
+
+fn build_relay_config(cfg: &Config) -> RelayConfig {
+    let mut relay = RelayConfig {
+        idle_timeout: Duration::from_secs(cfg.experimental.idle_timeout_secs.max(1)),
+        half_close_timeout: Duration::from_secs(cfg.experimental.half_close_timeout_secs.max(1)),
+        allow_fast_path: cfg.experimental.splice,
+        ..RelayConfig::default()
+    };
+    if let Some(level0) = cfg.policy.as_ref().and_then(|p| p.levels.get(&0)) {
+        if let Some(idle) = level0.conn_idle_secs {
+            relay.idle_timeout = Duration::from_secs(idle.max(1));
+        }
+        if let Some(hc) = level0.uplink_only_secs.or(level0.downlink_only_secs) {
+            relay.half_close_timeout = Duration::from_secs(hc.max(1));
+        }
+    }
+    relay
+}
+
+struct ReversePortalOutbound {
+    tag: String,
+    portal: Arc<zurvan_proto::ReversePortal>,
+}
+
+impl std::fmt::Debug for ReversePortalOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReversePortalOutbound")
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
+}
+
+impl zurvan_common::Outbound for ReversePortalOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn dial_tcp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
+        Box::pin(async move { self.portal.pop_bridge_stream(Duration::from_secs(10)).await })
+    }
+
+    fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
+        Box::pin(async {
+            Err(ZurvanError::Other(
+                "reverse portal outbound does not support UDP".into(),
+            ))
+        })
+    }
+}
+
+fn build_reverse_portals(
+    cfg: &Config,
+    outbounds: &Arc<OutboundManager>,
+) -> BTreeMap<String, Arc<zurvan_proto::ReversePortal>> {
+    let mut map = BTreeMap::new();
+    let Some(rev) = &cfg.reverse else {
+        return map;
+    };
+    for p in &rev.portals {
+        let portal = Arc::new(zurvan_proto::ReversePortal::new(
+            zurvan_proto::ReversePortalConfig {
+                tag: p.tag.clone(),
+                domain: p.domain.clone(),
+            },
+        ));
+        let ob: Arc<dyn zurvan_common::Outbound> = Arc::new(ReversePortalOutbound {
+            tag: p.tag.clone(),
+            portal: Arc::clone(&portal),
+        });
+        outbounds.register_shared(ob, None);
+        map.insert(p.domain.clone(), portal);
+    }
+    map
+}
+
+fn spawn_derp_services(cfg: &Config, cancel: &CancellationToken) {
+    for svc in &cfg.services {
+        if let zurvan_config::ServiceConfig::Derp {
+            tag,
+            listen,
+            listen_port,
+            stun_port,
+            tls,
+        } = svc
+        {
+            let Ok(ip) = listen.parse::<std::net::IpAddr>() else {
+                warn!(tag = %tag, listen = %listen, "invalid DERP service listen IP");
+                continue;
+            };
+            let bind_addr = std::net::SocketAddr::new(ip, *listen_port);
+            let mut key = [0_u8; 32];
+            key[..tag.len().min(32)].copy_from_slice(&tag.as_bytes()[..tag.len().min(32)]);
+            let cert_pem = tls
+                .as_ref()
+                .and_then(|t| t.certificate_path.as_ref())
+                .and_then(|p| std::fs::read(p).ok());
+            let key_pem = tls
+                .as_ref()
+                .and_then(|t| t.key_path.as_ref())
+                .and_then(|p| std::fs::read(p).ok());
+            let server = Arc::new(zurvan_proto::DerpServer::new(
+                zurvan_proto::DerpServerConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    stun_port: *stun_port,
+                    server_private_key: key,
+                    cert_pem,
+                    key_pem,
+                },
+            ));
+            let tok = cancel.clone();
+            tokio::spawn(async move {
+                if let Err(err) = server.run(tok).await {
+                    warn!(error = %err, "DERP service stopped");
+                }
+            });
+        }
+    }
+}
+
+fn spawn_reverse_bridges(
+    cfg: &Config,
+    snap: &Arc<ArcSwap<CoreSnapshot>>,
+    cancel: &CancellationToken,
+) {
+    let Some(rev) = &cfg.reverse else {
+        return;
+    };
+    for b in &rev.bridges {
+        let domain = b.domain.clone();
+        let tag = b.tag.clone();
+        let snap_ref = Arc::clone(snap);
+        let tok = cancel.clone();
+        tokio::spawn(async move {
+            let bridge_cfg = zurvan_proto::ReverseBridgeConfig {
+                tag: tag.clone(),
+                domain: domain.clone(),
+                portal_outbound_tag: String::new(),
+                target_inbound_tag: String::new(),
+                reconnect_interval: Duration::from_secs(2),
+            };
+            zurvan_proto::run_reverse_bridge_loop(bridge_cfg, tok.clone(), move |dom| {
+                let s = Arc::clone(&snap_ref);
+                let btag = tag.clone();
+                async move {
+                    let cur = s.load_full();
+                    let ctx = RouteContext {
+                        inbound_tag: &btag,
+                        network: zurvan_common::Network::Tcp,
+                        protocol: None,
+                        domain: Some(&dom),
+                        dest_ip: None,
+                        dest_port: 443,
+                        source_ip: None,
+                        source_port: None,
+                        user_id: None,
+                        process_name: None,
+                        process_uid: None,
+                        wifi_ssid: None,
+                        wifi_bssid: None,
+                    };
+                    let decision = cur.router.route(&ctx);
+                    let meta = SessionMeta::new(
+                        zurvan_common::Network::Tcp,
+                        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                        zurvan_common::Address {
+                            host: Host::Domain(dom.clone()),
+                            port: 443,
+                        },
+                        btag.as_str(),
+                    );
+                    let mut stream = cur.outbounds.dial_tcp_direct(&decision.outbound, &meta).await?;
+                    zurvan_proto::write_reverse_handshake(&mut stream, &dom).await?;
+                    Ok(())
+                }
+            })
+            .await;
+        });
+    }
 }

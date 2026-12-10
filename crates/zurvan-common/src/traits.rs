@@ -51,6 +51,9 @@ impl ProxyStream for tokio::net::TcpStream {
 
 impl ProxyStream for tokio::io::DuplexStream {}
 
+#[cfg(unix)]
+impl ProxyStream for tokio::net::UnixStream {}
+
 impl<T: ProxyStream + ?Sized> ProxyStream for Box<T> {
     #[cfg(unix)]
     fn splice_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {

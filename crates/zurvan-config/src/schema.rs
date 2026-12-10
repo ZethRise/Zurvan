@@ -502,6 +502,18 @@ pub enum FinalmaskTcpStepConfig {
         #[serde(default)]
         data: Option<String>,
     },
+    HeaderCustom {
+        #[serde(default)]
+        client_hex: Option<String>,
+        #[serde(default)]
+        server_hex: Option<String>,
+    },
+    Sudoku {
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        ascii_bias: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

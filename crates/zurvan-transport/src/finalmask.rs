@@ -153,6 +153,8 @@ pub enum TcpFinalmaskStep {
     Merge(TcpMergeConfig),
     Fragment(TcpFinalmaskFragmentConfig),
     Borrow(TcpBorrowConfig),
+    HeaderCustom(HeaderCustomMask),
+    Sudoku(SudokuMask),
 }
 
 static DEFAULT_TCP_FINALMASK: OnceLock<Mutex<Vec<TcpFinalmaskStep>>> = OnceLock::new();
@@ -229,6 +231,10 @@ pub fn wrap_tcp_finalmask(mut stream: BoxedStream, steps: &[TcpFinalmaskStep]) -
                 Box::new(FinalmaskFragmentStream::new(stream, cfg.clone()))
             }
             TcpFinalmaskStep::Borrow(cfg) => Box::new(BorrowStream::new(stream, cfg.clone())),
+            TcpFinalmaskStep::HeaderCustom(cfg) => {
+                Box::new(HeaderCustomStream::new(stream, cfg.clone()))
+            }
+            TcpFinalmaskStep::Sudoku(cfg) => Box::new(SudokuStream::new(stream, cfg.clone())),
         };
     }
     stream
@@ -795,6 +801,182 @@ impl HeaderCustomMask {
         data.strip_prefix(self.server_prefix.as_slice())
     }
 }
+
+pub struct HeaderCustomStream<S> {
+    inner: S,
+    mask: HeaderCustomMask,
+    wrote_prefix: bool,
+    stripped_prefix: bool,
+    read_pending: Vec<u8>,
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for HeaderCustomStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderCustomStream").finish_non_exhaustive()
+    }
+}
+
+impl<S> HeaderCustomStream<S> {
+    pub const fn new(inner: S, mask: HeaderCustomMask) -> Self {
+        Self {
+            inner,
+            mask,
+            wrote_prefix: false,
+            stripped_prefix: false,
+            read_pending: Vec::new(),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HeaderCustomStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if !this.read_pending.is_empty() {
+            let take = this.read_pending.len().min(buf.remaining());
+            buf.put_slice(&this.read_pending.drain(..take).collect::<Vec<_>>());
+            return Poll::Ready(Ok(()));
+        }
+        if this.stripped_prefix || this.mask.server_prefix.is_empty() {
+            this.stripped_prefix = true;
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
+        let mut tmp = vec![0_u8; this.mask.server_prefix.len() + buf.remaining().min(4096)];
+        let mut rbuf = ReadBuf::new(&mut tmp);
+        match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let filled = rbuf.filled();
+                if filled.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                this.stripped_prefix = true;
+                let rest = this.mask.unwrap_inbound(filled).unwrap_or(filled);
+                let take = rest.len().min(buf.remaining());
+                buf.put_slice(&rest[..take]);
+                if take < rest.len() {
+                    this.read_pending.extend_from_slice(&rest[take..]);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for HeaderCustomStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if !this.wrote_prefix && !this.mask.client_prefix.is_empty() {
+            let wrapped = this.mask.wrap_outbound(buf);
+            match Pin::new(&mut this.inner).poll_write(cx, &wrapped) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) => {
+                    this.wrote_prefix = true;
+                    return Poll::Ready(Ok(n.saturating_sub(this.mask.client_prefix.len()).max(1).min(buf.len())));
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: ProxyStream> ProxyStream for HeaderCustomStream<S> {}
+
+pub struct SudokuStream<S> {
+    inner: S,
+    mask: SudokuMask,
+    write_pos: usize,
+    read_pos: usize,
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for SudokuStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SudokuStream").finish_non_exhaustive()
+    }
+}
+
+impl<S> SudokuStream<S> {
+    pub const fn new(inner: S, mask: SudokuMask) -> Self {
+        Self {
+            inner,
+            mask,
+            write_pos: 0,
+            read_pos: 0,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for SudokuStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let slice = &mut buf.filled_mut()[before..];
+                for b in slice.iter_mut() {
+                    *b ^= this.mask.key[this.read_pos % 32];
+                    this.read_pos = this.read_pos.wrapping_add(1);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SudokuStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        let mut masked = Vec::with_capacity(buf.len());
+        for (i, &b) in buf.iter().enumerate() {
+            masked.push(b ^ this.mask.key[(this.write_pos + i) % 32]);
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, &masked) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(n)) => {
+                this.write_pos = this.write_pos.wrapping_add(n);
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: ProxyStream> ProxyStream for SudokuStream<S> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SudokuMask {

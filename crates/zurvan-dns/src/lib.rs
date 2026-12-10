@@ -10,8 +10,8 @@ pub mod upstream;
 pub use cache::{CacheLookup, DnsCache, DnsCacheConfig, DnsCacheEntry, DnsCacheKey, DnsCacheStats};
 pub use engine::{DnsEngine, DnsEngineBuilder, DnsRouteRule, SharedDnsResolver};
 pub use extended::{
-    DhcpResolver, HostsResolver, MultiPoolFakeIp, RcodeResolver, TailscaleDnsResolver,
-    encode_edns0_client_subnet,
+    DhcpResolver, DhcpUpstream, HostsResolver, HostsUpstream, MultiPoolFakeIp, RcodeResolver,
+    RcodeUpstream, TailscaleDnsResolver, TailscaleDnsUpstream, encode_edns0_client_subnet,
 };
 pub use fakeip::{FakeIpPool, FakeIpPoolConfig};
 pub use hosts::HostsTable;

@@ -30,10 +30,13 @@ pub use mask::{
     FragmentedStream, TcpFragmentConfig, UdpWireMask, default_tcp_fragment, send_udp_noise,
     set_default_tcp_fragment, write_fragmented_tcp,
 };
-pub use meek::{MeekConfig, build_meek_post_request, parse_meek_http_response};
+pub use meek::{
+    MeekConfig, MeekStream, build_meek_post_request, parse_meek_http_response, wrap_meek_client,
+    wrap_meek_server,
+};
 pub use mkcp::{
     MKCP_CMD_ACK, MKCP_CMD_PUSH, MKCP_CMD_WASK, MKCP_CMD_WINS, MKCP_HEADER_LEN, MkcpConfig,
-    MkcpSegment, decode_mkcp_segment, encode_mkcp_segment,
+    MkcpListener, MkcpSegment, MkcpStream, connect_mkcp, decode_mkcp_segment, encode_mkcp_segment,
 };
 pub use mux::{
     MuxConfig, MuxSession, MuxStream, SING_MUX_DESTINATION_HOST, SING_MUX_DESTINATION_PORT,

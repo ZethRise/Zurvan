@@ -27,6 +27,8 @@ pub struct ReverseBridgeConfig {
 pub struct ReversePortal {
     config: ReversePortalConfig,
     bridges: Arc<DashMap<String, mpsc::Sender<BoxedStream>>>,
+    pool_tx: mpsc::Sender<BoxedStream>,
+    pool_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<BoxedStream>>>,
 }
 
 impl std::fmt::Debug for ReversePortal {
@@ -40,10 +42,31 @@ impl std::fmt::Debug for ReversePortal {
 
 impl ReversePortal {
     pub fn new(config: ReversePortalConfig) -> Self {
+        let (pool_tx, pool_rx) = mpsc::channel(64);
         Self {
             config,
             bridges: Arc::new(DashMap::new()),
+            pool_tx,
+            pool_rx: Arc::new(tokio::sync::Mutex::new(pool_rx)),
         }
+    }
+
+    pub async fn push_bridge_stream(&self, stream: BoxedStream) -> Result<()> {
+        self.pool_tx
+            .send(stream)
+            .await
+            .map_err(|_| ZurvanError::Closed("reverse portal pool closed"))
+    }
+
+    pub async fn pop_bridge_stream(&self, timeout: Duration) -> Result<BoxedStream> {
+        let mut rx = self.pool_rx.lock().await;
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "reverse_portal_pop",
+                duration: timeout,
+            })?
+            .ok_or(ZurvanError::Closed("reverse portal pool closed"))
     }
 
     pub fn tag(&self) -> &str {

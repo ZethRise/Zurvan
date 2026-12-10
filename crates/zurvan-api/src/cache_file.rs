@@ -50,6 +50,19 @@ impl CacheFile {
         self.data.read().ok()?.selected.get(group).cloned()
     }
 
+    pub fn all_selected(&self) -> Vec<(String, String)> {
+        self.data
+            .read()
+            .ok()
+            .map(|g| {
+                g.selected
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn set_fakeip(&self, ip: &str, domain: &str) {
         if let Ok(mut g) = self.data.write() {
             g.fakeip.insert(ip.to_owned(), domain.to_owned());

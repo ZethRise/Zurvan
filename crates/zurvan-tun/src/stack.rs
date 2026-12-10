@@ -15,8 +15,8 @@ use zurvan_common::{ProxyStream, Result, ZurvanError};
 
 use crate::packet::{
     IcmpPacketView, ParsedPacket, TcpPacketView, UdpPacketView, build_icmp_echo_reply,
-    build_syn_ack_options, build_tcp_packet, build_tcp_packet_with_options, build_udp_packet,
-    parse_ip_packet, tcp_flags,
+    build_syn_ack_options, build_tcp_packet, build_tcp_packet_with_options, build_tcp_sack_option,
+    build_udp_packet, parse_ip_packet, tcp_flags,
 };
 
 const MAX_OOO_SEGMENTS: usize = 256;
@@ -534,10 +534,11 @@ impl TunNetStack {
             });
             let negotiated_mss = u16::try_from(negotiated_mss_usize).unwrap_or(1440);
             let peer_wscale = seg.wscale.unwrap_or(0).min(14);
-            let syn_opts = build_syn_ack_options(
+            let mut syn_opts = build_syn_ack_options(
                 negotiated_mss,
                 seg.wscale.map(|_| SERVER_WSCALE_SHIFT),
             );
+            syn_opts.extend_from_slice(&[4, 2, 1, 1]);
             let initial_win = u32::from(seg.window).clamp(16_384, 65_535);
             let peer_window = Arc::new(AtomicU32::new(initial_win));
             let peer_rst = Arc::new(AtomicBool::new(false));
@@ -753,15 +754,35 @@ impl TunNetStack {
                         .min(65_535);
                     u16::try_from(avail).unwrap_or(65_535)
                 };
-                let ack_pkt = build_tcp_packet(
-                    key.dst,
-                    key.src,
-                    entry.server_seq.load(Ordering::Acquire),
-                    expected,
-                    tcp_flags::ACK,
-                    adv_window,
-                    &[],
-                )?;
+                let sack_blocks: Vec<(u32, u32)> = entry
+                    .ooo_segments
+                    .iter()
+                    .take(3)
+                    .map(|(&s, b)| (s, s.wrapping_add(b.len() as u32)))
+                    .collect();
+                let ack_pkt = if sack_blocks.is_empty() {
+                    build_tcp_packet(
+                        key.dst,
+                        key.src,
+                        entry.server_seq.load(Ordering::Acquire),
+                        expected,
+                        tcp_flags::ACK,
+                        adv_window,
+                        &[],
+                    )?
+                } else {
+                    let sack_opts = build_tcp_sack_option(&sack_blocks);
+                    build_tcp_packet_with_options(
+                        key.dst,
+                        key.src,
+                        entry.server_seq.load(Ordering::Acquire),
+                        expected,
+                        tcp_flags::ACK,
+                        adv_window,
+                        &sack_opts,
+                        &[],
+                    )?
+                };
                 let _ = self.egress_tx.try_send(ack_pkt.freeze());
             }
             if (seg.flags & tcp_flags::FIN) != 0 {

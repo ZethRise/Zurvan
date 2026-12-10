@@ -127,6 +127,14 @@ enum Command {
         output: PathBuf,
     },
 
+    DecompileRules {
+        #[arg(short = 'i', long = "input")]
+        input: PathBuf,
+
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+    },
+
     RealityCheck {
         target: String,
     },
@@ -314,6 +322,7 @@ fn main() -> ExitCode {
             dump_redacted,
         } => cmd_check(&config, format, dump_redacted),
         Command::CompileRules { input, output } => cmd_compile_rules(&input, &output),
+        Command::DecompileRules { input, output } => cmd_decompile_rules(&input, &output),
         Command::RealityCheck { target } => cmd_reality_check(&target),
         Command::Convert {
             input,
@@ -685,30 +694,23 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
         #[cfg(feature = "full")]
         let api_cancel = tokio_util::sync::CancellationToken::new();
         #[cfg(feature = "full")]
-        if let Some(api_cfg) = &cfg.api
-            && let Some(listen_str) = api_cfg
-                .rest_listen
-                .as_deref()
-                .or(api_cfg.metrics_listen.as_deref())
+        let runtime_services = zurvan_api::RuntimeServices::start(
+            &cfg,
+            std::sync::Arc::clone(&engine),
+            std::sync::Arc::clone(&tracker),
+            api_cancel.clone(),
+        )
+        .await;
+        #[cfg(feature = "full")]
         {
-            match listen_str.parse::<std::net::SocketAddr>() {
-                Ok(addr) => {
-                    let metrics = std::sync::Arc::new(zurvan_api::MetricsRegistry::new());
-                    let cp = zurvan_api::ControlPlane::new(
-                        std::sync::Arc::clone(&tracker),
-                        metrics,
-                        Some(std::sync::Arc::clone(&engine)),
-                        api_cfg.secret.as_ref().map(|s| s.expose().to_owned()),
-                    );
-                    match zurvan_api::ApiServer::bind(addr, cp).await {
-                        Ok(srv) => {
-                            println!("Control Plane / Clash / Metrics API listening on {addr}");
-                            tokio::spawn(srv.serve(api_cancel.clone()));
-                        }
-                        Err(err) => eprintln!("warning: failed to bind API on {addr}: {err}"),
-                    }
-                }
-                Err(err) => eprintln!("warning: invalid api listen address '{listen_str}': {err}"),
+            if let Some(addr) = runtime_services.rest_addr {
+                println!("Control Plane / Clash / Metrics API listening on {addr}");
+            }
+            if let Some(addr) = runtime_services.grpc_addr {
+                println!("V2Ray Protobuf gRPC API listening on {addr}");
+            }
+            if let Some(addr) = runtime_services.ssm_addr {
+                println!("SSM HTTP API listening on {addr}");
             }
         }
 
@@ -800,7 +802,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 Ok(zurvan_core::SignalEvent::Shutdown) | Err(_) => {
                     drop(sysproxy_guard);
                     #[cfg(feature = "full")]
-                    api_cancel.cancel();
+                    runtime_services.shutdown();
                     let remaining = engine
                         .shutdown_for_exit(std::time::Duration::from_millis(250))
                         .await;
@@ -834,6 +836,65 @@ fn cmd_check(config: &PathBuf, format: Option<FormatArg>, dump_redacted: bool) -
         }
         Err(err) => {
             eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_decompile_rules(input: &PathBuf, output: &PathBuf) -> ExitCode {
+    let raw = match std::fs::read(input) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("error: failed to read '{}': {err}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut compiler = RuleSetCompiler::new();
+    if let Err(err) = compiler.parse_singbox_srs(&raw) {
+        eprintln!("error: failed to decompile '{}': {err}", input.display());
+        return ExitCode::FAILURE;
+    }
+    let data = compiler.finish();
+    let mut cidrs: Vec<String> = data
+        .v4_ranges
+        .iter()
+        .map(|(lo, hi)| format!("{}-{}", std::net::Ipv4Addr::from(*lo), std::net::Ipv4Addr::from(*hi)))
+        .collect();
+    cidrs.extend(
+        data.v6_ranges
+            .iter()
+            .map(|(lo, hi)| format!("{}-{}", std::net::Ipv6Addr::from(*lo), std::net::Ipv6Addr::from(*hi))),
+    );
+    let doc = serde_json::json!({
+        "version": 2,
+        "rules": [{
+            "domain": data.exact_domains,
+            "domain_suffix": data.suffix_domains,
+            "domain_keyword": data.keywords,
+            "ip_cidr": cidrs
+        }]
+    });
+    match serde_json::to_string_pretty(&doc) {
+        Ok(s) => match std::fs::write(output, s) {
+            Ok(()) => {
+                println!(
+                    "Decompiled '{}' -> '{}' ({} exact, {} suffix, {} keyword, {} IP ranges).",
+                    input.display(),
+                    output.display(),
+                    data.exact_domains.len(),
+                    data.suffix_domains.len(),
+                    data.keywords.len(),
+                    cidrs.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: failed to write '{}': {err}", output.display());
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("error: failed to serialize JSON: {err}");
             ExitCode::FAILURE
         }
     }

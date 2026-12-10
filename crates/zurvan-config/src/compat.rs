@@ -1409,6 +1409,29 @@ fn parse_xray_finalmask(finalmask: Option<&Value>) -> Option<OutboundFinalmaskCo
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                 }),
+                "header-custom" => tcp.push(FinalmaskTcpStepConfig::HeaderCustom {
+                    client_hex: settings
+                        .get("clientHex")
+                        .or_else(|| settings.get("client"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    server_hex: settings
+                        .get("serverHex")
+                        .or_else(|| settings.get("server"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }),
+                "sudoku" => tcp.push(FinalmaskTcpStepConfig::Sudoku {
+                    password: settings
+                        .get("password")
+                        .or_else(|| settings.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    ascii_bias: settings
+                        .get("asciiBias")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }),
                 _ => {}
             }
         }
