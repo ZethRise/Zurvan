@@ -524,7 +524,7 @@ fn send_oob_raw(stream: &TcpStream, data: &[u8]) -> io::Result<usize> {
 fn check_socket_sent(stream: &TcpStream, _sent_bytes: u64) -> bool {
     use std::os::unix::io::AsRawFd;
 
-    const SIOCOUTQNSD: libc::c_ulong = 0x894B;
+    const SIOCOUTQNSD: libc::Ioctl = 0x894B;
     let fd = stream.as_raw_fd();
     let mut unsent: libc::c_int = 0;
     #[allow(unsafe_code)]

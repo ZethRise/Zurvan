@@ -16,9 +16,9 @@ pub use kdf::{
 };
 pub use kex::{HybridKeyExchange, MlKem768Keypair, X25519Keypair};
 pub use noise::{
-    DNSTT_NOISE_PROLOGUE, NOISE_NK_PROTOCOL_NAME, NoiseCipherState, NoiseNkInitiator,
-    NoiseNkResponder, NoiseStream, NoiseTransport, blake2s_256, decode_hex_key, encode_hex_key,
-    generate_noise_keypair,
+    DNSTT_NOISE_PROLOGUE, NOISE_IK_PROTOCOL_NAME, NOISE_NK_PROTOCOL_NAME, NoiseCipherState,
+    NoiseIkInitiator, NoiseNkInitiator, NoiseNkResponder, NoiseStream, NoiseTransport, blake2s_256,
+    decode_hex_key, encode_hex_key, generate_noise_keypair,
 };
 pub use replay::ReplayFilter;
 pub use secret::{SecretBytes, SecretKey};

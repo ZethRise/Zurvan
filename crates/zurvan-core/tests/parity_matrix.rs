@@ -331,4 +331,24 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
         disco.best_direct_endpoint(&[0x99; 32], Duration::from_secs(30)),
         Some("198.51.100.10:41641".parse().unwrap())
     );
+
+    for scheme in ["tailscale", "ts", "tc"] {
+        let uri = format!(
+            "{scheme}://hskey-auth-test@65.109.191.197:8443?exit_node=zurvan-hel1&hostname=mybox#ts-hel1"
+        );
+        let parsed = parse_share_uri(&uri).unwrap();
+        assert_eq!(parsed.tag, "ts-hel1");
+        let OutboundSettings::Tailscale {
+            control_url,
+            exit_node,
+            hostname,
+            ..
+        } = &parsed.settings
+        else {
+            panic!("expected Tailscale outbound");
+        };
+        assert_eq!(control_url.as_deref(), Some("https://65.109.191.197:8443"));
+        assert_eq!(exit_node.as_deref(), Some("zurvan-hel1"));
+        assert_eq!(hostname.as_deref(), Some("mybox"));
+    }
 }

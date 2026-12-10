@@ -95,6 +95,9 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     if scheme_lc == "dnst" {
         return parse_dnst_uri(rest);
     }
+    if matches!(scheme_lc.as_str(), "tailscale" | "ts" | "tc") {
+        return Ok(parse_tailscale_uri(rest));
+    }
 
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (
@@ -604,6 +607,64 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 outbound.tag
             ))
         }
+        OutboundSettings::Tailscale {
+            control_url,
+            auth_key,
+            hostname,
+            state_dir,
+            ephemeral,
+            exit_node,
+            exit_node_allow_lan_access,
+            accept_routes,
+            ..
+        } => {
+            let raw_url = control_url
+                .as_deref()
+                .unwrap_or("https://controlplane.tailscale.com");
+            let (scheme_override, host_part) = if let Some(h) = raw_url.strip_prefix("http://") {
+                (Some("http"), h.trim_end_matches('/'))
+            } else {
+                (
+                    None,
+                    raw_url
+                        .strip_prefix("https://")
+                        .unwrap_or(raw_url)
+                        .trim_end_matches('/'),
+                )
+            };
+            let mut q = Vec::new();
+            if let Some(s) = scheme_override {
+                q.push(format!("scheme={s}"));
+            }
+            if let Some(en) = exit_node {
+                q.push(format!("exit_node={en}"));
+            }
+            if let Some(hn) = hostname {
+                q.push(format!("hostname={hn}"));
+            }
+            if let Some(sd) = state_dir {
+                q.push(format!("state_dir={}", sd.display()));
+            }
+            if *ephemeral {
+                q.push("ephemeral=1".to_owned());
+            }
+            if *exit_node_allow_lan_access {
+                q.push("exit_node_allow_lan_access=1".to_owned());
+            }
+            if *accept_routes {
+                q.push("accept_routes=1".to_owned());
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            let auth = auth_key.as_ref().map_or("", SecretString::expose);
+            Ok(format!(
+                "tailscale://{auth}@{host_part}{qs}#{}",
+                outbound.tag
+            ))
+        }
         OutboundSettings::Hysteria2 {
             server,
             server_port,
@@ -1035,4 +1096,94 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
     }
 
     Ok(out)
+}
+
+fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((a, b)) => (
+            a,
+            Some(percent_decode(b).replace(['\r', '\n'], "").trim().to_owned()),
+        ),
+        None => (rest, None),
+    };
+    let (authority_part, query_str) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (before_frag, ""),
+    };
+    let authority_clean = authority_part.trim_end_matches('/');
+    let params = parse_query(query_str);
+
+    let (auth_key, host_port) = match authority_clean.rsplit_once('@') {
+        Some((u, hp)) => {
+            let decoded = percent_decode(u);
+            let key = if decoded.is_empty() {
+                None
+            } else {
+                Some(SecretString::new(decoded))
+            };
+            (key, hp)
+        }
+        None => (
+            params
+                .get("authkey")
+                .or_else(|| params.get("auth_key"))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .map(SecretString::new),
+            authority_clean,
+        ),
+    };
+
+    let scheme = params
+        .get("scheme")
+        .filter(|s| s.eq_ignore_ascii_case("http"))
+        .map_or("https", |_| "http");
+    let control_url = if let Some(explicit) = params
+        .get("login_server")
+        .or_else(|| params.get("login-server"))
+        .or_else(|| params.get("control_url"))
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit.clone())
+    } else if !host_port.is_empty() {
+        Some(format!("{scheme}://{host_port}"))
+    } else {
+        None
+    };
+
+    let tag = frag
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tailscale".to_owned());
+
+    let bool_param = |k: &str| {
+        params
+            .get(k)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    };
+
+    OutboundConfig {
+        tag,
+        detour: None,
+        sockopt: None,
+        finalmask: None,
+        settings: OutboundSettings::Tailscale {
+            control_url,
+            auth_key,
+            hostname: params.get("hostname").cloned(),
+            state_dir: params
+                .get("state_dir")
+                .or_else(|| params.get("state-dir"))
+                .map(std::path::PathBuf::from),
+            ephemeral: bool_param("ephemeral"),
+            exit_node: params
+                .get("exit_node")
+                .or_else(|| params.get("exit-node"))
+                .cloned(),
+            exit_node_allow_lan_access: bool_param("exit_node_allow_lan_access"),
+            accept_routes: params
+                .get("accept_routes")
+                .is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            udp_timeout_secs: params.get("udp_timeout").and_then(|v| v.parse().ok()),
+        },
+    }
 }

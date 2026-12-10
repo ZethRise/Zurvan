@@ -28,7 +28,9 @@ pub use control::{
     DEFAULT_CONTROL_URL, DerpMap, DerpNode, DerpRegion, MagicDnsConfig, MapRequest, NetMap,
     RegisterRequest, TS2021_MSG_HANDSHAKE_INIT, TS2021_MSG_HANDSHAKE_RESP, TS2021_MSG_TRANSPORT,
     TS2021_PROTOCOL_VERSION, TailscaleControlConfig, TailscaleNodeState, TailscalePeer,
-    decode_ts2021_frame, encode_ts2021_frame, format_ts_key, parse_ts_key,
+    Ts2021NoiseStream, decode_ts2021_frame, encode_ts2021_frame, fetch_control_public_key,
+    format_ts_key, parse_control_url, parse_map_response_json, parse_ts_key,
+    sync_control_plane_once,
 };
 pub use derp::{
     DERP_FRAME_CLIENT_INFO, DERP_FRAME_KEEP_ALIVE, DERP_FRAME_NOTE_PREFERRED,
@@ -190,6 +192,58 @@ impl Inbound for TailscaleInbound {
                 "Tailscale inbound listening"
             );
 
+            let ctrl_cfg = self.control_config();
+            let ctrl_state = self.state.clone();
+            let ctrl_netmap = Arc::clone(&self.netmap);
+            let ctrl_disco = Arc::clone(&self.disco);
+            let ctrl_cancel = cancel.child_token();
+            let advertised_ep = if local_addr.ip().is_unspecified() {
+                parse_control_url(&self.config.control_url)
+                    .ok()
+                    .and_then(|(_, h, _)| h.parse::<IpAddr>().ok())
+                    .map(|ip| vec![SocketAddr::new(ip, local_addr.port()).to_string()])
+                    .unwrap_or_default()
+            } else {
+                vec![local_addr.to_string()]
+            };
+            let ctrl_task = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = ctrl_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            match sync_control_plane_once(
+                                &ctrl_cfg,
+                                &ctrl_state,
+                                advertised_ep.clone(),
+                                Duration::from_secs(15),
+                            ).await {
+                                Ok(nm) => {
+                                    info!(
+                                        addrs = ?nm.self_addresses,
+                                        peers = nm.peers.len(),
+                                        "Tailscale inbound synced NetMap from control plane"
+                                    );
+                                    if let Ok(mut d) = ctrl_disco.write() {
+                                        for peer in &nm.peers {
+                                            d.upsert_peer(peer.node_key, peer.home_derp, peer.endpoints.first().copied());
+                                        }
+                                    }
+                                    if let Ok(mut g) = ctrl_netmap.write() {
+                                        *g = nm;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "Tailscale inbound control plane sync failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
             let (stack, mut channels) = TunNetStack::new(TunStackConfig::default());
             let stack = Arc::new(stack);
             let sessions: Arc<Mutex<HashMap<u32, (SocketAddr, WgTransportSession)>>> =
@@ -325,7 +379,9 @@ impl Inbound for TailscaleInbound {
                 }
             }
 
+            ctrl_task.abort();
             egress_task.abort();
+            let _ = ctrl_task.await;
             let _ = egress_task.await;
             Ok(())
         })
@@ -368,6 +424,7 @@ pub struct TailscaleOutbound {
     state: TailscaleNodeState,
     netmap: Arc<RwLock<NetMap>>,
     disco: Arc<RwLock<DiscoEndpointTable>>,
+    sync_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for TailscaleOutbound {
@@ -392,7 +449,37 @@ impl TailscaleOutbound {
             state,
             netmap: Arc::new(RwLock::new(initial_map)),
             disco: Arc::new(RwLock::new(DiscoEndpointTable::new())),
+            sync_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub async fn sync_now(&self) -> Result<()> {
+        let _guard = self.sync_lock.lock().await;
+        let ctrl_cfg = TailscaleControlConfig {
+            control_url: self.config.control_url.clone(),
+            auth_key: self.config.auth_key.clone(),
+            hostname: self.config.hostname.clone(),
+            ephemeral: self.config.ephemeral,
+            advertise_exit_node: false,
+            advertise_routes: Vec::new(),
+        };
+        let nm = sync_control_plane_once(&ctrl_cfg, &self.state, Vec::new(), Duration::from_secs(15)).await?;
+        info!(
+            tag = %self.config.tag,
+            addrs = ?nm.self_addresses,
+            peers = nm.peers.len(),
+            "Tailscale outbound synced NetMap from control plane"
+        );
+        self.update_netmap(nm);
+        Ok(())
+    }
+
+    async fn ensure_synced(&self) -> Result<()> {
+        let needs_sync = self.netmap.read().map_or(true, |m| m.peers.is_empty());
+        if needs_sync {
+            self.sync_now().await?;
+        }
+        Ok(())
     }
 
     pub const fn node_state(&self) -> &TailscaleNodeState {
@@ -491,6 +578,7 @@ impl Outbound for TailscaleOutbound {
 
     fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
+            self.ensure_synced().await?;
             let (wg, effective_dest) = self.build_peer_wg_outbound(&meta.destination)?;
             let mut next_meta = meta.clone();
             next_meta.destination = effective_dest;
@@ -500,6 +588,7 @@ impl Outbound for TailscaleOutbound {
 
     fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move {
+            self.ensure_synced().await?;
             let (wg, effective_dest) = self.build_peer_wg_outbound(&meta.destination)?;
             let mut next_meta = meta.clone();
             next_meta.destination = effective_dest;

@@ -13,6 +13,7 @@ use crate::kex::X25519Keypair;
 
 pub const DNSTT_NOISE_PROLOGUE: &[u8] = b"dnstt 2020-04-13";
 pub const NOISE_NK_PROTOCOL_NAME: &[u8] = b"Noise_NK_25519_ChaChaPoly_BLAKE2s";
+pub const NOISE_IK_PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const MAX_NOISE_MESSAGE_LEN: usize = 65535;
 pub const MAX_NOISE_PLAINTEXT_LEN: usize = MAX_NOISE_MESSAGE_LEN - 16;
 
@@ -366,6 +367,65 @@ impl NoiseNkInitiator {
         self.symmetric.mix_hash(&re);
         let ee = self.e.diffie_hellman(&re);
         self.symmetric.mix_key(ee.as_bytes());
+        let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
+        let (send, recv) = self.symmetric.split();
+        Ok((payload, NoiseTransport { send, recv }))
+    }
+}
+
+pub struct NoiseIkInitiator {
+    symmetric: SymmetricState,
+    s: X25519Keypair,
+    e: X25519Keypair,
+    rs: [u8; 32],
+}
+
+impl std::fmt::Debug for NoiseIkInitiator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoiseIkInitiator").finish()
+    }
+}
+
+impl NoiseIkInitiator {
+    pub fn new(prologue: &[u8], client_static: X25519Keypair, server_static_pub: [u8; 32]) -> Self {
+        let mut symmetric = SymmetricState::new(NOISE_IK_PROTOCOL_NAME);
+        symmetric.mix_hash(prologue);
+        symmetric.mix_hash(&server_static_pub);
+        Self {
+            symmetric,
+            s: client_static,
+            e: X25519Keypair::generate(),
+            rs: server_static_pub,
+        }
+    }
+
+    pub fn write_message_1(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        let e_pub = *self.e.public_bytes();
+        self.symmetric.mix_hash(&e_pub);
+        let es = self.e.diffie_hellman(&self.rs);
+        self.symmetric.mix_key(es.as_bytes());
+        let enc_s = self.symmetric.encrypt_and_hash(self.s.public_bytes())?;
+        let ss = self.s.diffie_hellman(&self.rs);
+        self.symmetric.mix_key(ss.as_bytes());
+        let enc_payload = self.symmetric.encrypt_and_hash(payload)?;
+        let mut msg = Vec::with_capacity(32 + enc_s.len() + enc_payload.len());
+        msg.extend_from_slice(&e_pub);
+        msg.extend_from_slice(&enc_s);
+        msg.extend_from_slice(&enc_payload);
+        Ok(msg)
+    }
+
+    pub fn read_message_2(mut self, message: &[u8]) -> Result<(Vec<u8>, NoiseTransport)> {
+        if message.len() < 32 + 16 {
+            return Err(ZurvanError::Protocol("noise IK message 2 truncated".into()));
+        }
+        let mut re = [0_u8; 32];
+        re.copy_from_slice(&message[..32]);
+        self.symmetric.mix_hash(&re);
+        let ee = self.e.diffie_hellman(&re);
+        self.symmetric.mix_key(ee.as_bytes());
+        let se = self.s.diffie_hellman(&re);
+        self.symmetric.mix_key(se.as_bytes());
         let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
         let (send, recv) = self.symmetric.split();
         Ok((payload, NoiseTransport { send, recv }))
