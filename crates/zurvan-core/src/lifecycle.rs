@@ -1432,11 +1432,16 @@ fn build_outbounds_full(
 
     for ob in &cfg.outbounds {
         let built: Arc<dyn zurvan_common::Outbound> = match &ob.settings {
-            OutboundSettings::Direct { .. } => {
-                Arc::new(DirectOutbound::new(DirectOutboundConfig {
+            OutboundSettings::Direct { bind_interface, .. } => {
+                let mut direct_cfg = DirectOutboundConfig {
                     tag: ob.tag.clone(),
                     ..DirectOutboundConfig::default()
-                }))
+                };
+                if let Some(iface) = bind_interface {
+                    direct_cfg.happy_eyeballs.tcp_options.bind_interface = Some(iface.clone());
+                    direct_cfg.happy_eyeballs.udp_options.bind_interface = Some(iface.clone());
+                }
+                Arc::new(DirectOutbound::new(direct_cfg))
             }
             OutboundSettings::Block { mode } => {
                 let m = match mode {
@@ -2407,20 +2412,30 @@ fn build_finalmask_steps(
                         zurvan_transport::FragmentPackets::Range { from, to }
                     }
                 };
-                let (lmin, lmax) = lengths
+                let parsed_lengths: Vec<(usize, usize)> = lengths
                     .as_deref()
-                    .and_then(|s| zurvan_transport::parse_range_usize(s).ok())
-                    .unwrap_or((10, 20));
-                let (dmin, dmax) = delays
+                    .map(|s| {
+                        s.split(',')
+                            .filter_map(|part| zurvan_transport::parse_range_usize(part).ok())
+                            .collect()
+                    })
+                    .filter(|v: &Vec<_>| !v.is_empty())
+                    .unwrap_or_else(|| vec![(10, 20)]);
+                let parsed_delays: Vec<(u64, u64)> = delays
                     .as_deref()
-                    .and_then(|s| zurvan_transport::parse_range_u64(s).ok())
-                    .unwrap_or((1, 5));
+                    .map(|s| {
+                        s.split(',')
+                            .filter_map(|part| zurvan_transport::parse_range_u64(part).ok())
+                            .collect()
+                    })
+                    .filter(|v: &Vec<_>| !v.is_empty())
+                    .unwrap_or_else(|| vec![(1, 5)]);
                 let ms = max_split.unwrap_or(0);
                 out.push(zurvan_transport::TcpFinalmaskStep::Fragment(
                     zurvan_transport::TcpFinalmaskFragmentConfig {
                         packets: pkt,
-                        lengths: vec![(lmin, lmax)],
-                        delays_ms: vec![(dmin, dmax)],
+                        lengths: parsed_lengths,
+                        delays_ms: parsed_delays,
                         max_split: (ms, ms),
                     },
                 ));
