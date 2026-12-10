@@ -464,6 +464,123 @@ impl Outbound for ShadowTlsOutbound {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ShadowTlsInboundConfig {
+    pub tag: String,
+    pub bind_addr: std::net::SocketAddr,
+    pub version: u8,
+    pub handshake_server: String,
+    pub handshake_port: u16,
+    pub passwords: Vec<String>,
+    pub detour_target: Option<zurvan_common::Address>,
+}
+
+pub struct ShadowTlsInbound {
+    config: ShadowTlsInboundConfig,
+    handler: std::sync::Arc<dyn crate::inbound::SessionHandler>,
+}
+
+impl std::fmt::Debug for ShadowTlsInbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsInbound")
+            .field("tag", &self.config.tag)
+            .field("bind_addr", &self.config.bind_addr)
+            .field("version", &self.config.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShadowTlsInbound {
+    pub const fn new(
+        config: ShadowTlsInboundConfig,
+        handler: std::sync::Arc<dyn crate::inbound::SessionHandler>,
+    ) -> Self {
+        Self { config, handler }
+    }
+}
+
+impl zurvan_common::Inbound for ShadowTlsInbound {
+    fn tag(&self) -> &str {
+        &self.config.tag
+    }
+
+    fn start(&self, cancel: tokio_util::sync::CancellationToken) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let listener = tokio::net::TcpListener::bind(self.config.bind_addr).await?;
+            tracing::info!(
+                tag = %self.config.tag,
+                addr = %self.config.bind_addr,
+                version = self.config.version,
+                "ShadowTLS inbound listening"
+            );
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let (mut client, peer) = res?;
+                        let cfg = self.config.clone();
+                        let handler = std::sync::Arc::clone(&self.handler);
+                        let conn_cancel = cancel.child_token();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                            let mut ch = vec![0_u8; 4096];
+                            let Ok(n) = client.read(&mut ch).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            let matched_pw = cfg
+                                .passwords
+                                .iter()
+                                .find(|pw| verify_shadowtls_client_hello_session_id(&ch[..n], pw))
+                                .cloned();
+                            let Ok(mut decoy) = zurvan_net::connect_tcp_host(
+                                &cfg.handshake_server,
+                                cfg.handshake_port,
+                                Duration::from_secs(10),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if decoy.write_all(&ch[..n]).await.is_err() {
+                                return;
+                            }
+                            if let Some(password) = matched_pw {
+                                let mut sh = vec![0_u8; 4096];
+                                let Ok(m) = decoy.read(&mut sh).await else { return };
+                                if m == 0 || client.write_all(&sh[..m]).await.is_err() {
+                                    return;
+                                }
+                                let salt = extract_tls_server_hello_random(&sh[..m])
+                                    .map_or_else(|| cfg.handshake_server.as_bytes().to_vec(), |r| r.to_vec());
+                                let hmac = ShadowTlsHmac::new(&password, &salt);
+                                let wrapped = ShadowTlsStream::new(client, hmac);
+                                let dest = cfg.detour_target.unwrap_or_else(|| {
+                                    zurvan_common::Address::from_domain(
+                                        cfg.handshake_server.clone(),
+                                        cfg.handshake_port,
+                                    )
+                                });
+                                let meta = SessionMeta::new(
+                                    zurvan_common::Network::Tcp,
+                                    peer,
+                                    dest,
+                                    cfg.tag.as_str(),
+                                );
+                                let _ = handler.handle_tcp(meta, Box::new(wrapped), conn_cancel).await;
+                            } else {
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut decoy).await;
+                            }
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -209,12 +209,76 @@ fn parse_tcp_options(opts: &[u8]) -> (Option<u16>, Option<u8>) {
     (mss, wscale)
 }
 
+pub fn parse_tcp_sack_options(opts: &[u8]) -> (bool, Vec<(u32, u32)>) {
+    let mut sack_permitted = false;
+    let mut blocks = Vec::new();
+    let mut i = 0_usize;
+    while i < opts.len() {
+        match opts[i] {
+            0 => break,
+            1 => i += 1,
+            4 if i + 2 <= opts.len() && opts[i + 1] == 2 => {
+                sack_permitted = true;
+                i += 2;
+            }
+            5 if i + 2 <= opts.len() => {
+                let len = usize::from(opts[i + 1]);
+                if len < 2 || i + len > opts.len() {
+                    break;
+                }
+                let mut j = i + 2;
+                while j + 8 <= i + len {
+                    let left = u32::from_be_bytes([opts[j], opts[j + 1], opts[j + 2], opts[j + 3]]);
+                    let right =
+                        u32::from_be_bytes([opts[j + 4], opts[j + 5], opts[j + 6], opts[j + 7]]);
+                    blocks.push((left, right));
+                    j += 8;
+                }
+                i += len;
+            }
+            _ => {
+                if i + 1 >= opts.len() {
+                    break;
+                }
+                let len = usize::from(opts[i + 1]);
+                if len < 2 {
+                    break;
+                }
+                i += len;
+            }
+        }
+    }
+    (sack_permitted, blocks)
+}
+
+pub fn build_tcp_sack_option(blocks: &[(u32, u32)]) -> Vec<u8> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let count = blocks.len().min(4);
+    let opt_len = (2 + count * 8) as u8;
+    let mut out = Vec::with_capacity(usize::from(opt_len) + 2);
+    out.push(1);
+    out.push(1);
+    out.push(5);
+    out.push(opt_len);
+    for &(left, right) in blocks.iter().take(count) {
+        out.extend_from_slice(&left.to_be_bytes());
+        out.extend_from_slice(&right.to_be_bytes());
+    }
+    out
+}
+
 pub fn build_syn_ack_options(mss: u16, wscale: Option<u8>) -> Vec<u8> {
-    let mut opts = Vec::with_capacity(8);
+    let mut opts = Vec::with_capacity(12);
     let [hi, lo] = mss.to_be_bytes();
     opts.extend_from_slice(&[2, 4, hi, lo]);
+    opts.extend_from_slice(&[4, 2]);
     if let Some(shift) = wscale {
         opts.extend_from_slice(&[1, 3, 3, shift.min(14)]);
+    }
+    while !opts.len().is_multiple_of(4) {
+        opts.push(1);
     }
     opts
 }

@@ -5,6 +5,7 @@ pub mod device;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod nat64;
 pub mod packet;
 pub mod route;
 pub mod stack;
@@ -21,10 +22,12 @@ pub use device::{
 pub use linux::LinuxTunDevice;
 #[cfg(target_os = "macos")]
 pub use macos::{MacOsTunDevice, is_root};
+pub use nat64::{Nat64Translator, WELL_KNOWN_NAT64_PREFIX};
 pub use packet::{
     IcmpPacketView, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView,
     UdpPacketView, build_icmp_echo_reply, build_syn_ack_options, build_tcp_packet,
-    build_tcp_packet_with_options, build_udp_packet, parse_ip_packet, tcp_flags,
+    build_tcp_packet_with_options, build_tcp_sack_option, build_udp_packet, parse_ip_packet,
+    parse_tcp_sack_options, tcp_flags,
 };
 pub use route::{RollbackExecutor, RouteAction, RouteGuard, TunRouteConfig, build_route_plan};
 pub use stack::{

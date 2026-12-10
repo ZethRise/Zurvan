@@ -777,6 +777,88 @@ impl<S: ProxyStream> ProxyStream for MergeStream<S> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderCustomMask {
+    pub client_prefix: Vec<u8>,
+    pub server_prefix: Vec<u8>,
+}
+
+impl HeaderCustomMask {
+    pub fn wrap_outbound(&self, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.client_prefix.len() + payload.len());
+        out.extend_from_slice(&self.client_prefix);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub fn unwrap_inbound<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+        data.strip_prefix(self.server_prefix.as_slice())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SudokuMask {
+    pub key: [u8; 32],
+    pub ascii_bias: bool,
+}
+
+impl SudokuMask {
+    pub fn new(password: &str, ascii_bias: bool) -> Self {
+        let hash = blake3::hash(password.as_bytes());
+        Self {
+            key: *hash.as_bytes(),
+            ascii_bias,
+        }
+    }
+
+    pub fn encode(&self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() * 2);
+        for (i, &b) in data.iter().enumerate() {
+            let k = self.key[i % 32];
+            let x = b ^ k;
+            if self.ascii_bias {
+                out.push(0x41 + (x >> 4));
+                out.push(0x61 + (x & 0x0f));
+            } else {
+                out.push(x);
+            }
+        }
+        out
+    }
+
+    pub fn decode(&self, data: &[u8]) -> Result<Vec<u8>> {
+        if self.ascii_bias {
+            if !data.len().is_multiple_of(2) {
+                return Err(ZurvanError::Protocol("sudoku masked payload odd length".into()));
+            }
+            let mut out = Vec::with_capacity(data.len() / 2);
+            for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+                if !(0x41..=0x50).contains(&pair[0]) || !(0x61..=0x70).contains(&pair[1]) {
+                    return Err(ZurvanError::Protocol("invalid sudoku ASCII nibble".into()));
+                }
+                let x = ((pair[0] - 0x41) << 4) | (pair[1] - 0x61);
+                out.push(x ^ self.key[i % 32]);
+            }
+            Ok(out)
+        } else {
+            Ok(data
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ self.key[i % 32])
+                .collect())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuicFinalmaskParams {
+    pub congestion: Option<String>,
+    pub brutal_up_mbps: Option<u64>,
+    pub brutal_down_mbps: Option<u64>,
+    pub udp_hop_ports: Option<String>,
+    pub udp_hop_interval_secs: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -1,4 +1,5 @@
 pub mod domain_trie;
+pub mod logical;
 pub mod process;
 pub mod router;
 pub mod sniff;
@@ -6,6 +7,7 @@ pub mod srs;
 pub mod zrs;
 
 pub use domain_trie::DomainTrie;
+pub use logical::{ExtendedRouteContext, LogicalMode, RoutePredicate};
 pub use process::{
     ProcessInfo, ProcessLookupHook, lookup_process_by_socket, set_process_lookup_hook,
 };

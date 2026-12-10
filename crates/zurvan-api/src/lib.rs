@@ -1,12 +1,22 @@
 #![forbid(unsafe_code)]
 
+pub mod cache_file;
 pub mod clash;
 pub mod management;
 pub mod metrics;
+pub mod services;
+pub mod v2ray_grpc;
 
+pub use cache_file::{CacheFile, CacheFileData};
 pub use clash::ApiServer;
 pub use management::{ControlPlane, DynamicUser, HealthInfo, TrafficStat};
 pub use metrics::{MetricsRegistry, probe_process_resources};
+pub use services::{
+    NtpService, ResolvedServiceConfig, build_sntp_request, parse_sntp_transmit_unix_secs,
+};
+pub use v2ray_grpc::{
+    SsmApiHandler, V2RayApiDispatcher, V2RayServiceKind, decode_grpc_frame, encode_grpc_frame,
+};
 
 #[cfg(test)]
 mod tests {

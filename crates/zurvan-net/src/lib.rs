@@ -6,6 +6,7 @@ pub mod offload;
 pub mod options;
 mod platform;
 pub mod tproxy;
+pub mod uds;
 
 pub use backend::{AsyncTcpListener, IoBackend, IoBackendKind, TokioIoBackend};
 pub use dial_mode::{
@@ -35,6 +36,9 @@ pub use tproxy::{
     TproxyConfig, TproxyGuard, TproxyRollbackExecutor, enable_udp_recv_origdstaddr,
     generate_nftables_ruleset, generate_tproxy_ip_rules, get_original_dst, recv_tproxy_udp,
 };
+pub use uds::UdsAddress;
+#[cfg(unix)]
+pub use uds::{bind_uds_listener, connect_uds};
 
 #[cfg(test)]
 mod tests {

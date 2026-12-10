@@ -873,7 +873,12 @@ fn spawn_live_inbound(
                 Some(TransportConfig::Grpc { service_name }) => ServerTransport::Grpc {
                     service_name: service_name.clone().unwrap_or_default(),
                 },
-                Some(TransportConfig::TcpHttp { .. }) | None => ServerTransport::Raw,
+                Some(
+                    TransportConfig::TcpHttp { .. }
+                    | TransportConfig::Mkcp { .. }
+                    | TransportConfig::Meek { .. },
+                )
+                | None => ServerTransport::Raw,
             };
             Arc::new(VmessInbound::new(
                 tag.clone(),
@@ -1163,6 +1168,91 @@ fn spawn_live_inbound(
                 handler,
             ))
         }
+        InboundSettings::Masque { tls } => {
+            let (cert_pem, key_pem) = load_pem_pair(tls)?;
+            Arc::new(zurvan_proto::MasqueInbound::new(
+                zurvan_proto::MasqueInboundConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    cert_pem,
+                    key_pem,
+                },
+                handler,
+            ))
+        }
+        InboundSettings::Naive { users, tls } => {
+            let (cert_pem, key_pem) = load_pem_pair(tls)?;
+            Arc::new(zurvan_proto::NaiveInbound::new(
+                zurvan_proto::NaiveInboundConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    users: users
+                        .iter()
+                        .map(|u| (u.username.clone(), u.password.expose().to_owned()))
+                        .collect(),
+                    cert_pem,
+                    key_pem,
+                },
+                handler,
+            ))
+        }
+        InboundSettings::ShadowTls {
+            version,
+            handshake_server,
+            handshake_port,
+            passwords,
+            detour,
+        } => Arc::new(zurvan_proto::ShadowTlsInbound::new(
+            zurvan_proto::ShadowTlsInboundConfig {
+                tag: tag.clone(),
+                bind_addr,
+                version: *version,
+                handshake_server: handshake_server.clone(),
+                handshake_port: *handshake_port,
+                passwords: passwords.iter().map(|p| p.expose().to_owned()).collect(),
+                detour_target: detour
+                    .as_deref()
+                    .and_then(|d| d.parse::<zurvan_common::Address>().ok()),
+            },
+            handler,
+        )),
+        InboundSettings::Hysteria1 {
+            auth_str,
+            up_mbps,
+            down_mbps,
+            tls,
+        } => {
+            let (cert_pem, key_pem) = load_pem_pair(tls)?;
+            Arc::new(zurvan_proto::Hysteria1Inbound::new(
+                zurvan_proto::Hysteria1InboundConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    auth_str: auth_str
+                        .as_ref()
+                        .map(|s| s.expose().to_owned())
+                        .unwrap_or_default(),
+                    up_mbps: up_mbps.unwrap_or(100),
+                    down_mbps: down_mbps.unwrap_or(100),
+                    cert_pem,
+                    key_pem,
+                },
+                handler,
+            ))
+        }
+        InboundSettings::Mieru {
+            username,
+            password,
+            mtu,
+        } => Arc::new(zurvan_proto::MieruInbound::new(
+            zurvan_proto::MieruInboundConfig {
+                tag: tag.clone(),
+                bind_addr,
+                username: username.clone(),
+                password: password.expose().to_owned(),
+                mtu: *mtu,
+            },
+            handler,
+        )),
     };
 
     let handle = tokio::spawn(async move {
@@ -1196,6 +1286,19 @@ fn build_sni_cert_resolver(
         Some(cert_key),
         std::collections::HashMap::new(),
     ))
+}
+
+fn load_pem_pair(tls: &zurvan_config::TlsServerConfig) -> Result<(Vec<u8>, Vec<u8>)> {
+    if let (Some(cert_p), Some(key_p)) = (&tls.certificate_path, &tls.key_path) {
+        let cert = std::fs::read(cert_p)?;
+        let key = std::fs::read(key_p)?;
+        return Ok((cert, key));
+    }
+    let sni = tls
+        .server_name
+        .clone()
+        .unwrap_or_else(|| "localhost".to_owned());
+    zurvan_tls::generate_self_signed_pem(vec![sni])
 }
 
 fn build_tls_server_opt(
@@ -1903,6 +2006,183 @@ fn build_outbounds_full(
                 ts_outbounds.push((Arc::clone(&ts_arc), auth_key.is_none()));
                 ts_arc
             }
+            OutboundSettings::Masque {
+                server,
+                server_port,
+                sni,
+                uri_template,
+                mtu,
+            } => Arc::new(zurvan_proto::MasqueOutbound::new(
+                zurvan_proto::MasqueOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    sni: sni.clone().unwrap_or_else(|| server.clone()),
+                    uri_template: uri_template
+                        .clone()
+                        .unwrap_or_else(|| "/.well-known/masque/ip/*/*/".to_owned()),
+                    mtu: mtu.unwrap_or(1280),
+                    ..zurvan_proto::MasqueOutboundConfig::default()
+                },
+            )),
+            OutboundSettings::Naive {
+                server,
+                server_port,
+                username,
+                password,
+                sni,
+                insecure,
+                padding,
+            } => {
+                let mut n = zurvan_proto::NaiveOutbound::new(zurvan_proto::NaiveOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    username: username.clone().unwrap_or_default(),
+                    password: password
+                        .as_ref()
+                        .map(|p| p.expose().to_owned())
+                        .unwrap_or_default(),
+                    sni: sni.clone().unwrap_or_else(|| server.clone()),
+                    insecure: *insecure,
+                    padding: *padding,
+                    connect_timeout: Duration::from_secs(10),
+                });
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    n = n.with_dialer(dialer);
+                }
+                Arc::new(n)
+            }
+            OutboundSettings::Tor {
+                executable_path,
+                data_directory,
+                extra_args,
+                socks_addr,
+            } => {
+                let parsed_socks = socks_addr
+                    .as_deref()
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9050)));
+                Arc::new(zurvan_proto::TorOutbound::new(
+                    zurvan_proto::TorOutboundConfig {
+                        tag: ob.tag.clone(),
+                        executable_path: executable_path.clone(),
+                        data_directory: data_directory.clone(),
+                        extra_args: extra_args.clone(),
+                        socks_addr: parsed_socks,
+                        ..zurvan_proto::TorOutboundConfig::default()
+                    },
+                ))
+            }
+            OutboundSettings::Hysteria1 {
+                server,
+                server_port,
+                sni,
+                auth_str,
+                obfs,
+                up_mbps,
+                down_mbps,
+                insecure,
+            } => Arc::new(zurvan_proto::Hysteria1Outbound::new(
+                zurvan_proto::Hysteria1OutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    sni: sni.clone().unwrap_or_else(|| server.clone()),
+                    auth_str: auth_str
+                        .as_ref()
+                        .map(|s| s.expose().to_owned())
+                        .unwrap_or_default(),
+                    obfs: obfs.as_ref().map(|s| s.expose().to_owned()),
+                    up_mbps: up_mbps.unwrap_or(50),
+                    down_mbps: down_mbps.unwrap_or(100),
+                    insecure: *insecure,
+                    connect_timeout: Duration::from_secs(10),
+                },
+            )),
+            OutboundSettings::Mieru {
+                server,
+                server_port,
+                username,
+                password,
+                mtu,
+            } => {
+                let mut m = zurvan_proto::MieruOutbound::new(zurvan_proto::MieruOutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    username: username.clone(),
+                    password: password.expose().to_owned(),
+                    mtu: *mtu,
+                    connect_timeout: Duration::from_secs(10),
+                });
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    m = m.with_dialer(dialer);
+                }
+                Arc::new(m)
+            }
+            OutboundSettings::OpenVpn {
+                server,
+                server_port,
+                username,
+                password,
+                sni,
+            } => {
+                let mut ov =
+                    zurvan_proto::OpenVpnOutbound::new(zurvan_proto::OpenVpnOutboundConfig {
+                        tag: ob.tag.clone(),
+                        server: server.clone(),
+                        server_port: *server_port,
+                        username: username.clone(),
+                        password: password.as_ref().map(|p| p.expose().to_owned()),
+                        sni: sni.clone().unwrap_or_else(|| server.clone()),
+                        connect_timeout: Duration::from_secs(10),
+                    });
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    ov = ov.with_dialer(dialer);
+                }
+                Arc::new(ov)
+            }
+            OutboundSettings::OpenConnect {
+                server,
+                server_port,
+                sni,
+                cookie,
+            } => {
+                let mut oc = zurvan_proto::OpenConnectOutbound::new(
+                    zurvan_proto::OpenConnectOutboundConfig {
+                        tag: ob.tag.clone(),
+                        server: server.clone(),
+                        server_port: *server_port,
+                        sni: sni.clone().unwrap_or_else(|| server.clone()),
+                        cookie: cookie
+                            .as_ref()
+                            .map(|c| c.expose().to_owned())
+                            .unwrap_or_default(),
+                        connect_timeout: Duration::from_secs(10),
+                    },
+                );
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    oc = oc.with_dialer(dialer);
+                }
+                Arc::new(oc)
+            }
             OutboundSettings::Hysteria2 {
                 server,
                 server_port,
@@ -2433,13 +2713,48 @@ async fn prewarm_and_collect_outbound_ips(cfg: &Config) -> Vec<IpAddr> {
                     }
                 }
             }
+            OutboundSettings::Masque {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Naive {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Hysteria1 {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::Mieru {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::OpenVpn {
+                server,
+                server_port,
+                ..
+            }
+            | OutboundSettings::OpenConnect {
+                server,
+                server_port,
+                ..
+            } => {
+                if server.parse::<IpAddr>().is_err() && !server.is_empty() {
+                    targets.push((server.clone(), *server_port));
+                }
+            }
             OutboundSettings::Direct { .. }
             | OutboundSettings::Block { .. }
             | OutboundSettings::Selector { .. }
             | OutboundSettings::UrlTest { .. }
             | OutboundSettings::Fallback { .. }
             | OutboundSettings::LoadBalance { .. }
-            | OutboundSettings::Tailscale { .. } => {}
+            | OutboundSettings::Tailscale { .. }
+            | OutboundSettings::Tor { .. } => {}
         }
     }
 

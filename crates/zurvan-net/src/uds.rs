@@ -1,0 +1,100 @@
+use std::path::PathBuf;
+
+use zurvan_common::{Result, ZurvanError};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdsAddress {
+    Path { path: PathBuf, mode: Option<u32> },
+    Abstract(String),
+    PaddedAbstract(String),
+}
+
+impl UdsAddress {
+    pub fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if let Some(rest) = trimmed.strip_prefix("@@") {
+            return Some(Self::PaddedAbstract(rest.to_owned()));
+        }
+        if let Some(rest) = trimmed.strip_prefix('@') {
+            return Some(Self::Abstract(rest.to_owned()));
+        }
+        if trimmed.starts_with('/') {
+            if let Some((p, mode_str)) = trimmed.rsplit_once(',')
+                && let Ok(mode) = u32::from_str_radix(mode_str.trim(), 8)
+            {
+                return Some(Self::Path {
+                    path: PathBuf::from(p),
+                    mode: Some(mode),
+                });
+            }
+            return Some(Self::Path {
+                path: PathBuf::from(trimmed),
+                mode: None,
+            });
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+pub fn bind_uds_listener(addr: &UdsAddress) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    match addr {
+        UdsAddress::Path { path, mode } => {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            let listener = tokio::net::UnixListener::bind(path).map_err(ZurvanError::Io)?;
+            if let Some(m) = mode {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(*m))
+                    .map_err(ZurvanError::Io)?;
+            }
+            Ok(listener)
+        }
+        UdsAddress::Abstract(name) => {
+            let mut raw = Vec::with_capacity(1 + name.len());
+            raw.push(0);
+            raw.extend_from_slice(name.as_bytes());
+            let os_path = std::ffi::OsStr::from_bytes(&raw);
+            tokio::net::UnixListener::bind(os_path).map_err(ZurvanError::Io)
+        }
+        UdsAddress::PaddedAbstract(name) => {
+            let mut raw = vec![0_u8; 108];
+            let take = name.len().min(107);
+            raw[1..=take].copy_from_slice(&name.as_bytes()[..take]);
+            let os_path = std::ffi::OsStr::from_bytes(&raw);
+            tokio::net::UnixListener::bind(os_path).map_err(ZurvanError::Io)
+        }
+    }
+}
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
+
+#[cfg(unix)]
+pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
+    match addr {
+        UdsAddress::Path { path, .. } => {
+            tokio::net::UnixStream::connect(path).await.map_err(ZurvanError::Io)
+        }
+        UdsAddress::Abstract(name) => {
+            let mut raw = Vec::with_capacity(1 + name.len());
+            raw.push(0);
+            raw.extend_from_slice(name.as_bytes());
+            let os_path = std::ffi::OsStr::from_bytes(&raw);
+            tokio::net::UnixStream::connect(os_path)
+                .await
+                .map_err(ZurvanError::Io)
+        }
+        UdsAddress::PaddedAbstract(name) => {
+            let mut raw = vec![0_u8; 108];
+            let take = name.len().min(107);
+            raw[1..=take].copy_from_slice(&name.as_bytes()[..take]);
+            let os_path = std::ffi::OsStr::from_bytes(&raw);
+            tokio::net::UnixStream::connect(os_path)
+                .await
+                .map_err(ZurvanError::Io)
+        }
+    }
+}

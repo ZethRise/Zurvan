@@ -1,3 +1,4 @@
+pub mod balancer;
 pub mod lifecycle;
 pub mod observatory;
 pub mod outbound;
@@ -8,6 +9,7 @@ pub mod sysproxy;
 pub mod tproxy_inbound;
 pub mod tun_inbound;
 
+pub use balancer::{BalancerGroup, BalancerStrategy, LeastLoadConfig, NodeHealth};
 pub use lifecycle::{
     CoreSnapshot, ListenerDiff, ListenerSpec, SignalEvent, ZurvanEngine,
     build_outbounds_from_config, build_outbounds_with_observatory, diff_listeners,

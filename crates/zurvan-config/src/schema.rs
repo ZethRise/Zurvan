@@ -28,6 +28,15 @@ pub struct Config {
     pub api: Option<ApiConfig>,
 
     #[serde(default)]
+    pub reverse: Option<ReverseConfig>,
+
+    #[serde(default)]
+    pub policy: Option<PolicyConfig>,
+
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
+
+    #[serde(default)]
     pub experimental: ExperimentalConfig,
 }
 
@@ -316,6 +325,40 @@ pub enum InboundSettings {
         advertise_routes: Vec<String>,
         #[serde(default)]
         accept_routes: bool,
+    },
+    Masque {
+        tls: TlsServerConfig,
+    },
+    Naive {
+        #[serde(default)]
+        users: Vec<AuthUser>,
+        tls: TlsServerConfig,
+    },
+    ShadowTls {
+        #[serde(default = "default_shadowtls_version")]
+        version: u8,
+        handshake_server: String,
+        #[serde(default = "default_https_port")]
+        handshake_port: u16,
+        #[serde(default)]
+        passwords: Vec<SecretString>,
+        #[serde(default)]
+        detour: Option<String>,
+    },
+    Hysteria1 {
+        #[serde(default)]
+        auth_str: Option<SecretString>,
+        #[serde(default)]
+        up_mbps: Option<u64>,
+        #[serde(default)]
+        down_mbps: Option<u64>,
+        tls: TlsServerConfig,
+    },
+    Mieru {
+        username: String,
+        password: SecretString,
+        #[serde(default = "default_mieru_mtu")]
+        mtu: usize,
     },
 }
 
@@ -679,6 +722,85 @@ pub enum OutboundSettings {
         #[serde(default)]
         derp_only: bool,
     },
+    Masque {
+        server: String,
+        #[serde(default = "default_https_port")]
+        server_port: u16,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        uri_template: Option<String>,
+        #[serde(default)]
+        mtu: Option<u16>,
+    },
+    Naive {
+        server: String,
+        #[serde(default = "default_https_port")]
+        server_port: u16,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<SecretString>,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        insecure: bool,
+        #[serde(default = "default_true")]
+        padding: bool,
+    },
+    Tor {
+        #[serde(default)]
+        executable_path: Option<PathBuf>,
+        #[serde(default)]
+        data_directory: Option<PathBuf>,
+        #[serde(default)]
+        extra_args: Vec<String>,
+        #[serde(default)]
+        socks_addr: Option<String>,
+    },
+    Hysteria1 {
+        server: String,
+        server_port: u16,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        auth_str: Option<SecretString>,
+        #[serde(default)]
+        obfs: Option<SecretString>,
+        #[serde(default)]
+        up_mbps: Option<u64>,
+        #[serde(default)]
+        down_mbps: Option<u64>,
+        #[serde(default)]
+        insecure: bool,
+    },
+    Mieru {
+        server: String,
+        server_port: u16,
+        username: String,
+        password: SecretString,
+        #[serde(default = "default_mieru_mtu")]
+        mtu: usize,
+    },
+    OpenVpn {
+        server: String,
+        server_port: u16,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<SecretString>,
+        #[serde(default)]
+        sni: Option<String>,
+    },
+    OpenConnect {
+        server: String,
+        #[serde(default = "default_https_port")]
+        server_port: u16,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        cookie: Option<SecretString>,
+    },
     DnsTunnel {
         protocol: DnsTunnelProtocol,
         domain: String,
@@ -905,6 +1027,28 @@ pub enum TransportConfig {
         #[serde(default)]
         service_name: Option<String>,
     },
+    Mkcp {
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default)]
+        tti_ms: Option<u16>,
+        #[serde(default)]
+        uplink_capacity_mbps: Option<u32>,
+        #[serde(default)]
+        downlink_capacity_mbps: Option<u32>,
+        #[serde(default)]
+        congestion: bool,
+        #[serde(default)]
+        seed: Option<String>,
+    },
+    Meek {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1030,6 +1174,10 @@ pub struct ExperimentalConfig {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_half_close_timeout_secs")]
     pub half_close_timeout_secs: u64,
+    #[serde(default)]
+    pub cache_file: Option<CacheFileConfig>,
+    #[serde(default)]
+    pub v2ray_api: Option<V2RayApiConfig>,
 }
 
 impl Default for ExperimentalConfig {
@@ -1043,8 +1191,145 @@ impl Default for ExperimentalConfig {
             handshake_timeout_secs: default_handshake_timeout_secs(),
             idle_timeout_secs: default_idle_timeout_secs(),
             half_close_timeout_secs: default_half_close_timeout_secs(),
+            cache_file: None,
+            v2ray_api: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReverseConfig {
+    #[serde(default)]
+    pub bridges: Vec<ReverseEntry>,
+    #[serde(default)]
+    pub portals: Vec<ReverseEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReverseEntry {
+    pub tag: String,
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub levels: std::collections::BTreeMap<u32, PolicyLevelConfig>,
+    #[serde(default)]
+    pub system: PolicySystemConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyLevelConfig {
+    #[serde(default)]
+    pub handshake_secs: Option<u64>,
+    #[serde(default)]
+    pub conn_idle_secs: Option<u64>,
+    #[serde(default)]
+    pub uplink_only_secs: Option<u64>,
+    #[serde(default)]
+    pub downlink_only_secs: Option<u64>,
+    #[serde(default)]
+    pub buffer_size_kb: Option<usize>,
+    #[serde(default)]
+    pub stats_user_uplink: bool,
+    #[serde(default)]
+    pub stats_user_downlink: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySystemConfig {
+    #[serde(default)]
+    pub stats_inbound_uplink: bool,
+    #[serde(default)]
+    pub stats_inbound_downlink: bool,
+    #[serde(default)]
+    pub stats_outbound_uplink: bool,
+    #[serde(default)]
+    pub stats_outbound_downlink: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ServiceConfig {
+    Derp {
+        tag: String,
+        listen: String,
+        listen_port: u16,
+        #[serde(default)]
+        stun_port: Option<u16>,
+        #[serde(default)]
+        tls: Option<TlsServerConfig>,
+    },
+    Ntp {
+        server: String,
+        #[serde(default = "default_ntp_port")]
+        server_port: u16,
+        #[serde(default = "default_ntp_interval_secs")]
+        interval_secs: u64,
+    },
+    Resolved {
+        interface: String,
+        #[serde(default)]
+        dns_servers: Vec<String>,
+        #[serde(default)]
+        domains: Vec<String>,
+    },
+    SsmApi {
+        listen: String,
+        listen_port: u16,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheFileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub store_selected: bool,
+    #[serde(default)]
+    pub store_fakeip: bool,
+    #[serde(default)]
+    pub store_rdrc: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2RayApiConfig {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub stats_inbounds: Vec<String>,
+    #[serde(default)]
+    pub stats_outbounds: Vec<String>,
+    #[serde(default)]
+    pub stats_users: Vec<String>,
+}
+
+const fn default_shadowtls_version() -> u8 {
+    3
+}
+
+const fn default_mieru_mtu() -> usize {
+    1400
+}
+
+const fn default_ntp_port() -> u16 {
+    123
+}
+
+const fn default_ntp_interval_secs() -> u64 {
+    1800
 }
 
 const fn default_log_level() -> LogLevel {

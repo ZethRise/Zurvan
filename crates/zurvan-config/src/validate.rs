@@ -177,7 +177,12 @@ fn validate_inbound_settings(
         | InboundSettings::Mixed { .. }
         | InboundSettings::Tproxy { .. }
         | InboundSettings::Redirect
-        | InboundSettings::Tailscale { .. } => {}
+        | InboundSettings::Tailscale { .. }
+        | InboundSettings::Masque { .. }
+        | InboundSettings::Naive { .. }
+        | InboundSettings::ShadowTls { .. }
+        | InboundSettings::Hysteria1 { .. }
+        | InboundSettings::Mieru { .. } => {}
         InboundSettings::Vmess { users, tls, .. } => {
             validate_non_empty_users(prefix, "VMess", users.len(), issues);
             for (idx, u) in users.iter().enumerate() {
@@ -505,6 +510,36 @@ fn validate_outbound_settings(
             server,
             server_port,
             ..
+        }
+        | OutboundSettings::Masque {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::Naive {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::Hysteria1 {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::Mieru {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::OpenVpn {
+            server,
+            server_port,
+            ..
+        }
+        | OutboundSettings::OpenConnect {
+            server,
+            server_port,
+            ..
         } => {
             validate_remote_endpoint(prefix, server, *server_port, issues);
         }
@@ -631,7 +666,8 @@ fn validate_outbound_settings(
         | OutboundSettings::UrlTest { .. }
         | OutboundSettings::Fallback { .. }
         | OutboundSettings::LoadBalance { .. }
-        | OutboundSettings::Tailscale { .. } => {}
+        | OutboundSettings::Tailscale { .. }
+        | OutboundSettings::Tor { .. } => {}
     }
 }
 

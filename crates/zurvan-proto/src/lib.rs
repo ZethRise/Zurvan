@@ -2,10 +2,16 @@
 
 pub mod anytls;
 pub mod dns_tunnel_outbound;
+pub mod hysteria1;
 pub mod hysteria2;
 pub mod inbound;
+pub mod masque;
+pub mod mieru;
+pub mod naive;
 pub mod outbound;
 pub mod proxy_outbound;
+pub mod redirect;
+pub mod reverse;
 pub mod server_inbounds;
 pub mod server_transport;
 pub mod shadowtls;
@@ -13,10 +19,12 @@ pub mod ss2022;
 pub mod ss_outbound;
 pub mod ssh;
 pub mod tailscale;
+pub mod tor;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
 pub mod vmess;
+pub mod vpn_endpoints;
 pub mod wireguard;
 
 pub use anytls::{
@@ -27,6 +35,10 @@ pub use anytls::{
 pub use dns_tunnel_outbound::{
     DnsTunnelInbound, DnsTunnelInboundConfig, DnsTunnelKind, DnsTunnelOutbound,
     DnsTunnelOutboundConfig,
+};
+pub use hysteria1::{
+    Hysteria1Inbound, Hysteria1InboundConfig, Hysteria1Outbound, Hysteria1OutboundConfig,
+    Hysteria1XPlusObfuscator, encode_hy1_client_hello,
 };
 pub use hysteria2::{
     HY2_AUTH_STATUS_OK, HY2_TCP_REQUEST_TYPE, Hy2UdpFragment, Hy2UdpPacketConn, Hy2UdpReassembler,
@@ -39,6 +51,21 @@ pub use inbound::{
     AuthStore, HttpInbound, MixedInbound, OutboundDispatcher, PrefixedStream, SessionHandler,
     Socks5Inbound,
 };
+pub use masque::{
+    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_DATAGRAM,
+    CAPSULE_ROUTE_ADVERTISEMENT, MasqueCapsule, MasqueInbound, MasqueInboundConfig,
+    MasqueOutbound, MasqueOutboundConfig, decode_http3_ip_datagram, decode_masque_capsule,
+    decode_quic_varint, encode_http3_ip_datagram, encode_masque_capsule, encode_quic_varint,
+};
+pub use mieru::{
+    MieruInbound, MieruInboundConfig, MieruOutbound, MieruOutboundConfig, MieruStream,
+    derive_mieru_key,
+};
+pub use naive::{
+    NAIVE_PADDING_HEADER, NAIVE_PADDING_TYPE_HEADER, NAIVE_PADDING_TYPE_RESPONSE, NaiveH2Stream,
+    NaiveInbound, NaiveInboundConfig, NaiveOutbound, NaiveOutboundConfig,
+    decode_naive_padded_frame, encode_naive_padded_frame, generate_naive_padding_header_value,
+};
 pub use outbound::{
     BlockMode, BlockOutbound, DirectOutbound, DirectOutboundConfig, FullConeUdpTable,
     build_nxdomain_response, reject_tcp_with_rst,
@@ -46,15 +73,20 @@ pub use outbound::{
 pub use proxy_outbound::{
     HttpOutbound, HttpOutboundConfig, Socks5Outbound, Socks5OutboundConfig, TunnelInbound,
 };
+pub use redirect::{RedirectInbound, RedirectInboundConfig};
+pub use reverse::{
+    REVERSE_MAGIC, ReverseBridgeConfig, ReversePortal, ReversePortalConfig,
+    read_reverse_handshake, run_reverse_bridge_loop, write_reverse_handshake,
+};
 pub use server_inbounds::{
     AnyTlsInbound, Hysteria2Inbound, ShadowsocksInbound, TuicInbound, VmessInbound,
     WireGuardInbound,
 };
 pub use server_transport::{ServerTransport, accept_server_transport};
 pub use shadowtls::{
-    ShadowTlsHmac, ShadowTlsOutbound, ShadowTlsOutboundConfig, ShadowTlsStream,
-    extract_tls_server_hello_random, inject_shadowtls_client_hello_session_id,
-    verify_shadowtls_client_hello_session_id,
+    ShadowTlsHmac, ShadowTlsInbound, ShadowTlsInboundConfig, ShadowTlsOutbound,
+    ShadowTlsOutboundConfig, ShadowTlsStream, extract_tls_server_hello_random,
+    inject_shadowtls_client_hello_session_id, verify_shadowtls_client_hello_session_id,
 };
 pub use ss_outbound::{
     ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig, ShadowsocksTcpStream,
@@ -68,11 +100,13 @@ pub use ssh::{
     decode_ssh_direct_tcpip_open, encode_ssh_direct_tcpip_open, verify_host_key,
 };
 pub use tailscale::{
-    DEFAULT_CONTROL_URL, DerpFrame, DerpMap, DerpNode, DerpRegion, DiscoEndpointTable,
-    DiscoMessage, MagicDnsConfig, MapRequest, NetMap, RegisterRequest, TailscaleControlConfig,
-    TailscaleInbound, TailscaleInboundConfig, TailscaleNodeState, TailscaleOutbound,
-    TailscaleOutboundConfig, TailscalePeer,
+    DEFAULT_CONTROL_URL, DerpClient, DerpFrame, DerpMap, DerpNode, DerpRegion, DerpServer,
+    DerpServerConfig, DiscoEndpointTable, DiscoMessage, MagicDnsConfig, MapRequest, NetMap,
+    RegisterOutcome, RegisterRequest, TailscaleControlConfig, TailscaleInbound,
+    TailscaleInboundConfig, TailscaleNodeState, TailscaleOutbound, TailscaleOutboundConfig,
+    TailscalePeer, build_stun_binding_response, nacl_box_open, nacl_box_seal,
 };
+pub use tor::{TorOutbound, TorOutboundConfig};
 pub use trojan::{
     TrojanAcceptOutcome, TrojanCommand, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,
     TrojanRequest, TrojanServer, trojan_password_hash, write_trojan_request,
@@ -93,6 +127,12 @@ pub use vless::{
 pub use vmess::{
     VmessClientStream, VmessOutbound, VmessOutboundConfig, VmessPacketConn, VmessSecurity,
     seal_vmess_aead_request, seal_vmess_aead_request_with_cmd, vmess_cmd_key, vmess_kdf,
+};
+pub use vpn_endpoints::{
+    CSTP_MAGIC, CSTP_TYPE_DATA, CSTP_TYPE_DPD_REQ, CSTP_TYPE_DPD_RESP, CSTP_TYPE_KEEPALIVE,
+    OPENVPN_P_DATA_V2, OpenConnectOutbound, OpenConnectOutboundConfig, OpenVpnOutbound,
+    OpenVpnOutboundConfig, decode_cstp_frame, decode_openvpn_data_v2, encode_cstp_frame,
+    encode_openvpn_data_v2,
 };
 pub use wireguard::{
     AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_COOKIE_REPLY, WG_TYPE_HANDSHAKE_INIT,

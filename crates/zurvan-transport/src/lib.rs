@@ -6,16 +6,18 @@ pub mod grpc;
 pub mod http_header;
 pub mod httpupgrade;
 pub mod mask;
+pub mod meek;
+pub mod mkcp;
 pub mod mux;
 pub mod quic;
 pub mod ws;
 pub mod xhttp;
 
 pub use finalmask::{
-    BorrowStream, FinalmaskFragmentStream, FragmentPackets, MergeStream, TcpBorrowConfig,
-    TcpFinalmaskFragmentConfig, TcpFinalmaskStep, TcpMergeConfig, default_tcp_finalmask,
-    parse_ff_preset, parse_hex_bytes, parse_range_u64, parse_range_usize,
-    set_default_tcp_finalmask, wrap_tcp_finalmask,
+    BorrowStream, FinalmaskFragmentStream, FragmentPackets, HeaderCustomMask, MergeStream,
+    QuicFinalmaskParams, SudokuMask, TcpBorrowConfig, TcpFinalmaskFragmentConfig,
+    TcpFinalmaskStep, TcpMergeConfig, default_tcp_finalmask, parse_ff_preset, parse_hex_bytes,
+    parse_range_u64, parse_range_usize, set_default_tcp_finalmask, wrap_tcp_finalmask,
 };
 pub use grpc::{
     GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame, encode_grpc_gun_frame_gzip,
@@ -27,6 +29,11 @@ pub use httpupgrade::{
 pub use mask::{
     FragmentedStream, TcpFragmentConfig, UdpWireMask, default_tcp_fragment, send_udp_noise,
     set_default_tcp_fragment, write_fragmented_tcp,
+};
+pub use meek::{MeekConfig, build_meek_post_request, parse_meek_http_response};
+pub use mkcp::{
+    MKCP_CMD_ACK, MKCP_CMD_PUSH, MKCP_CMD_WASK, MKCP_CMD_WINS, MKCP_HEADER_LEN, MkcpConfig,
+    MkcpSegment, decode_mkcp_segment, encode_mkcp_segment,
 };
 pub use mux::{
     MuxConfig, MuxSession, MuxStream, SING_MUX_DESTINATION_HOST, SING_MUX_DESTINATION_PORT,

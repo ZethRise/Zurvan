@@ -851,3 +851,225 @@ impl DerpClient {
             .map_err(|_| ZurvanError::Closed("DERP client writer closed"))
     }
 }
+
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112_a442;
+pub const STUN_BINDING_REQUEST: u16 = 0x0001;
+pub const STUN_BINDING_RESPONSE: u16 = 0x0101;
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+
+pub fn build_stun_binding_response(request: &[u8], peer: std::net::SocketAddr) -> Option<Vec<u8>> {
+    if request.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([request[0], request[1]]);
+    let cookie = u32::from_be_bytes([request[4], request[5], request[6], request[7]]);
+    if msg_type != STUN_BINDING_REQUEST || cookie != STUN_MAGIC_COOKIE {
+        return None;
+    }
+    let tx_id = &request[8..20];
+    let mut attr = Vec::with_capacity(24);
+    let xport = peer.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+    match peer.ip() {
+        IpAddr::V4(v4) => {
+            attr.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            attr.extend_from_slice(&8_u16.to_be_bytes());
+            attr.push(0);
+            attr.push(0x01);
+            attr.extend_from_slice(&xport.to_be_bytes());
+            let xip = u32::from(v4) ^ STUN_MAGIC_COOKIE;
+            attr.extend_from_slice(&xip.to_be_bytes());
+        }
+        IpAddr::V6(v6) => {
+            attr.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            attr.extend_from_slice(&20_u16.to_be_bytes());
+            attr.push(0);
+            attr.push(0x02);
+            attr.extend_from_slice(&xport.to_be_bytes());
+            let mut mask = [0_u8; 16];
+            mask[..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+            mask[4..16].copy_from_slice(tx_id);
+            let oct = v6.octets();
+            for i in 0..16 {
+                attr.push(oct[i] ^ mask[i]);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(20 + attr.len());
+    out.extend_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+    out.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+    out.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    out.extend_from_slice(tx_id);
+    out.extend_from_slice(&attr);
+    Ok::<_, ZurvanError>(out).ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct DerpServerConfig {
+    pub tag: String,
+    pub bind_addr: std::net::SocketAddr,
+    pub stun_port: Option<u16>,
+    pub server_private_key: [u8; 32],
+    pub cert_pem: Option<Vec<u8>>,
+    pub key_pem: Option<Vec<u8>>,
+}
+
+pub struct DerpServer {
+    config: DerpServerConfig,
+    clients: Arc<DashMap<[u8; 32], mpsc::Sender<DerpFrame>>>,
+}
+
+impl std::fmt::Debug for DerpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DerpServer")
+            .field("tag", &self.config.tag)
+            .field("bind_addr", &self.config.bind_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DerpServer {
+    pub fn new(config: DerpServerConfig) -> Self {
+        Self {
+            config,
+            clients: Arc::new(DashMap::new()),
+        }
+    }
+
+    pub fn server_public_key(&self) -> [u8; 32] {
+        *X25519Keypair::from_secret_bytes(self.config.server_private_key).public_bytes()
+    }
+
+    pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        server_private_key: [u8; 32],
+        clients: Arc<DashMap<[u8; 32], mpsc::Sender<DerpFrame>>>,
+        mut stream: S,
+    ) -> Result<()> {
+        let mut head = Vec::with_capacity(512);
+        let mut tmp = [0_u8; 512];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(ZurvanError::Closed("DERP client EOF before upgrade"));
+            }
+            head.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if head.len() > 16 * 1024 {
+                return Err(ZurvanError::Protocol("DERP upgrade request too large".into()));
+            }
+        };
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await?;
+        let server_pub = *X25519Keypair::from_secret_bytes(server_private_key).public_bytes();
+        let mut io = PrefixedStream {
+            prefix: BytesMut::from(&head[header_end..]),
+            inner: stream,
+        };
+        write_derp_frame(&mut io, &DerpFrame::ServerKey(server_pub)).await?;
+        let DerpFrame::ClientInfo { node_key, payload } = read_derp_frame(&mut io).await? else {
+            return Err(ZurvanError::Protocol("expected DERP ClientInfo".into()));
+        };
+        if payload.len() < 40 {
+            return Err(ZurvanError::Protocol("truncated DERP ClientInfo box".into()));
+        }
+        let mut nonce = [0_u8; 24];
+        nonce.copy_from_slice(&payload[..24]);
+        let _client_json = nacl_box_open(&payload[24..], &nonce, &node_key, &server_private_key)?;
+        write_derp_frame(&mut io, &DerpFrame::ServerInfo(b"{}".to_vec())).await?;
+
+        let (tx, mut rx) = mpsc::channel::<DerpFrame>(256);
+        clients.insert(node_key, tx.clone());
+        let (mut reader, mut writer) = tokio::io::split(io);
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if write_derp_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Ok(frame) = read_derp_frame(&mut reader).await {
+            match frame {
+                DerpFrame::SendPacket { dst_key, payload } => {
+                    if let Some(dst_tx) = clients.get(&dst_key) {
+                        let _ = dst_tx.try_send(DerpFrame::RecvPacket {
+                            src_key: node_key,
+                            payload,
+                        });
+                    }
+                }
+                DerpFrame::Ping(data) => {
+                    let _ = tx.try_send(DerpFrame::Pong(data));
+                }
+                _ => {}
+            }
+        }
+        clients.remove(&node_key);
+        writer_task.abort();
+        Ok(())
+    }
+
+    pub async fn run(&self, cancel: tokio_util::sync::CancellationToken) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(self.config.bind_addr).await?;
+        let tls_acceptor = match (&self.config.cert_pem, &self.config.key_pem) {
+            (Some(c), Some(k)) => {
+                let ck = zurvan_tls::load_certified_key_from_pem(c, k)?;
+                Some(Arc::new(zurvan_tls::TlsServer::new(
+                    zurvan_tls::SniCertResolver::new(Some(ck), std::collections::HashMap::new()),
+                    zurvan_tls::TlsServerOptions {
+                        alpn: vec![b"http/1.1".to_vec()],
+                        ..zurvan_tls::TlsServerOptions::default()
+                    },
+                )?))
+            }
+            _ => None,
+        };
+        if let Some(stun_port) = self.config.stun_port {
+            let stun_addr = std::net::SocketAddr::new(self.config.bind_addr.ip(), stun_port);
+            if let Ok(udp) = tokio::net::UdpSocket::bind(stun_addr).await {
+                let stun_cancel = cancel.child_token();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1500];
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = stun_cancel.cancelled() => break,
+                            res = udp.recv_from(&mut buf) => {
+                                if let Ok((n, peer)) = res
+                                    && let Some(resp) = build_stun_binding_response(&buf[..n], peer)
+                                {
+                                    let _ = udp.send_to(&resp, peer).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                res = listener.accept() => {
+                    let (tcp, _) = res?;
+                    let sk = self.config.server_private_key;
+                    let clients = Arc::clone(&self.clients);
+                    let acceptor = tls_acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Some(acc) = acceptor {
+                            if let Ok(tls) = acc.accept(tcp).await {
+                                let _ = Self::serve_stream(sk, clients, tls).await;
+                            }
+                        } else {
+                            let _ = Self::serve_stream(sk, clients, tcp).await;
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}

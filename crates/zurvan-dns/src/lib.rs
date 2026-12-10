@@ -2,12 +2,17 @@
 
 pub mod cache;
 pub mod engine;
+pub mod extended;
 pub mod fakeip;
 pub mod hosts;
 pub mod upstream;
 
 pub use cache::{CacheLookup, DnsCache, DnsCacheConfig, DnsCacheEntry, DnsCacheKey, DnsCacheStats};
 pub use engine::{DnsEngine, DnsEngineBuilder, DnsRouteRule, SharedDnsResolver};
+pub use extended::{
+    DhcpResolver, HostsResolver, MultiPoolFakeIp, RcodeResolver, TailscaleDnsResolver,
+    encode_edns0_client_subnet,
+};
 pub use fakeip::{FakeIpPool, FakeIpPoolConfig};
 pub use hosts::HostsTable;
 pub use upstream::{

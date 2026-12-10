@@ -10,7 +10,10 @@ pub enum BrowserProfile {
     SafariMacOs,
     Edge,
     AndroidOkHttp,
+    Browser360,
+    BrowserQq,
     Randomized,
+    RandomizedNoAlpn,
 }
 
 impl BrowserProfile {
@@ -22,18 +25,28 @@ impl BrowserProfile {
             "safari" | "safari_macos" => Some(Self::SafariMacOs),
             "edge" => Some(Self::Edge),
             "android" | "android_okhttp" => Some(Self::AndroidOkHttp),
+            "360" | "browser360" => Some(Self::Browser360),
+            "qq" | "browserqq" => Some(Self::BrowserQq),
             "random" | "randomized" => Some(Self::Randomized),
+            "randomizednoalpn" | "randomized_no_alpn" => Some(Self::RandomizedNoAlpn),
             _ => None,
         }
     }
 
     pub fn spec(self) -> TlsFingerprintSpec {
         match self {
-            Self::ChromeLatest | Self::Edge => chrome_spec(self),
+            Self::ChromeLatest | Self::Edge | Self::Browser360 | Self::BrowserQq => {
+                chrome_spec(self)
+            }
             Self::FirefoxLatest => firefox_spec(),
             Self::SafariIos | Self::SafariMacOs => safari_spec(self),
             Self::AndroidOkHttp => android_okhttp_spec(),
             Self::Randomized => randomized_spec(),
+            Self::RandomizedNoAlpn => {
+                let mut s = randomized_spec();
+                s.alpn.clear();
+                s
+            }
         }
     }
 }

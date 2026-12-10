@@ -37,8 +37,9 @@ pub use derp::{
     DERP_FRAME_CLIENT_INFO, DERP_FRAME_KEEP_ALIVE, DERP_FRAME_NOTE_PREFERRED,
     DERP_FRAME_PEER_GONE, DERP_FRAME_PEER_PRESENT, DERP_FRAME_PING, DERP_FRAME_PONG,
     DERP_FRAME_RECV_PACKET, DERP_FRAME_SEND_PACKET, DERP_FRAME_SERVER_INFO, DERP_FRAME_SERVER_KEY,
-    DERP_MAGIC, DerpClient, DerpFrame, build_derp_upgrade_request, decode_derp_frame,
-    encode_derp_frame, nacl_box_open, nacl_box_seal, read_derp_frame, write_derp_frame,
+    DERP_MAGIC, DerpClient, DerpFrame, DerpServer, DerpServerConfig, build_derp_upgrade_request,
+    build_stun_binding_response, decode_derp_frame, encode_derp_frame, nacl_box_open,
+    nacl_box_seal, read_derp_frame, write_derp_frame,
 };
 pub use disco::{
     DISCO_MAGIC, DISCO_TYPE_CALL_ME_MAYBE, DISCO_TYPE_PING, DISCO_TYPE_PONG, DiscoEndpointTable,
