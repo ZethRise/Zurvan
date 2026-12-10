@@ -714,8 +714,19 @@ struct ParsedTcpSegment<'a> {
     src_port: u16,
     dst_port: u16,
     seq: u32,
+    ack: u32,
     flags: u8,
     payload: &'a [u8],
+}
+
+#[inline]
+const fn wg_seq_lt(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b).cast_signed() < 0
+}
+
+#[inline]
+const fn wg_seq_le(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b).cast_signed() <= 0
 }
 
 fn parse_ipv4_tcp_packet(pkt: &[u8]) -> Option<ParsedTcpSegment<'_>> {
@@ -739,6 +750,7 @@ fn parse_ipv4_tcp_packet(pkt: &[u8]) -> Option<ParsedTcpSegment<'_>> {
         src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
         dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
         seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
         flags: tcp[13],
         payload: &tcp[data_off..],
     })
@@ -864,6 +876,7 @@ fn parse_ipv6_tcp_packet(pkt: &[u8]) -> Option<ParsedTcpSegment<'_>> {
         src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
         dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
         seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
         flags: tcp[13],
         payload: &tcp[data_off..],
     })
@@ -1249,16 +1262,30 @@ impl Outbound for WireGuardOutbound {
             seq = seq.wrapping_add(1);
 
             let deadline = tokio::time::Instant::now() + self.config.connect_timeout;
+            let mut syn_retry = tokio::time::interval(Duration::from_millis(500));
+            syn_retry.tick().await;
             let mut ack: u32 = loop {
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let maybe_plain = tokio::time::timeout(rem, pkt_rx.recv()).await;
-                let plain = match maybe_plain {
-                    Ok(Some(p)) => p,
-                    Ok(None) => {
+                if rem.is_zero() {
+                    tunnel.tcp_demux.remove(&src_port);
+                    return Err(ZurvanError::Timeout {
+                        operation: "wireguard_tcp_synack",
+                        duration: self.config.connect_timeout,
+                    });
+                }
+                let plain = tokio::select! {
+                    biased;
+                    maybe_p = pkt_rx.recv() => if let Some(p) = maybe_p {
+                        p
+                    } else {
                         tunnel.tcp_demux.remove(&src_port);
                         return Err(ZurvanError::Closed("WireGuard TCP demux closed"));
+                    },
+                    _ = syn_retry.tick() => {
+                        let _ = tunnel.socket.send_to(&syn_wire, tunnel.endpoint).await;
+                        continue;
                     }
-                    Err(_) => {
+                    () = tokio::time::sleep(rem) => {
                         tunnel.tcp_demux.remove(&src_port);
                         return Err(ZurvanError::Timeout {
                             operation: "wireguard_tcp_synack",
@@ -1283,12 +1310,29 @@ impl Outbound for WireGuardOutbound {
                 return Err(ZurvanError::Io(err));
             }
 
-            let (client_io, mut bridge_io) = tokio::io::duplex(64 * 1024);
+            let (client_io, mut bridge_io) = tokio::io::duplex(256 * 1024);
             let task = tokio::spawn(async move {
                 let mut tx_buf = [0_u8; 1300];
+                let mut ooo: std::collections::BTreeMap<u32, Vec<u8>> =
+                    std::collections::BTreeMap::new();
+                let mut unacked: std::collections::VecDeque<(u32, Vec<u8>, tokio::time::Instant)> =
+                    std::collections::VecDeque::new();
+                let mut fin_seq: Option<u32> = None;
+                let mut rto_tick = tokio::time::interval(Duration::from_millis(250));
+                rto_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
                 loop {
                     tokio::select! {
-                        r = bridge_io.read(&mut tx_buf) => {
+                        _ = rto_tick.tick(), if !unacked.is_empty() => {
+                            let now = tokio::time::Instant::now();
+                            for (_, wire, sent_at) in &mut unacked {
+                                if now.saturating_duration_since(*sent_at) >= Duration::from_millis(250) {
+                                    *sent_at = now;
+                                    let _ = tunnel.socket.send_to(wire, tunnel.endpoint).await;
+                                }
+                            }
+                        }
+                        r = bridge_io.read(&mut tx_buf), if unacked.len() < 128 => {
                             match r {
                                 Ok(0) | Err(_) => {
                                     let fin = match dst_ip {
@@ -1318,10 +1362,11 @@ impl Outbound for WireGuardOutbound {
                                         ),
                                     };
                                     seq = seq.wrapping_add(n as u32);
-                                    if let Ok(w) = tunnel.session.encrypt_transport_packet(&data_pkt)
-                                        && tunnel.socket.send_to(&w, tunnel.endpoint).await.is_err()
-                                    {
-                                        break;
+                                    if let Ok(w) = tunnel.session.encrypt_transport_packet(&data_pkt) {
+                                        if tunnel.socket.send_to(&w, tunnel.endpoint).await.is_err() {
+                                            break;
+                                        }
+                                        unacked.push_back((seq, w, tokio::time::Instant::now()));
                                     }
                                 }
                             }
@@ -1333,11 +1378,69 @@ impl Outbound for WireGuardOutbound {
                                 && seg.src_port == dst_port
                                 && seg.dst_port == src_port
                             {
-                                if !seg.payload.is_empty() {
-                                    ack = seg.seq.wrapping_add(seg.payload.len() as u32);
-                                    if bridge_io.write_all(seg.payload).await.is_err() {
-                                        break;
+                                if (seg.flags & 0x04) != 0 {
+                                    break;
+                                }
+                                if (seg.flags & 0x10) != 0 {
+                                    while let Some(front) = unacked.front() {
+                                        if wg_seq_le(front.0, seg.ack) {
+                                            unacked.pop_front();
+                                        } else {
+                                            break;
+                                        }
                                     }
+                                }
+                                let mut send_ack = false;
+                                if !seg.payload.is_empty() {
+                                    send_ack = true;
+                                    if seg.seq == ack {
+                                        if bridge_io.write_all(seg.payload).await.is_err() {
+                                            break;
+                                        }
+                                        ack = ack.wrapping_add(seg.payload.len() as u32);
+                                        while let Some(chunk) = ooo.remove(&ack) {
+                                            let len = chunk.len() as u32;
+                                            if bridge_io.write_all(&chunk).await.is_err() {
+                                                break;
+                                            }
+                                            ack = ack.wrapping_add(len);
+                                        }
+                                    } else if wg_seq_lt(ack, seg.seq) {
+                                        let gap = seg.seq.wrapping_sub(ack);
+                                        if gap < 256 * 1024 && ooo.len() < 128 {
+                                            ooo.entry(seg.seq)
+                                                .or_insert_with(|| seg.payload.to_vec());
+                                        }
+                                    } else {
+                                        let seg_end = seg.seq.wrapping_add(seg.payload.len() as u32);
+                                        if wg_seq_lt(ack, seg_end) {
+                                            let skip = ack.wrapping_sub(seg.seq) as usize;
+                                            if skip < seg.payload.len() {
+                                                let tail = &seg.payload[skip..];
+                                                if bridge_io.write_all(tail).await.is_err() {
+                                                    break;
+                                                }
+                                                ack = ack.wrapping_add(tail.len() as u32);
+                                                while let Some(chunk) = ooo.remove(&ack) {
+                                                    let len = chunk.len() as u32;
+                                                    if bridge_io.write_all(&chunk).await.is_err() {
+                                                        break;
+                                                    }
+                                                    ack = ack.wrapping_add(len);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (seg.flags & 0x01) != 0 {
+                                    fin_seq = Some(seg.seq.wrapping_add(seg.payload.len() as u32));
+                                    send_ack = true;
+                                }
+                                let peer_closed = fin_seq.is_some_and(|fs| fs == ack);
+                                if peer_closed {
+                                    ack = ack.wrapping_add(1);
+                                }
+                                if send_ack {
                                     let ack_p = match dst_ip {
                                         IpAddr::V4(v4) => build_ipv4_tcp_packet(
                                             tunnel.local_ipv4, src_port, v4, dst_port,
@@ -1352,7 +1455,8 @@ impl Outbound for WireGuardOutbound {
                                         let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
                                     }
                                 }
-                                if (seg.flags & 0x05) != 0 {
+                                if peer_closed {
+                                    let _ = bridge_io.shutdown().await;
                                     break;
                                 }
                             }

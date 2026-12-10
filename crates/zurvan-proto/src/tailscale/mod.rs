@@ -535,28 +535,27 @@ impl TailscaleOutbound {
             .netmap
             .read()
             .map_err(|_| ZurvanError::Other("tailscale netmap lock poisoned".into()))?;
-        let resolved_ip = match &dest.host {
-            Host::Ip(ip) => *ip,
+        let (lookup_ip, effective_dest) = match &dest.host {
+            Host::Ip(ip) => (*ip, dest.clone()),
             Host::Domain(domain) => {
                 let ips = map.resolve_magic_dns(domain);
                 if let Some(&first) = ips.first() {
-                    first
+                    (
+                        first,
+                        Address::from_socket_addr(SocketAddr::new(first, dest.port)),
+                    )
                 } else {
-                    IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))
+                    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), dest.clone())
                 }
             }
         };
         let peer = map
-            .select_peer_for_ip(resolved_ip, self.config.exit_node.as_deref())
+            .select_peer_for_ip(lookup_ip, self.config.exit_node.as_deref())
             .ok_or_else(|| {
                 ZurvanError::Protocol(format!(
                     "no tailscale peer or exit_node available for {dest}"
                 ))
             })?;
-        let effective_dest = match &dest.host {
-            Host::Domain(_) => Address::from_socket_addr(SocketAddr::new(resolved_ip, dest.port)),
-            Host::Ip(_) => dest.clone(),
-        };
         if let Some(existing) = self.peer_outbounds.get(&peer.node_key) {
             return Ok((Arc::clone(existing.value()), effective_dest));
         }
