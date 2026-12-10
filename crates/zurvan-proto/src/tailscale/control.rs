@@ -418,10 +418,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ts2021NoiseStream<S> {
         let mut init =
             NoiseIkInitiator::new(prologue.as_bytes(), client_static, control_public_key);
         let msg1 = init.write_message_1(&[])?;
-        let mut init_payload = Vec::with_capacity(2 + msg1.len());
-        init_payload.extend_from_slice(&TS2021_PROTOCOL_VERSION.to_be_bytes());
-        init_payload.extend_from_slice(&msg1);
-        let init_frame = encode_ts2021_frame(TS2021_MSG_HANDSHAKE_INIT, &init_payload)?;
+        let mut init_frame = Vec::with_capacity(5 + msg1.len());
+        init_frame.extend_from_slice(&TS2021_PROTOCOL_VERSION.to_be_bytes());
+        init_frame.push(TS2021_MSG_HANDSHAKE_INIT);
+        init_frame.extend_from_slice(&(msg1.len() as u16).to_be_bytes());
+        init_frame.extend_from_slice(&msg1);
         let handshake_b64 = STANDARD.encode(&init_frame);
 
         let upgrade_req = format!(
@@ -482,15 +483,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ts2021NoiseStream<S> {
                 "ts2021 handshake error type={resp_type}: {err_txt}"
             )));
         }
-        let (_payload, transport) = init.read_message_2(&resp_body[3..])?;
+        let (_payload, mut transport) = init.read_message_2(&resp_body[3..])?;
+        transport.set_big_endian_nonce(true);
 
-        Ok(Self {
+        let mut stream = Self {
             inner,
             transport,
             read_raw: leftover,
             read_plain: BytesMut::new(),
             write_buf: BytesMut::new(),
-        })
+        };
+        stream.consume_optional_early_noise().await?;
+        Ok(stream)
+    }
+
+    async fn consume_optional_early_noise(&mut self) -> Result<()> {
+        let mut head = [0_u8; 9];
+        self.read_exact(&mut head).await?;
+        if &head[..5] == b"\xff\xff\xffTS" {
+            let len = usize::try_from(u32::from_be_bytes([head[5], head[6], head[7], head[8]]))
+                .map_err(|_| ZurvanError::Protocol("ts2021 EarlyNoise length overflow".into()))?;
+            if len > 256 * 1024 {
+                return Err(ZurvanError::LimitExceeded(
+                    "ts2021 EarlyNoise payload too large".into(),
+                ));
+            }
+            let mut skip = vec![0_u8; len];
+            if len > 0 {
+                self.read_exact(&mut skip).await?;
+            }
+        } else {
+            let mut combined = BytesMut::with_capacity(9 + self.read_plain.len());
+            combined.extend_from_slice(&head);
+            combined.extend_from_slice(&self.read_plain);
+            self.read_plain = combined;
+        }
+        Ok(())
     }
 }
 

@@ -154,9 +154,13 @@ fn hkdf_blake2s_2(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
     (out1, out2)
 }
 
-fn noise_nonce(n: u64) -> Nonce {
+fn noise_nonce(n: u64, big_endian: bool) -> Nonce {
     let mut bytes = [0_u8; 12];
-    bytes[4..12].copy_from_slice(&n.to_le_bytes());
+    if big_endian {
+        bytes[4..12].copy_from_slice(&n.to_be_bytes());
+    } else {
+        bytes[4..12].copy_from_slice(&n.to_le_bytes());
+    }
     *Nonce::from_slice(&bytes)
 }
 
@@ -165,6 +169,7 @@ pub struct NoiseCipherState {
     key: [u8; 32],
     has_key: bool,
     nonce: u64,
+    big_endian_nonce: bool,
 }
 
 impl std::fmt::Debug for NoiseCipherState {
@@ -182,7 +187,12 @@ impl NoiseCipherState {
             key: [0_u8; 32],
             has_key: false,
             nonce: 0,
+            big_endian_nonce: false,
         }
+    }
+
+    pub const fn set_big_endian_nonce(&mut self, enabled: bool) {
+        self.big_endian_nonce = enabled;
     }
 
     fn initialize_key(&mut self, key: [u8; 32]) {
@@ -200,7 +210,7 @@ impl NoiseCipherState {
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
             .map_err(|_| ZurvanError::Protocol("noise chacha key init failed".into()))?;
-        let nonce = noise_nonce(self.nonce);
+        let nonce = noise_nonce(self.nonce, self.big_endian_nonce);
         let ct = cipher
             .encrypt(
                 &nonce,
@@ -223,7 +233,7 @@ impl NoiseCipherState {
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
             .map_err(|_| ZurvanError::Protocol("noise chacha key init failed".into()))?;
-        let nonce = noise_nonce(self.nonce);
+        let nonce = noise_nonce(self.nonce, self.big_endian_nonce);
         let pt = cipher
             .decrypt(
                 &nonce,
@@ -303,6 +313,11 @@ pub struct NoiseTransport {
 }
 
 impl NoiseTransport {
+    pub const fn set_big_endian_nonce(&mut self, enabled: bool) {
+        self.send.set_big_endian_nonce(enabled);
+        self.recv.set_big_endian_nonce(enabled);
+    }
+
     pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() > MAX_NOISE_PLAINTEXT_LEN {
             return Err(ZurvanError::Protocol(
