@@ -804,7 +804,8 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                     let remaining = engine.shutdown(std::time::Duration::from_millis(250)).await;
                     drop(engine);
                     println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
-                    return ExitCode::SUCCESS;
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    zurvan_net::fast_exit_process(0);
                 }
             }
         }

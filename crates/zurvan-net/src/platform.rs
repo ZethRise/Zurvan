@@ -261,6 +261,20 @@ pub fn detect_default_egress_gateway() -> Result<(u32, String, Option<std::net::
     }
 }
 
+pub fn fast_exit_process(code: i32) -> ! {
+    #[cfg(unix)]
+    {
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::_exit(code);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::exit(code);
+    }
+}
+
 pub fn detect_default_egress_interface() -> Result<(u32, String)> {
     #[cfg(windows)]
     {

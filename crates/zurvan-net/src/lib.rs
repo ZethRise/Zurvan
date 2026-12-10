@@ -30,7 +30,7 @@ pub use offload::{
 pub use options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
 pub use platform::{
     bind_interface_index, detect_default_egress_gateway, detect_default_egress_interface,
-    parse_macos_route_get_default, protect_fd_via_unix_socket,
+    fast_exit_process, parse_macos_route_get_default, protect_fd_via_unix_socket,
 };
 pub use tproxy::{
     TproxyConfig, TproxyGuard, TproxyRollbackExecutor, enable_udp_recv_origdstaddr,
