@@ -24,6 +24,12 @@ const MAX_UNACKED_SEGMENTS: usize = 256;
 
 const DEFAULT_TCP_RTO: Duration = Duration::from_millis(200);
 
+static NEXT_ISN: AtomicU32 = AtomicU32::new(0x1000_0000);
+
+fn next_server_isn() -> u32 {
+    NEXT_ISN.fetch_add(64_000, Ordering::Relaxed)
+}
+
 fn is_non_routable_tun_dest(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -92,16 +98,20 @@ struct UnackedSegment {
 #[derive(Debug)]
 struct TcpFlowState {
     to_app_tx: Option<mpsc::Sender<Bytes>>,
+    initial_server_seq: u32,
     server_seq: Arc<AtomicU32>,
     client_ack: Arc<AtomicU32>,
     peer_ack: Arc<AtomicU32>,
     peer_window: Arc<AtomicU32>,
     peer_rst: Arc<AtomicBool>,
+    advertised_zero_window: Arc<AtomicBool>,
     write_waker: Arc<StdMutex<Option<Waker>>>,
     ooo_segments: BTreeMap<u32, Bytes>,
     unacked: Arc<StdMutex<VecDeque<UnackedSegment>>>,
     last_peer_ack: u32,
     dup_ack_count: u8,
+    fin_seq: Option<u32>,
+    fin_acked: bool,
     last_active: Instant,
 }
 
@@ -122,6 +132,7 @@ pub struct TunTcpStream {
     peer_ack: Arc<AtomicU32>,
     peer_window: Arc<AtomicU32>,
     peer_rst: Arc<AtomicBool>,
+    advertised_zero_window: Arc<AtomicBool>,
     write_waker: Arc<StdMutex<Option<Waker>>>,
     unacked: Arc<StdMutex<VecDeque<UnackedSegment>>>,
     tcp_mss: usize,
@@ -160,6 +171,22 @@ impl AsyncRead for TunTcpStream {
 
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(bytes)) => {
+                if self.advertised_zero_window.swap(false, Ordering::AcqRel) {
+                    let seq = self.server_seq.load(Ordering::Acquire);
+                    let ack = self.client_ack.load(Ordering::Acquire);
+                    if let Ok(pkt) = build_tcp_packet(
+                        self.key.dst,
+                        self.key.src,
+                        seq,
+                        ack,
+                        tcp_flags::ACK,
+                        65_535,
+                        &[],
+                    ) && let Some(tx) = self.egress_tx.get_ref()
+                    {
+                        let _ = tx.try_send(pkt.freeze());
+                    }
+                }
                 if bytes.is_empty() {
                     return Poll::Ready(Ok(()));
                 }
@@ -282,6 +309,19 @@ impl AsyncWrite for TunTcpStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if !self.fin_sent {
+            if !self.peer_rst.load(Ordering::Acquire) {
+                let has_unacked = self.unacked.lock().is_ok_and(|q| !q.is_empty());
+                if has_unacked {
+                    if let Ok(mut w) = self.write_waker.lock() {
+                        *w = Some(cx.waker().clone());
+                    }
+                    if !self.peer_rst.load(Ordering::Acquire)
+                        && self.unacked.lock().is_ok_and(|q| !q.is_empty())
+                    {
+                        return Poll::Pending;
+                    }
+                }
+            }
             match self.egress_tx.poll_reserve(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(_)) => {
@@ -302,7 +342,15 @@ impl AsyncWrite for TunTcpStream {
                 65_535,
                 &[],
             ) {
-                let _ = self.egress_tx.send_item(pkt.freeze());
+                let frozen = pkt.freeze();
+                let _ = self.egress_tx.send_item(frozen.clone());
+                if let Ok(mut q) = self.unacked.lock() {
+                    q.push_back(UnackedSegment {
+                        seq_end: seq.wrapping_add(1),
+                        packet: frozen,
+                        sent_at: Instant::now(),
+                    });
+                }
             } else {
                 self.egress_tx.abort_send();
             }
@@ -440,6 +488,20 @@ impl TunNetStack {
         }
 
         if (seg.flags & tcp_flags::SYN) != 0 && (seg.flags & tcp_flags::ACK) == 0 {
+            if let Some(mut existing) = self.tcp_flows.get_mut(&key) {
+                existing.last_active = now;
+                let syn_ack = build_tcp_packet(
+                    key.dst,
+                    key.src,
+                    existing.initial_server_seq,
+                    existing.client_ack.load(Ordering::Acquire),
+                    tcp_flags::SYN | tcp_flags::ACK,
+                    65_535,
+                    &[],
+                )?;
+                let _ = self.egress_tx.try_send(syn_ack.freeze());
+                return Ok(());
+            }
             if self.tcp_flows.len() >= self.config.max_tcp_flows {
                 self.prune_stale_flows(now);
                 if self.tcp_flows.len() >= self.config.max_tcp_flows {
@@ -449,7 +511,7 @@ impl TunNetStack {
                 }
             }
             let (to_app_tx, to_app_rx) = mpsc::channel(1024);
-            let initial_server_seq = 0x1000_0000_u32;
+            let initial_server_seq = next_server_isn();
             let client_ack_num = seg.seq.wrapping_add(1);
             let initial_peer_ack = initial_server_seq.wrapping_add(1);
             let server_seq = Arc::new(AtomicU32::new(initial_peer_ack));
@@ -458,6 +520,7 @@ impl TunNetStack {
             let initial_win = u32::from(seg.window).clamp(16_384, 65_535);
             let peer_window = Arc::new(AtomicU32::new(initial_win));
             let peer_rst = Arc::new(AtomicBool::new(false));
+            let advertised_zero_window = Arc::new(AtomicBool::new(false));
             let write_waker = Arc::new(StdMutex::new(None));
 
             let syn_ack = build_tcp_packet(
@@ -476,16 +539,20 @@ impl TunNetStack {
                 key,
                 TcpFlowState {
                     to_app_tx: Some(to_app_tx),
+                    initial_server_seq,
                     server_seq: Arc::clone(&server_seq),
                     client_ack: Arc::clone(&client_ack),
                     peer_ack: Arc::clone(&peer_ack),
                     peer_window: Arc::clone(&peer_window),
                     peer_rst: Arc::clone(&peer_rst),
+                    advertised_zero_window: Arc::clone(&advertised_zero_window),
                     write_waker: Arc::clone(&write_waker),
                     ooo_segments: BTreeMap::new(),
                     unacked: Arc::clone(&unacked),
                     last_peer_ack: initial_peer_ack,
                     dup_ack_count: 0,
+                    fin_seq: None,
+                    fin_acked: false,
                     last_active: now,
                 },
             );
@@ -500,6 +567,7 @@ impl TunNetStack {
                 peer_ack,
                 peer_window,
                 peer_rst,
+                advertised_zero_window,
                 write_waker,
                 unacked,
                 tcp_mss: self.config.tcp_mss,
@@ -516,11 +584,13 @@ impl TunNetStack {
             if (seg.flags & tcp_flags::ACK) != 0 {
                 let mut retransmit_pkt: Option<Bytes> = None;
                 let mut should_wake = false;
-                let old_win = entry
-                    .peer_window
-                    .swap(u32::from(seg.window), Ordering::AcqRel);
-                if u32::from(seg.window) > old_win {
-                    should_wake = true;
+                if seq_le(entry.last_peer_ack, seg.ack) {
+                    let old_win = entry
+                        .peer_window
+                        .swap(u32::from(seg.window), Ordering::AcqRel);
+                    if u32::from(seg.window) > old_win {
+                        should_wake = true;
+                    }
                 }
                 let unacked_ref = Arc::clone(&entry.unacked);
                 if let Ok(mut q) = unacked_ref.lock() {
@@ -648,6 +718,7 @@ impl TunNetStack {
                 }
 
                 let adv_window = if zero_window {
+                    entry.advertised_zero_window.store(true, Ordering::Release);
                     0
                 } else {
                     let avail = entry
@@ -670,20 +741,40 @@ impl TunNetStack {
                 let _ = self.egress_tx.try_send(ack_pkt.freeze());
             }
             if (seg.flags & tcp_flags::FIN) != 0 {
+                let fin_pos = seg.seq.wrapping_add(seg.payload.len() as u32);
+                entry.fin_seq = Some(fin_pos);
+            }
+            if let Some(fin_pos) = entry.fin_seq {
                 let expected = entry.client_ack.load(Ordering::Acquire);
-                let next_ack = expected.wrapping_add(1);
-                entry.client_ack.store(next_ack, Ordering::Release);
-                entry.to_app_tx = None;
-                let ack_pkt = build_tcp_packet(
-                    key.dst,
-                    key.src,
-                    entry.server_seq.load(Ordering::Acquire),
-                    next_ack,
-                    tcp_flags::ACK,
-                    65_535,
-                    &[],
-                )?;
-                let _ = self.egress_tx.try_send(ack_pkt.freeze());
+                if entry.fin_acked {
+                    if (seg.flags & tcp_flags::FIN) != 0 {
+                        let ack_pkt = build_tcp_packet(
+                            key.dst,
+                            key.src,
+                            entry.server_seq.load(Ordering::Acquire),
+                            expected,
+                            tcp_flags::ACK,
+                            65_535,
+                            &[],
+                        )?;
+                        let _ = self.egress_tx.try_send(ack_pkt.freeze());
+                    }
+                } else if expected == fin_pos {
+                    let next_ack = expected.wrapping_add(1);
+                    entry.client_ack.store(next_ack, Ordering::Release);
+                    entry.to_app_tx = None;
+                    entry.fin_acked = true;
+                    let ack_pkt = build_tcp_packet(
+                        key.dst,
+                        key.src,
+                        entry.server_seq.load(Ordering::Acquire),
+                        next_ack,
+                        tcp_flags::ACK,
+                        65_535,
+                        &[],
+                    )?;
+                    let _ = self.egress_tx.try_send(ack_pkt.freeze());
+                }
             }
         }
         Ok(())
@@ -738,6 +829,7 @@ impl TunNetStack {
     pub fn retransmit_expired(&self, now: Instant, rto: Duration) -> usize {
         let mut count = 0_usize;
         for entry in self.tcp_flows.iter() {
+            let mut retransmitted = false;
             if let Ok(mut q) = entry.unacked.lock()
                 && let Some(oldest) = q.front_mut()
                 && now.saturating_duration_since(oldest.sent_at) >= rto
@@ -745,6 +837,21 @@ impl TunNetStack {
                 oldest.sent_at = now;
                 let _ = self.egress_tx.try_send(oldest.packet.clone());
                 count += 1;
+                retransmitted = true;
+            }
+            if !retransmitted
+                && entry.peer_window.load(Ordering::Acquire) == 0
+                && entry.write_waker.lock().is_ok_and(|w| w.is_some())
+            {
+                let key = *entry.key();
+                let seq = entry.server_seq.load(Ordering::Acquire).wrapping_sub(1);
+                let ack = entry.client_ack.load(Ordering::Acquire);
+                if let Ok(probe) =
+                    build_tcp_packet(key.dst, key.src, seq, ack, tcp_flags::ACK, 65_535, &[])
+                {
+                    let _ = self.egress_tx.try_send(probe.freeze());
+                    count += 1;
+                }
             }
         }
         count
