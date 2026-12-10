@@ -477,10 +477,31 @@ impl TailscaleOutbound {
     }
 
     async fn ensure_synced(&self) -> Result<()> {
-        let needs_sync = self.netmap.read().map_or(true, |m| m.peers.is_empty());
-        if needs_sync {
-            self.sync_now().await?;
+        if !self.netmap.read().map_or(true, |m| m.peers.is_empty()) {
+            return Ok(());
         }
+        let _guard = self.sync_lock.lock().await;
+        if !self.netmap.read().map_or(true, |m| m.peers.is_empty()) {
+            return Ok(());
+        }
+        let ctrl_cfg = TailscaleControlConfig {
+            control_url: self.config.control_url.clone(),
+            auth_key: self.config.auth_key.clone(),
+            hostname: self.config.hostname.clone(),
+            ephemeral: self.config.ephemeral,
+            advertise_exit_node: false,
+            advertise_routes: Vec::new(),
+        };
+        let nm =
+            sync_control_plane_once(&ctrl_cfg, &self.state, Vec::new(), Duration::from_secs(15))
+                .await?;
+        info!(
+            tag = %self.config.tag,
+            addrs = ?nm.self_addresses,
+            peers = nm.peers.len(),
+            "Tailscale outbound synced NetMap from control plane"
+        );
+        self.update_netmap(nm);
         Ok(())
     }
 

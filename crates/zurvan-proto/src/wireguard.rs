@@ -886,27 +886,37 @@ struct ActiveWgTunnel {
     session: Arc<WgTransportSession>,
     local_ipv4: Ipv4Addr,
     local_ipv6: Ipv6Addr,
+    tcp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    udp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    demux_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveWgTunnel {
+    fn drop(&mut self) {
+        self.demux_task.abort();
+    }
 }
 
 #[derive(Debug)]
 pub struct WgUdpPacketConn {
     tunnel: Arc<ActiveWgTunnel>,
     src_port: u16,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+}
+
+impl Drop for WgUdpPacketConn {
+    fn drop(&mut self) {
+        self.tunnel.udp_demux.remove(&self.src_port);
+    }
 }
 
 impl PacketConn for WgUdpPacketConn {
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
         Box::pin(async move {
-            let mut raw = vec![0_u8; 4096];
+            let mut rx = self.rx.lock().await;
             loop {
-                let n = self
-                    .tunnel
-                    .socket
-                    .recv(&mut raw)
-                    .await
-                    .map_err(ZurvanError::Io)?;
-                let Ok(plain) = self.tunnel.session.decrypt_transport_packet(&raw[..n]) else {
-                    continue;
+                let Some(plain) = rx.recv().await else {
+                    return Err(ZurvanError::Closed("WireGuard UDP demux closed"));
                 };
                 if let Some((src_ip, src_port, _dst_ip, dst_port, payload)) =
                     parse_ipv4_udp_packet(&plain)
@@ -1134,12 +1144,44 @@ impl WireGuardOutbound {
             v
         };
         let session = Arc::new(initiator.consume_response(&resp_standard)?);
+        let tcp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>> =
+            Arc::new(dashmap::DashMap::new());
+        let udp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>> =
+            Arc::new(dashmap::DashMap::new());
+        let rx_sock = Arc::clone(&udp);
+        let rx_sess = Arc::clone(&session);
+        let rx_tcp = Arc::clone(&tcp_demux);
+        let rx_udp = Arc::clone(&udp_demux);
+        let demux_task = tokio::spawn(async move {
+            let mut raw = [0_u8; 4096];
+            while let Ok(n) = rx_sock.recv(&mut raw).await {
+                let Ok(plain) = rx_sess.decrypt_transport_packet(&raw[..n]) else {
+                    continue;
+                };
+                if let Some(seg) = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain)) {
+                    if let Some(tx) = rx_tcp.get(&seg.dst_port) {
+                        let _ = tx.try_send(plain);
+                    }
+                } else if let Some((_, _, _, dst_port, _)) = parse_ipv4_udp_packet(&plain) {
+                    if let Some(tx) = rx_udp.get(&dst_port) {
+                        let _ = tx.try_send(plain);
+                    }
+                } else if let Some((_, _, _, dst_port, _)) = parse_ipv6_udp_packet(&plain)
+                    && let Some(tx) = rx_udp.get(&dst_port)
+                {
+                    let _ = tx.try_send(plain);
+                }
+            }
+        });
         let active = Arc::new(ActiveWgTunnel {
             socket: udp,
             endpoint,
             session,
             local_ipv4: self.local_ipv4(),
             local_ipv6: self.local_ipv6(),
+            tcp_demux,
+            udp_demux,
+            demux_task,
         });
         *guard = Some(Arc::clone(&active));
         drop(guard);
@@ -1194,29 +1236,35 @@ impl Outbound for WireGuardOutbound {
                     payload,
                 ),
             };
+            let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            tunnel.tcp_demux.insert(src_port, pkt_tx);
+
             let mut seq: u32 = 1;
             let syn = build_tcp(seq, 0, 0x02, &[]);
             let syn_wire = tunnel.session.encrypt_transport_packet(&syn)?;
-            tunnel
-                .socket
-                .send_to(&syn_wire, tunnel.endpoint)
-                .await
-                .map_err(ZurvanError::Io)?;
+            if let Err(err) = tunnel.socket.send_to(&syn_wire, tunnel.endpoint).await {
+                tunnel.tcp_demux.remove(&src_port);
+                return Err(ZurvanError::Io(err));
+            }
             seq = seq.wrapping_add(1);
 
-            let mut raw = [0_u8; 4096];
             let deadline = tokio::time::Instant::now() + self.config.connect_timeout;
             let mut ack: u32 = loop {
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let n = tokio::time::timeout(rem, tunnel.socket.recv(&mut raw))
-                    .await
-                    .map_err(|_| ZurvanError::Timeout {
-                        operation: "wireguard_tcp_synack",
-                        duration: self.config.connect_timeout,
-                    })?
-                    .map_err(ZurvanError::Io)?;
-                let Ok(plain) = tunnel.session.decrypt_transport_packet(&raw[..n]) else {
-                    continue;
+                let maybe_plain = tokio::time::timeout(rem, pkt_rx.recv()).await;
+                let plain = match maybe_plain {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        tunnel.tcp_demux.remove(&src_port);
+                        return Err(ZurvanError::Closed("WireGuard TCP demux closed"));
+                    }
+                    Err(_) => {
+                        tunnel.tcp_demux.remove(&src_port);
+                        return Err(ZurvanError::Timeout {
+                            operation: "wireguard_tcp_synack",
+                            duration: self.config.connect_timeout,
+                        });
+                    }
                 };
                 let parsed = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain));
                 if let Some(seg) = parsed
@@ -1230,16 +1278,14 @@ impl Outbound for WireGuardOutbound {
 
             let ack_pkt = build_tcp(seq, ack, 0x10, &[]);
             let ack_wire = tunnel.session.encrypt_transport_packet(&ack_pkt)?;
-            tunnel
-                .socket
-                .send_to(&ack_wire, tunnel.endpoint)
-                .await
-                .map_err(ZurvanError::Io)?;
+            if let Err(err) = tunnel.socket.send_to(&ack_wire, tunnel.endpoint).await {
+                tunnel.tcp_demux.remove(&src_port);
+                return Err(ZurvanError::Io(err));
+            }
 
             let (client_io, mut bridge_io) = tokio::io::duplex(64 * 1024);
             let task = tokio::spawn(async move {
                 let mut tx_buf = [0_u8; 1300];
-                let mut rx_raw = [0_u8; 4096];
                 loop {
                     tokio::select! {
                         r = bridge_io.read(&mut tx_buf) => {
@@ -1280,11 +1326,8 @@ impl Outbound for WireGuardOutbound {
                                 }
                             }
                         }
-                        r = tunnel.socket.recv(&mut rx_raw) => {
-                            let Ok(n) = r else { break };
-                            let Ok(plain) = tunnel.session.decrypt_transport_packet(&rx_raw[..n]) else {
-                                continue;
-                            };
+                        maybe_plain = pkt_rx.recv() => {
+                            let Some(plain) = maybe_plain else { break };
                             let parsed = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain));
                             if let Some(seg) = parsed
                                 && seg.src_port == dst_port
@@ -1316,6 +1359,7 @@ impl Outbound for WireGuardOutbound {
                         }
                     }
                 }
+                tunnel.tcp_demux.remove(&src_port);
             });
 
             Ok(Box::new(WgTcpStream {
@@ -1329,7 +1373,13 @@ impl Outbound for WireGuardOutbound {
         Box::pin(async move {
             let tunnel = self.get_or_connect_tunnel().await?;
             let src_port = self.next_ephemeral_port.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(WgUdpPacketConn { tunnel, src_port }) as BoxedPacketConn)
+            let (tx, rx) = tokio::sync::mpsc::channel(128);
+            tunnel.udp_demux.insert(src_port, tx);
+            Ok(Box::new(WgUdpPacketConn {
+                tunnel,
+                src_port,
+                rx: tokio::sync::Mutex::new(rx),
+            }) as BoxedPacketConn)
         })
     }
 }
