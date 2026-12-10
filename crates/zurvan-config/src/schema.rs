@@ -674,6 +674,10 @@ pub enum OutboundSettings {
         accept_routes: bool,
         #[serde(default)]
         udp_timeout_secs: Option<u64>,
+        #[serde(default)]
+        derp_url: Option<String>,
+        #[serde(default)]
+        derp_only: bool,
     },
     DnsTunnel {
         protocol: DnsTunnelProtocol,

@@ -520,7 +520,20 @@ impl ZurvanEngine {
         let generation = GenerationCounter::default();
         let gen_id = generation.next();
         let router = Arc::new(build_router_from_config(&config)?);
-        let (outbounds, obs_groups) = build_outbounds_with_observatory(&config)?;
+        let (outbounds, obs_groups, ts_outbounds) = build_outbounds_full(&config)?;
+        if bind_sockets {
+            for (ts_ob, interactive_login) in &ts_outbounds {
+                if let Err(err) = ts_ob.sync_now().await {
+                    if *interactive_login {
+                        return Err(err);
+                    }
+                    warn!(
+                        error = %err,
+                        "Tailscale initial control plane sync failed; will retry on traffic"
+                    );
+                }
+            }
+        }
         let listeners: Vec<ListenerSpec> = config
             .inbounds
             .iter()
@@ -1270,11 +1283,23 @@ pub fn build_outbounds_from_config(cfg: &Config) -> Result<Arc<OutboundManager>>
     Ok(mgr)
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn build_outbounds_with_observatory(
     cfg: &Config,
 ) -> Result<(Arc<OutboundManager>, Vec<ObservatoryGroupSpec>)> {
+    let (mgr, obs_groups, _) = build_outbounds_full(cfg)?;
+    Ok((mgr, obs_groups))
+}
+
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+fn build_outbounds_full(
+    cfg: &Config,
+) -> Result<(
+    Arc<OutboundManager>,
+    Vec<ObservatoryGroupSpec>,
+    Vec<(Arc<zurvan_proto::TailscaleOutbound>, bool)>,
+)> {
     let mgr = Arc::new(OutboundManager::new(CircuitBreakerConfig::default()));
+    let mut ts_outbounds = Vec::new();
 
     for ob in &cfg.outbounds {
         let built: Arc<dyn zurvan_common::Outbound> = match &ob.settings {
@@ -1836,24 +1861,48 @@ pub fn build_outbounds_with_observatory(
                 exit_node_allow_lan_access,
                 accept_routes,
                 udp_timeout_secs,
-            } => Arc::new(zurvan_proto::TailscaleOutbound::new(
-                zurvan_proto::TailscaleOutboundConfig {
-                    tag: ob.tag.clone(),
-                    control_url: control_url
-                        .clone()
-                        .unwrap_or_else(|| zurvan_proto::DEFAULT_CONTROL_URL.to_owned()),
-                    auth_key: auth_key.as_ref().map(|k| k.expose().to_owned()),
-                    hostname: hostname
-                        .clone()
-                        .unwrap_or_else(|| "zurvan-client".to_owned()),
-                    state_dir: state_dir.clone(),
-                    ephemeral: *ephemeral,
-                    exit_node: exit_node.clone(),
-                    exit_node_allow_lan_access: *exit_node_allow_lan_access,
-                    accept_routes: *accept_routes,
-                    udp_timeout: Duration::from_secs(udp_timeout_secs.unwrap_or(60)),
-                },
-            )?),
+                derp_url,
+                derp_only,
+            } => {
+                let effective_control_url = control_url
+                    .clone()
+                    .unwrap_or_else(|| zurvan_proto::DEFAULT_CONTROL_URL.to_owned());
+                let effective_state_dir = state_dir.clone().or_else(|| {
+                    if *ephemeral {
+                        None
+                    } else {
+                        zurvan_proto::TailscaleNodeState::default_state_dir(&effective_control_url)
+                    }
+                });
+                let mut ts_ob = zurvan_proto::TailscaleOutbound::new(
+                    zurvan_proto::TailscaleOutboundConfig {
+                        tag: ob.tag.clone(),
+                        control_url: effective_control_url,
+                        auth_key: auth_key.as_ref().map(|k| k.expose().to_owned()),
+                        hostname: hostname
+                            .clone()
+                            .unwrap_or_else(|| "zurvan-client".to_owned()),
+                        state_dir: effective_state_dir,
+                        ephemeral: *ephemeral,
+                        exit_node: exit_node.clone(),
+                        exit_node_allow_lan_access: *exit_node_allow_lan_access,
+                        accept_routes: *accept_routes,
+                        udp_timeout: Duration::from_secs(udp_timeout_secs.unwrap_or(60)),
+                        derp_url: derp_url.clone(),
+                        derp_only: *derp_only,
+                    },
+                )?;
+                if let Some(detour_tag) = &ob.detour {
+                    let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
+                        outbounds: Arc::clone(&mgr),
+                        detour_tag: detour_tag.clone(),
+                    });
+                    ts_ob = ts_ob.with_dialer(dialer);
+                }
+                let ts_arc = Arc::new(ts_ob);
+                ts_outbounds.push((Arc::clone(&ts_arc), auth_key.is_none()));
+                ts_arc
+            }
             OutboundSettings::Hysteria2 {
                 server,
                 server_port,
@@ -2013,7 +2062,7 @@ pub fn build_outbounds_with_observatory(
         }
     }
 
-    Ok((mgr, obs_groups))
+    Ok((mgr, obs_groups, ts_outbounds))
 }
 
 fn build_finalmask_steps(

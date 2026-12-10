@@ -904,10 +904,40 @@ pub struct WireGuardOutboundConfig {
     pub connect_timeout: Duration,
 }
 
+pub trait WgPacketTransport: Send + Sync + std::fmt::Debug {
+    fn send_packet<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>>;
+    fn recv_packet(&self) -> BoxFuture<'_, Result<Vec<u8>>>;
+}
+
 #[derive(Debug)]
-struct ActiveWgTunnel {
+struct UdpWgTransport {
     socket: Arc<UdpSocket>,
     endpoint: SocketAddr,
+}
+
+impl WgPacketTransport for UdpWgTransport {
+    fn send_packet<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.socket
+                .send_to(data, self.endpoint)
+                .await
+                .map(|_| ())
+                .map_err(ZurvanError::Io)
+        })
+    }
+
+    fn recv_packet(&self) -> BoxFuture<'_, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let mut buf = [0_u8; 4096];
+            let n = self.socket.recv(&mut buf).await.map_err(ZurvanError::Io)?;
+            Ok(buf[..n].to_vec())
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ActiveWgTunnel {
+    transport: Arc<dyn WgPacketTransport>,
     session: Arc<WgTransportSession>,
     local_ipv4: Ipv4Addr,
     local_ipv6: Ipv6Addr,
@@ -991,11 +1021,7 @@ impl PacketConn for WgUdpPacketConn {
                 ),
             };
             let wire = self.tunnel.session.encrypt_transport_packet(&ip_pkt)?;
-            self.tunnel
-                .socket
-                .send_to(&wire, self.tunnel.endpoint)
-                .await
-                .map_err(ZurvanError::Io)?;
+            self.tunnel.transport.send_packet(&wire).await?;
             Ok(buf.len())
         })
     }
@@ -1057,6 +1083,7 @@ impl ProxyStream for WgTcpStream {}
 pub struct WireGuardOutbound {
     config: WireGuardOutboundConfig,
     obfs: Option<AmneziaWgObfuscator>,
+    custom_transport: Option<Arc<dyn WgPacketTransport>>,
     tunnel: tokio::sync::Mutex<Option<Arc<ActiveWgTunnel>>>,
     next_sender_index: AtomicU32,
     next_ephemeral_port: AtomicU16,
@@ -1071,10 +1098,17 @@ impl WireGuardOutbound {
         Ok(Self {
             config,
             obfs,
+            custom_transport: None,
             tunnel: tokio::sync::Mutex::new(None),
             next_sender_index: AtomicU32::new(1),
             next_ephemeral_port: AtomicU16::new(40000),
         })
+    }
+
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn WgPacketTransport>) -> Self {
+        self.custom_transport = Some(transport);
+        self
     }
 
     pub fn endpoint(&self) -> (&str, u16) {
@@ -1127,44 +1161,78 @@ impl WireGuardOutbound {
         Ok(initiator)
     }
 
+    async fn send_handshake_init_on(
+        &self,
+        transport: &dyn WgPacketTransport,
+    ) -> Result<WgHandshakeInitiator> {
+        if let Some(obfs) = &self.obfs {
+            for junk in obfs.generate_junk_packets() {
+                let _ = transport.send_packet(&junk).await;
+            }
+        }
+        let sender_idx = self.next_sender_index.fetch_add(1, Ordering::Relaxed);
+        let (initiator, mut init_msg) =
+            WgHandshakeInitiator::initiate(&self.config.peer, sender_idx)?;
+        let wire = if let Some(obfs) = &self.obfs {
+            obfs.obfuscate_outbound(&init_msg)?
+        } else {
+            apply_warp_reserved(&mut init_msg, self.config.peer.reserved);
+            init_msg.to_vec()
+        };
+        transport.send_packet(&wire).await?;
+        Ok(initiator)
+    }
+
+    pub async fn ensure_handshake(&self) -> Result<()> {
+        let _ = self.get_or_connect_tunnel().await?;
+        Ok(())
+    }
+
     async fn get_or_connect_tunnel(&self) -> Result<Arc<ActiveWgTunnel>> {
         let mut guard = self.tunnel.lock().await;
         if let Some(ref active) = *guard {
             return Ok(Arc::clone(active));
         }
 
-        let addrs = zurvan_net::resolve_host_cached(
-            &self.config.server,
-            self.config.server_port,
-            self.config.connect_timeout,
-        )
-        .await?;
-        let endpoint = addrs[0];
-        let bind_addr: SocketAddr = if endpoint.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        let transport: Arc<dyn WgPacketTransport> = if let Some(custom) = &self.custom_transport {
+            Arc::clone(custom)
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            let addrs = zurvan_net::resolve_host_cached(
+                &self.config.server,
+                self.config.server_port,
+                self.config.connect_timeout,
+            )
+            .await?;
+            let endpoint = addrs[0];
+            let bind_addr: SocketAddr = if endpoint.is_ipv6() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            let udp = Arc::new(
+                zurvan_net::UdpSocketFactory::new(zurvan_net::UdpSocketOptions::default())
+                    .bind_tokio(bind_addr)?,
+            );
+            Arc::new(UdpWgTransport {
+                socket: udp,
+                endpoint,
+            })
         };
-        let udp = Arc::new(
-            zurvan_net::UdpSocketFactory::new(zurvan_net::UdpSocketOptions::default())
-                .bind_tokio(bind_addr)?,
-        );
-        let initiator = self.send_handshake_init(&udp, endpoint).await?;
+        let initiator = self.send_handshake_init_on(transport.as_ref()).await?;
 
-        let mut resp_buf = [0_u8; 2048];
-        let n = tokio::time::timeout(self.config.connect_timeout, udp.recv(&mut resp_buf))
-            .await
-            .map_err(|_| ZurvanError::Timeout {
-                operation: "wireguard_handshake",
-                duration: self.config.connect_timeout,
-            })?
-            .map_err(ZurvanError::Io)?;
+        let resp_raw =
+            tokio::time::timeout(self.config.connect_timeout, transport.recv_packet())
+                .await
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "wireguard_handshake",
+                    duration: self.config.connect_timeout,
+                })??;
         let resp_standard = if let Some(obfs) = &self.obfs {
-            obfs.deobfuscate_inbound(&resp_buf[..n]).ok_or_else(|| {
+            obfs.deobfuscate_inbound(&resp_raw).ok_or_else(|| {
                 ZurvanError::Protocol("AmneziaWG handshake response deobfuscation failed".into())
             })?
         } else {
-            let mut v = resp_buf[..n].to_vec();
+            let mut v = resp_raw;
             strip_warp_reserved(&mut v);
             v
         };
@@ -1173,14 +1241,13 @@ impl WireGuardOutbound {
             Arc::new(dashmap::DashMap::new());
         let udp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>> =
             Arc::new(dashmap::DashMap::new());
-        let rx_sock = Arc::clone(&udp);
+        let rx_transport = Arc::clone(&transport);
         let rx_sess = Arc::clone(&session);
         let rx_tcp = Arc::clone(&tcp_demux);
         let rx_udp = Arc::clone(&udp_demux);
         let demux_task = tokio::spawn(async move {
-            let mut raw = [0_u8; 4096];
-            while let Ok(n) = rx_sock.recv(&mut raw).await {
-                let Ok(plain) = rx_sess.decrypt_transport_packet(&raw[..n]) else {
+            while let Ok(raw) = rx_transport.recv_packet().await {
+                let Ok(plain) = rx_sess.decrypt_transport_packet(&raw) else {
                     continue;
                 };
                 if let Some(seg) = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain)) {
@@ -1199,8 +1266,7 @@ impl WireGuardOutbound {
             }
         });
         let active = Arc::new(ActiveWgTunnel {
-            socket: udp,
-            endpoint,
+            transport,
             session,
             local_ipv4: self.local_ipv4(),
             local_ipv6: self.local_ipv6(),
@@ -1267,9 +1333,9 @@ impl Outbound for WireGuardOutbound {
             let mut seq: u32 = 1;
             let syn = build_tcp(seq, 0, 0x02, &[]);
             let syn_wire = tunnel.session.encrypt_transport_packet(&syn)?;
-            if let Err(err) = tunnel.socket.send_to(&syn_wire, tunnel.endpoint).await {
+            if let Err(err) = tunnel.transport.send_packet(&syn_wire).await {
                 tunnel.tcp_demux.remove(&src_port);
-                return Err(ZurvanError::Io(err));
+                return Err(err);
             }
             seq = seq.wrapping_add(1);
 
@@ -1294,7 +1360,7 @@ impl Outbound for WireGuardOutbound {
                         return Err(ZurvanError::Closed("WireGuard TCP demux closed"));
                     },
                     _ = syn_retry.tick() => {
-                        let _ = tunnel.socket.send_to(&syn_wire, tunnel.endpoint).await;
+                        let _ = tunnel.transport.send_packet(&syn_wire).await;
                         continue;
                     }
                     () = tokio::time::sleep(rem) => {
@@ -1317,9 +1383,9 @@ impl Outbound for WireGuardOutbound {
 
             let ack_pkt = build_tcp(seq, ack, 0x10, &[]);
             let ack_wire = tunnel.session.encrypt_transport_packet(&ack_pkt)?;
-            if let Err(err) = tunnel.socket.send_to(&ack_wire, tunnel.endpoint).await {
+            if let Err(err) = tunnel.transport.send_packet(&ack_wire).await {
                 tunnel.tcp_demux.remove(&src_port);
-                return Err(ZurvanError::Io(err));
+                return Err(err);
             }
 
             let (client_io, mut bridge_io) = tokio::io::duplex(256 * 1024);
@@ -1340,7 +1406,7 @@ impl Outbound for WireGuardOutbound {
                             for (_, wire, sent_at) in &mut unacked {
                                 if now.saturating_duration_since(*sent_at) >= Duration::from_millis(250) {
                                     *sent_at = now;
-                                    let _ = tunnel.socket.send_to(wire, tunnel.endpoint).await;
+                                    let _ = tunnel.transport.send_packet(wire).await;
                                 }
                             }
                         }
@@ -1358,7 +1424,7 @@ impl Outbound for WireGuardOutbound {
                                         ),
                                     };
                                     if let Ok(w) = tunnel.session.encrypt_transport_packet(&fin) {
-                                        let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
+                                        let _ = tunnel.transport.send_packet(&w).await;
                                     }
                                     break;
                                 }
@@ -1375,7 +1441,7 @@ impl Outbound for WireGuardOutbound {
                                     };
                                     seq = seq.wrapping_add(n as u32);
                                     if let Ok(w) = tunnel.session.encrypt_transport_packet(&data_pkt) {
-                                        if tunnel.socket.send_to(&w, tunnel.endpoint).await.is_err() {
+                                        if tunnel.transport.send_packet(&w).await.is_err() {
                                             break;
                                         }
                                         unacked.push_back((seq, w, tokio::time::Instant::now()));
@@ -1464,7 +1530,7 @@ impl Outbound for WireGuardOutbound {
                                         ),
                                     };
                                     if let Ok(w) = tunnel.session.encrypt_transport_packet(&ack_p) {
-                                        let _ = tunnel.socket.send_to(&w, tunnel.endpoint).await;
+                                        let _ = tunnel.transport.send_packet(&w).await;
                                     }
                                 }
                                 if peer_closed {

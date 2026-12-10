@@ -1,16 +1,16 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use zurvan_common::{BoxedStream, Result, ZurvanError};
+use zurvan_common::{Address, BoxedStream, Dialer, Result, ZurvanError};
 use zurvan_crypto::{NoiseIkInitiator, NoiseTransport, X25519Keypair};
 
 pub const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
@@ -55,6 +55,28 @@ impl TailscaleNodeState {
             .map_err(|e| ZurvanError::Protocol(format!("tailscale state encode: {e}")))?;
         std::fs::write(&path, json)?;
         Ok(fresh)
+    }
+
+    pub fn default_state_dir(control_url: &str) -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
+        let host_slug: String = parse_control_url(control_url)
+            .map_or_else(|_| "default".to_owned(), |(_, h, p)| format!("{h}_{p}"))
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+            .collect();
+        Some(base.join("zurvan").join("tailscale").join(host_slug))
     }
 
     pub fn machine_public_key(&self) -> [u8; 32] {
@@ -123,6 +145,25 @@ pub struct DerpRegion {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DerpMap {
     pub regions: HashMap<u16, DerpRegion>,
+}
+
+impl DerpMap {
+    pub fn pick_node(&self, preferred_region: u16) -> Option<&DerpNode> {
+        if preferred_region != 0
+            && let Some(region) = self.regions.get(&preferred_region)
+            && let Some(node) = region.nodes.first()
+        {
+            return Some(node);
+        }
+        let mut ids: Vec<u16> = self.regions.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(node) = self.regions.get(&id).and_then(|r| r.nodes.first()) {
+                return Some(node);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,21 +380,39 @@ pub fn parse_control_url(url: &str) -> Result<(bool, String, u16)> {
     Ok((is_https, authority.to_owned(), if is_https { 443 } else { 80 }))
 }
 
-async fn dial_control_stream(control_url: &str, timeout: Duration) -> Result<(BoxedStream, String)> {
+async fn dial_control_stream(
+    control_url: &str,
+    timeout: Duration,
+    dialer: Option<&dyn Dialer>,
+) -> Result<(BoxedStream, String)> {
     let (is_https, host, port) = parse_control_url(control_url)?;
     let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
         host.clone()
     } else {
         format!("{host}:{port}")
     };
-    let tcp = zurvan_net::connect_tcp_host(&host, port, timeout).await?;
+    let raw_stream: BoxedStream = if let Some(d) = dialer {
+        let target = if let Ok(ip) = host.parse::<IpAddr>() {
+            Address::from_ip(ip, port)
+        } else {
+            Address::from_domain(host.clone(), port)
+        };
+        tokio::time::timeout(timeout, d.dial_tcp(&target))
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "tailscale_control_dialer",
+                duration: timeout,
+            })??
+    } else {
+        Box::new(zurvan_net::connect_tcp_host(&host, port, timeout).await?)
+    };
     if !is_https {
-        return Ok((Box::new(tcp), host_header));
+        return Ok((raw_stream, host_header));
     }
     let utls = zurvan_tls::UtlsClient::new(zurvan_tls::UtlsClientOptions {
         alpn: vec![b"http/1.1".to_vec()],
     });
-    let tls = tokio::time::timeout(timeout, utls.connect(tcp, &host))
+    let tls = tokio::time::timeout(timeout, utls.connect(raw_stream, &host))
         .await
         .map_err(|_| ZurvanError::Timeout {
             operation: "tailscale_control_tls",
@@ -363,7 +422,15 @@ async fn dial_control_stream(control_url: &str, timeout: Duration) -> Result<(Bo
 }
 
 pub async fn fetch_control_public_key(control_url: &str, timeout: Duration) -> Result<[u8; 32]> {
-    let (mut stream, host_header) = dial_control_stream(control_url, timeout).await?;
+    fetch_control_public_key_with_dialer(control_url, timeout, None).await
+}
+
+pub async fn fetch_control_public_key_with_dialer(
+    control_url: &str,
+    timeout: Duration,
+    dialer: Option<&dyn Dialer>,
+) -> Result<[u8; 32]> {
+    let (mut stream, host_header) = dial_control_stream(control_url, timeout, dialer).await?;
     let req = format!(
         "GET /key?v={TS2021_PROTOCOL_VERSION} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
@@ -786,6 +853,101 @@ pub fn parse_map_response_json(raw: &[u8], self_node_key: [u8; 32]) -> Result<Ne
             });
         }
     }
+    let mut derp_regions = HashMap::new();
+    if let Some(regions_obj) = v
+        .pointer("/DERPMap/Regions")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (id_key, region_val) in regions_obj {
+            let region_id = region_val
+                .get("RegionID")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| id_key.parse::<u16>().ok())
+                .unwrap_or(0);
+            if region_id == 0 {
+                continue;
+            }
+            let region_code = region_val
+                .get("RegionCode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let region_name = region_val
+                .get("RegionName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let mut nodes = Vec::new();
+            if let Some(node_arr) = region_val
+                .get("Nodes")
+                .and_then(serde_json::Value::as_array)
+            {
+                for n in node_arr {
+                    if n.get("STUNOnly")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let host_name = n
+                        .get("HostName")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let ipv4 = n
+                        .get("IPv4")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .map(str::to_owned);
+                    let ipv6 = n
+                        .get("IPv6")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .map(str::to_owned);
+                    if host_name.is_empty() && ipv4.is_none() && ipv6.is_none() {
+                        continue;
+                    }
+                    let derp_port = n
+                        .get("DERPPort")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p != 0)
+                        .unwrap_or(443);
+                    let stun_port = n
+                        .get("STUNPort")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .unwrap_or(3478);
+                    let name = n
+                        .get("Name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    nodes.push(DerpNode {
+                        name,
+                        region_id,
+                        host_name,
+                        ipv4,
+                        ipv6,
+                        derp_port,
+                        stun_port,
+                    });
+                }
+            }
+            if !nodes.is_empty() {
+                derp_regions.insert(
+                    region_id,
+                    DerpRegion {
+                        region_id,
+                        region_code,
+                        region_name,
+                        nodes,
+                    },
+                );
+            }
+        }
+    }
     let dns_suffix = v
         .pointer("/DNSConfig/Domains/0")
         .and_then(serde_json::Value::as_str)
@@ -795,11 +957,56 @@ pub fn parse_map_response_json(raw: &[u8], self_node_key: [u8; 32]) -> Result<Ne
         self_addresses,
         self_node_key,
         peers,
-        derp_map: DerpMap::default(),
+        derp_map: DerpMap {
+            regions: derp_regions,
+        },
         dns: MagicDnsConfig {
             suffix: dns_suffix,
             resolvers: Vec::new(),
         },
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RegisterOutcome {
+    pub machine_authorized: bool,
+    pub auth_url: Option<String>,
+    pub node_key_expired: bool,
+    pub error: Option<String>,
+}
+
+pub fn parse_register_response_json(raw: &[u8]) -> Result<RegisterOutcome> {
+    if raw.is_empty() {
+        return Ok(RegisterOutcome {
+            machine_authorized: true,
+            ..RegisterOutcome::default()
+        });
+    }
+    let v: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| ZurvanError::Protocol(format!("ts2021 register response JSON: {e}")))?;
+    let machine_authorized = v
+        .get("MachineAuthorized")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let auth_url = v
+        .get("AuthURL")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let node_key_expired = v
+        .get("NodeKeyExpired")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let error = v
+        .get("Error")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(RegisterOutcome {
+        machine_authorized,
+        auth_url,
+        node_key_expired,
+        error,
     })
 }
 
@@ -809,8 +1016,19 @@ pub async fn sync_control_plane_once(
     endpoints: Vec<String>,
     timeout: Duration,
 ) -> Result<NetMap> {
-    let server_pub = fetch_control_public_key(&cfg.control_url, timeout).await?;
-    let (io, host_header) = dial_control_stream(&cfg.control_url, timeout).await?;
+    sync_control_plane_once_with_dialer(cfg, state, endpoints, timeout, None).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn sync_control_plane_once_with_dialer(
+    cfg: &TailscaleControlConfig,
+    state: &TailscaleNodeState,
+    endpoints: Vec<String>,
+    timeout: Duration,
+    dialer: Option<&dyn Dialer>,
+) -> Result<NetMap> {
+    let server_pub = fetch_control_public_key_with_dialer(&cfg.control_url, timeout, dialer).await?;
+    let (io, host_header) = dial_control_stream(&cfg.control_url, timeout, dialer).await?;
     let noise_stream = Ts2021NoiseStream::connect(io, &host_header, state, server_pub).await?;
     let (mut h2_client, h2_conn) = h2::client::handshake(noise_stream)
         .await
@@ -841,7 +1059,66 @@ pub async fn sync_control_plane_once(
     });
     let reg_bytes = serde_json::to_vec(&reg_body)
         .map_err(|e| ZurvanError::Protocol(format!("ts2021 register encode: {e}")))?;
-    let _reg_resp = h2_json_post(&mut h2_client, "/machine/register", reg_bytes, false).await?;
+    let reg_resp_raw =
+        h2_json_post(&mut h2_client, "/machine/register", reg_bytes, false).await?;
+    let mut reg_outcome = parse_register_response_json(&reg_resp_raw)?;
+    if let Some(err_msg) = reg_outcome.error {
+        return Err(ZurvanError::Protocol(format!(
+            "ts2021 register rejected: {err_msg}"
+        )));
+    }
+    if !reg_outcome.machine_authorized
+        && let Some(auth_url) = reg_outcome.auth_url.clone()
+    {
+        eprintln!("\nTailscale interactive login required.");
+        eprintln!("Open this URL in your browser (GitHub / Google / Tailscale admin console):");
+        eprintln!("  {auth_url}\n");
+        eprintln!("Waiting for browser authorization (up to 5 minutes)...");
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !reg_outcome.machine_authorized {
+            if Instant::now() >= deadline {
+                return Err(ZurvanError::Timeout {
+                    operation: "tailscale_interactive_login",
+                    duration: Duration::from_secs(300),
+                });
+            }
+            let followup_body = serde_json::json!({
+                "Version": TS2021_PROTOCOL_VERSION,
+                "NodeKey": format_ts_key("nodekey:", &state.node_public_key()),
+                "Followup": auth_url,
+                "Ephemeral": cfg.ephemeral,
+                "Hostinfo": {
+                    "Hostname": cfg.hostname,
+                    "OS": std::env::consts::OS,
+                    "RoutableIPs": routes,
+                }
+            });
+            let followup_bytes = serde_json::to_vec(&followup_body)
+                .map_err(|e| ZurvanError::Protocol(format!("ts2021 followup encode: {e}")))?;
+            match tokio::time::timeout(
+                Duration::from_secs(45),
+                h2_json_post(&mut h2_client, "/machine/register", followup_bytes, false),
+            )
+            .await
+            {
+                Ok(Ok(raw)) => {
+                    reg_outcome = parse_register_response_json(&raw)?;
+                    if let Some(err_msg) = reg_outcome.error {
+                        return Err(ZurvanError::Protocol(format!(
+                            "ts2021 login rejected: {err_msg}"
+                        )));
+                    }
+                    if !reg_outcome.machine_authorized {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+        eprintln!("Tailscale login authorized!");
+    }
 
     let map_body = serde_json::json!({
         "Version": TS2021_PROTOCOL_VERSION,

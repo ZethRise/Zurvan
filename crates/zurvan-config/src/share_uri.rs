@@ -616,6 +616,8 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             exit_node,
             exit_node_allow_lan_access,
             accept_routes,
+            derp_url,
+            derp_only,
             ..
         } => {
             let raw_url = control_url
@@ -653,6 +655,15 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             }
             if *accept_routes {
                 q.push("accept_routes=1".to_owned());
+            }
+            if let Some(du) = derp_url {
+                q.push(format!("derp_url={du}"));
+            }
+            if *derp_only {
+                q.push("derp_only=1".to_owned());
+            }
+            if let Some(det) = &outbound.detour {
+                q.push(format!("detour={det}"));
             }
             let qs = if q.is_empty() {
                 String::new()
@@ -1098,6 +1109,7 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
     Ok(out)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (
@@ -1161,9 +1173,34 @@ fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     };
 
+    let relay_param = params
+        .get("relay")
+        .or_else(|| params.get("derp_url"))
+        .or_else(|| params.get("derp-url"))
+        .filter(|s| !s.is_empty())
+        .cloned();
+    let (detour, derp_url) = match relay_param {
+        Some(r) if r.starts_with("http://") || r.starts_with("https://") => (
+            params.get("detour").filter(|s| !s.is_empty()).cloned(),
+            Some(r),
+        ),
+        Some(r) => (
+            Some(r),
+            params
+                .get("derp_url")
+                .or_else(|| params.get("derp-url"))
+                .filter(|s| !s.is_empty())
+                .cloned(),
+        ),
+        None => (
+            params.get("detour").filter(|s| !s.is_empty()).cloned(),
+            None,
+        ),
+    };
+
     OutboundConfig {
         tag,
-        detour: None,
+        detour,
         sockopt: None,
         finalmask: None,
         settings: OutboundSettings::Tailscale {
@@ -1184,6 +1221,10 @@ fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
                 .get("accept_routes")
                 .is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             udp_timeout_secs: params.get("udp_timeout").and_then(|v| v.parse().ok()),
+            derp_url,
+            derp_only: bool_param("derp_only")
+                || bool_param("derp-only")
+                || bool_param("derp"),
         },
     }
 }

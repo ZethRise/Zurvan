@@ -68,6 +68,9 @@ enum Command {
         #[arg(long = "uri", conflicts_with = "config")]
         uri: Option<String>,
 
+        #[arg(long = "relay")]
+        relay: Option<String>,
+
         #[arg(long = "listen", default_value = "127.0.0.1:1080")]
         listen: String,
 
@@ -275,6 +278,7 @@ fn main() -> ExitCode {
         Command::Run {
             config,
             uri,
+            relay,
             listen,
             system_proxy,
             tun,
@@ -290,6 +294,7 @@ fn main() -> ExitCode {
         } => cmd_run(RunOptions {
             config_path: config.as_ref(),
             uri: uri.as_deref(),
+            relay: relay.as_deref(),
             listen: &listen,
             system_proxy,
             tun,
@@ -377,6 +382,7 @@ fn main() -> ExitCode {
 struct RunOptions<'a> {
     config_path: Option<&'a PathBuf>,
     uri: Option<&'a str>,
+    relay: Option<&'a str>,
     listen: &'a str,
     system_proxy: bool,
     tun: bool,
@@ -396,6 +402,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
     let RunOptions {
         config_path,
         uri,
+        relay,
         listen,
         system_proxy,
         tun,
@@ -426,13 +433,26 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             }
         }
     } else if let Some(raw_uri) = uri {
-        let parsed_outbound = match parse_share_uri(raw_uri) {
+        let mut parsed_outbound = match parse_share_uri(raw_uri) {
             Ok(ob) => ob,
             Err(err) => {
                 eprintln!("error: invalid share URI: {err}");
                 return ExitCode::FAILURE;
             }
         };
+        let mut outbounds = Vec::new();
+        if let Some(relay_uri) = relay {
+            let mut relay_ob = match parse_share_uri(relay_uri) {
+                Ok(ob) => ob,
+                Err(err) => {
+                    eprintln!("error: invalid --relay URI: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            "relay-detour".clone_into(&mut relay_ob.tag);
+            parsed_outbound.detour = Some("relay-detour".to_owned());
+            outbounds.push(relay_ob);
+        }
         let listen_addr: std::net::SocketAddr = match listen.parse() {
             Ok(a) => a,
             Err(err) => {
@@ -441,6 +461,18 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             }
         };
         let proxy_tag = parsed_outbound.tag.clone();
+        outbounds.push(parsed_outbound);
+        outbounds.push(OutboundConfig {
+            tag: "direct".to_owned(),
+            detour: None,
+            sockopt: None,
+            finalmask: None,
+            settings: OutboundSettings::Direct {
+                bind_interface: None,
+                routing_mark: None,
+                domain_strategy: None,
+            },
+        });
         Config {
             inbounds: vec![InboundConfig {
                 tag: "mixed-in".to_owned(),
@@ -450,20 +482,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 sniff_override_destination: false,
                 settings: InboundSettings::Mixed { users: Vec::new() },
             }],
-            outbounds: vec![
-                parsed_outbound,
-                OutboundConfig {
-                    tag: "direct".to_owned(),
-                    detour: None,
-                    sockopt: None,
-                    finalmask: None,
-                    settings: OutboundSettings::Direct {
-                        bind_interface: None,
-                        routing_mark: None,
-                        domain_strategy: None,
-                    },
-                },
-            ],
+            outbounds,
             route: RouteConfig {
                 final_outbound: Some(proxy_tag),
                 ..RouteConfig::default()

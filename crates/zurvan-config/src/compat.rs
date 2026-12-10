@@ -632,6 +632,15 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                     udp_timeout_secs: item
                         .get("udp_timeout")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                    derp_url: item
+                        .get("derp_url")
+                        .or_else(|| item.get("relay_url"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    derp_only: item
+                        .get("derp_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 },
             });
         }
