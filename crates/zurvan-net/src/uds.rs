@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use zurvan_common::{Result, ZurvanError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -522,15 +522,19 @@ impl ZurvanEngine {
         let router = Arc::new(build_router_from_config(&config)?);
         let (outbounds, obs_groups, ts_outbounds) = build_outbounds_full(&config)?;
         if bind_sockets {
-            for (ts_ob, interactive_login) in &ts_outbounds {
-                if let Err(err) = ts_ob.sync_now().await {
-                    if *interactive_login {
-                        return Err(err);
-                    }
-                    warn!(
-                        error = %err,
-                        "Tailscale initial control plane sync failed; will retry on traffic"
-                    );
+            for (ts_ob, needs_blocking_login) in &ts_outbounds {
+                if *needs_blocking_login {
+                    ts_ob.sync_now().await?;
+                } else {
+                    let bg_ts = Arc::clone(ts_ob);
+                    tokio::spawn(async move {
+                        if let Err(err) = bg_ts.sync_now().await {
+                            warn!(
+                                error = %err,
+                                "Tailscale background control plane sync failed; will retry on traffic"
+                            );
+                        }
+                    });
                 }
             }
         }
@@ -1977,6 +1981,10 @@ fn build_outbounds_full(
                         zurvan_proto::TailscaleNodeState::default_state_dir(&effective_control_url)
                     }
                 });
+                let needs_blocking_login = auth_key.is_none()
+                    && effective_state_dir
+                        .as_ref()
+                        .is_none_or(|d| !d.join("zurvan-tailscale-state.json").exists());
                 let mut ts_ob = zurvan_proto::TailscaleOutbound::new(
                     zurvan_proto::TailscaleOutboundConfig {
                         tag: ob.tag.clone(),
@@ -2003,7 +2011,7 @@ fn build_outbounds_full(
                     ts_ob = ts_ob.with_dialer(dialer);
                 }
                 let ts_arc = Arc::new(ts_ob);
-                ts_outbounds.push((Arc::clone(&ts_arc), auth_key.is_none()));
+                ts_outbounds.push((Arc::clone(&ts_arc), needs_blocking_login));
                 ts_arc
             }
             OutboundSettings::Masque {
