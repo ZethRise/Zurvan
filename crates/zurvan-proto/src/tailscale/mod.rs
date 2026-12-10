@@ -244,7 +244,10 @@ impl Inbound for TailscaleInbound {
                 }
             });
 
-            let (stack, mut channels) = TunNetStack::new(TunStackConfig::default());
+            let (stack, mut channels) = TunNetStack::new(TunStackConfig {
+                tcp_mss: 1200,
+                ..TunStackConfig::default()
+            });
             let stack = Arc::new(stack);
             let sessions: Arc<Mutex<HashMap<u32, (SocketAddr, WgTransportSession)>>> =
                 Arc::new(Mutex::new(HashMap::new()));

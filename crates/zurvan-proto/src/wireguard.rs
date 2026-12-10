@@ -678,7 +678,9 @@ fn build_ipv4_tcp_packet(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    let tcp_len = 20 + payload.len();
+    let is_syn = (flags & 0x02) != 0 && payload.is_empty();
+    let tcp_hdr_len = if is_syn { 24 } else { 20 };
+    let tcp_len = tcp_hdr_len + payload.len();
     let total_len = (20 + tcp_len) as u16;
     let mut pkt = vec![0_u8; usize::from(total_len)];
     pkt[0] = 0x45;
@@ -693,10 +695,14 @@ fn build_ipv4_tcp_packet(
     pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
     pkt[24..28].copy_from_slice(&seq.to_be_bytes());
     pkt[28..32].copy_from_slice(&ack.to_be_bytes());
-    pkt[32] = 0x50;
+    pkt[32] = if is_syn { 0x60 } else { 0x50 };
     pkt[33] = flags;
     pkt[34..36].copy_from_slice(&65535_u16.to_be_bytes());
-    pkt[40..].copy_from_slice(payload);
+    if is_syn {
+        pkt[40..44].copy_from_slice(&[2, 4, 0x04, 0xb0]);
+    } else {
+        pkt[40..].copy_from_slice(payload);
+    }
     let mut pseudo = Vec::with_capacity(12 + tcp_len);
     pseudo.extend_from_slice(&src_ip.octets());
     pseudo.extend_from_slice(&dst_ip.octets());
@@ -838,7 +844,9 @@ pub fn build_ipv6_tcp_packet(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    let tcp_len = (20 + payload.len()) as u16;
+    let is_syn = (flags & 0x02) != 0 && payload.is_empty();
+    let tcp_hdr_len = if is_syn { 24 } else { 20 };
+    let tcp_len = (tcp_hdr_len + payload.len()) as u16;
     let mut pkt = vec![0_u8; 40 + usize::from(tcp_len)];
     pkt[0] = 0x60;
     pkt[4..6].copy_from_slice(&tcp_len.to_be_bytes());
@@ -850,10 +858,14 @@ pub fn build_ipv6_tcp_packet(
     pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
     pkt[44..48].copy_from_slice(&seq.to_be_bytes());
     pkt[48..52].copy_from_slice(&ack.to_be_bytes());
-    pkt[52] = 0x50;
+    pkt[52] = if is_syn { 0x60 } else { 0x50 };
     pkt[53] = flags;
     pkt[54..56].copy_from_slice(&65535_u16.to_be_bytes());
-    pkt[60..].copy_from_slice(payload);
+    if is_syn {
+        pkt[60..64].copy_from_slice(&[2, 4, 0x04, 0xb0]);
+    } else {
+        pkt[60..].copy_from_slice(payload);
+    }
     let csum = ipv6_transport_checksum(src_ip, dst_ip, 6, &pkt[40..]);
     pkt[56..58].copy_from_slice(&csum.to_be_bytes());
     pkt
@@ -1312,7 +1324,7 @@ impl Outbound for WireGuardOutbound {
 
             let (client_io, mut bridge_io) = tokio::io::duplex(256 * 1024);
             let task = tokio::spawn(async move {
-                let mut tx_buf = [0_u8; 1300];
+                let mut tx_buf = [0_u8; 1200];
                 let mut ooo: std::collections::BTreeMap<u32, Vec<u8>> =
                     std::collections::BTreeMap::new();
                 let mut unacked: std::collections::VecDeque<(u32, Vec<u8>, tokio::time::Instant)> =
