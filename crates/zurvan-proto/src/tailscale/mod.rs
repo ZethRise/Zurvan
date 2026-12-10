@@ -424,6 +424,7 @@ pub struct TailscaleOutbound {
     state: TailscaleNodeState,
     netmap: Arc<RwLock<NetMap>>,
     disco: Arc<RwLock<DiscoEndpointTable>>,
+    peer_outbounds: dashmap::DashMap<[u8; 32], Arc<WireGuardOutbound>>,
     sync_lock: Arc<Mutex<()>>,
 }
 
@@ -449,6 +450,7 @@ impl TailscaleOutbound {
             state,
             netmap: Arc::new(RwLock::new(initial_map)),
             disco: Arc::new(RwLock::new(DiscoEndpointTable::new())),
+            peer_outbounds: dashmap::DashMap::new(),
             sync_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -504,7 +506,10 @@ impl TailscaleOutbound {
             .unwrap_or_default()
     }
 
-    fn build_peer_wg_outbound(&self, dest: &Address) -> Result<(WireGuardOutbound, Address)> {
+    fn get_or_build_peer_wg_outbound(
+        &self,
+        dest: &Address,
+    ) -> Result<(Arc<WireGuardOutbound>, Address)> {
         let map = self
             .netmap
             .read()
@@ -527,6 +532,13 @@ impl TailscaleOutbound {
                     "no tailscale peer or exit_node available for {dest}"
                 ))
             })?;
+        let effective_dest = match &dest.host {
+            Host::Domain(_) => Address::from_socket_addr(SocketAddr::new(resolved_ip, dest.port)),
+            Host::Ip(_) => dest.clone(),
+        };
+        if let Some(existing) = self.peer_outbounds.get(&peer.node_key) {
+            return Ok((Arc::clone(existing.value()), effective_dest));
+        }
         let endpoint = self
             .disco
             .read()
@@ -563,11 +575,9 @@ impl TailscaleOutbound {
             local_addresses: vec![format!("{local_v4}/32")],
             connect_timeout: Duration::from_secs(10),
         };
-        let effective_dest = match &dest.host {
-            Host::Domain(_) => Address::from_socket_addr(SocketAddr::new(resolved_ip, dest.port)),
-            Host::Ip(_) => dest.clone(),
-        };
-        Ok((WireGuardOutbound::new(wg_cfg)?, effective_dest))
+        let wg = Arc::new(WireGuardOutbound::new(wg_cfg)?);
+        self.peer_outbounds.insert(peer.node_key, Arc::clone(&wg));
+        Ok((wg, effective_dest))
     }
 }
 
@@ -579,7 +589,7 @@ impl Outbound for TailscaleOutbound {
     fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
             self.ensure_synced().await?;
-            let (wg, effective_dest) = self.build_peer_wg_outbound(&meta.destination)?;
+            let (wg, effective_dest) = self.get_or_build_peer_wg_outbound(&meta.destination)?;
             let mut next_meta = meta.clone();
             next_meta.destination = effective_dest;
             wg.dial_tcp(&next_meta).await
@@ -589,7 +599,7 @@ impl Outbound for TailscaleOutbound {
     fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move {
             self.ensure_synced().await?;
-            let (wg, effective_dest) = self.build_peer_wg_outbound(&meta.destination)?;
+            let (wg, effective_dest) = self.get_or_build_peer_wg_outbound(&meta.destination)?;
             let mut next_meta = meta.clone();
             next_meta.destination = effective_dest;
             wg.dial_udp(&next_meta).await

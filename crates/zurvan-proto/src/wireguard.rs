@@ -1105,12 +1105,15 @@ impl WireGuardOutbound {
         )
         .await?;
         let endpoint = addrs[0];
-        let bind_addr = if endpoint.is_ipv6() {
-            "[::]:0"
+        let bind_addr: SocketAddr = if endpoint.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         } else {
-            "0.0.0.0:0"
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
-        let udp = Arc::new(UdpSocket::bind(bind_addr).await.map_err(ZurvanError::Io)?);
+        let udp = Arc::new(
+            zurvan_net::UdpSocketFactory::new(zurvan_net::UdpSocketOptions::default())
+                .bind_tokio(bind_addr)?,
+        );
         let initiator = self.send_handshake_init(&udp, endpoint).await?;
 
         let mut resp_buf = [0_u8; 2048];
