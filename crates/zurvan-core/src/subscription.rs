@@ -179,6 +179,8 @@ pub fn build_subscription_config(nodes: Vec<OutboundConfig>, listen: &str, port:
     outbounds.push(OutboundConfig {
         tag: "auto".to_owned(),
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::UrlTest {
             outbounds: node_tags,
             url: Some(crate::ping::DEFAULT_PING_URL.to_owned()),
@@ -189,6 +191,8 @@ pub fn build_subscription_config(nodes: Vec<OutboundConfig>, listen: &str, port:
     outbounds.push(OutboundConfig {
         tag: "proxy".to_owned(),
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::Selector {
             outbounds: selector_members,
             default: Some("auto".to_owned()),
@@ -197,6 +201,8 @@ pub fn build_subscription_config(nodes: Vec<OutboundConfig>, listen: &str, port:
     outbounds.push(OutboundConfig {
         tag: "direct".to_owned(),
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::Direct {
             bind_interface: None,
             routing_mark: None,
@@ -206,6 +212,8 @@ pub fn build_subscription_config(nodes: Vec<OutboundConfig>, listen: &str, port:
     outbounds.push(OutboundConfig {
         tag: "block".to_owned(),
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::Block {
             mode: zurvan_config::BlockMode::Rst,
         },
@@ -235,6 +243,10 @@ pub async fn fetch_and_compile_geodata(
     timeout: Duration,
 ) -> Result<CompileSummary> {
     let bytes = fetch_url_bytes(url, timeout).await?;
+    if zurvan_route::is_srs_bytes(&bytes) {
+        let decoded = zurvan_route::decode_srs(&bytes)?;
+        return compile_to_zrs_file(&decoded.data, output_zrs);
+    }
     let text = String::from_utf8(bytes)
         .map_err(|e| ZurvanError::Protocol(format!("geodata response is not UTF-8: {e}")))?;
 

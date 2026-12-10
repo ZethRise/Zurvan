@@ -200,7 +200,7 @@ pub async fn accept_server_transport(
                 }))
             }
         }
-        ServerTransport::Xhttp { path } => accept_h2_transport(stream, path, false).await,
+        ServerTransport::Xhttp { path } => zurvan_transport::accept_xhttp_h2(stream, path).await,
         ServerTransport::Grpc { service_name } => {
             let expected = format!("/{service_name}/Tun");
             accept_h2_transport(stream, &expected, true).await

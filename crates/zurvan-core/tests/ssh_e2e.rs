@@ -209,6 +209,8 @@ async fn zurvan_core_socks5_to_ssh_outbound_e2e() {
         outbounds: vec![OutboundConfig {
             tag: "ssh-out".to_owned(),
             detour: None,
+            sockopt: None,
+            finalmask: None,
             settings: OutboundSettings::Ssh {
                 server: ssh_addr.ip().to_string(),
                 server_port: ssh_addr.port(),
@@ -343,6 +345,8 @@ async fn zurvan_core_openssh_sshd_real_interop_e2e() {
         outbounds: vec![OutboundConfig {
             tag: "openssh-out".to_owned(),
             detour: None,
+            sockopt: None,
+            finalmask: None,
             settings: OutboundSettings::Ssh {
                 server: "127.0.0.1".to_owned(),
                 server_port: sshd_port,

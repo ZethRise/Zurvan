@@ -786,3 +786,390 @@ impl Outbound for MuxOutbound {
         self.inner.dial_udp(meta)
     }
 }
+
+pub struct NoResponseFallbackOutbound {
+    tag: String,
+    primary: Arc<dyn Outbound>,
+    fallback_tag: String,
+    manager: Arc<OutboundManager>,
+    wait: Duration,
+    max_buffer_size: usize,
+}
+
+impl std::fmt::Debug for NoResponseFallbackOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoResponseFallbackOutbound")
+            .field("tag", &self.tag)
+            .field("fallback_tag", &self.fallback_tag)
+            .field("wait", &self.wait)
+            .field("max_buffer_size", &self.max_buffer_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NoResponseFallbackOutbound {
+    pub fn new(
+        tag: String,
+        primary: Arc<dyn Outbound>,
+        fallback_tag: String,
+        manager: Arc<OutboundManager>,
+        wait: Duration,
+        max_buffer_size: usize,
+    ) -> Self {
+        Self {
+            tag,
+            primary,
+            fallback_tag,
+            manager,
+            wait,
+            max_buffer_size,
+        }
+    }
+}
+
+type FallbackDialFut = Pin<Box<dyn std::future::Future<Output = std::io::Result<Box<dyn ProxyStream>>> + Send>>;
+
+enum FallbackStreamState {
+    Probing {
+        primary: Box<dyn ProxyStream>,
+        deadline: Pin<Box<tokio::time::Sleep>>,
+        write_buf: Vec<u8>,
+    },
+    Switching {
+        fut: FallbackDialFut,
+    },
+    PrimaryConfirmed {
+        primary: Box<dyn ProxyStream>,
+    },
+    FallbackActive {
+        fallback: Box<dyn ProxyStream>,
+    },
+    Poisoned,
+}
+
+pub struct NoResponseFallbackStream {
+    state: FallbackStreamState,
+    fallback_tag: String,
+    manager: Arc<OutboundManager>,
+    meta: SessionMeta,
+    max_buffer_size: usize,
+}
+
+impl std::fmt::Debug for NoResponseFallbackStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoResponseFallbackStream")
+            .field("fallback_tag", &self.fallback_tag)
+            .field("max_buffer_size", &self.max_buffer_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NoResponseFallbackStream {
+    fn start_switch(&mut self, replay: Vec<u8>) {
+        let manager = Arc::clone(&self.manager);
+        let tag = self.fallback_tag.clone();
+        let meta = self.meta.clone();
+        let fut: FallbackDialFut = Box::pin(async move {
+            let mut stream = manager
+                .dial_tcp_direct(&tag, &meta)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if !replay.is_empty() {
+                use tokio::io::AsyncWriteExt as _;
+                stream.write_all(&replay).await?;
+                stream.flush().await?;
+            }
+            Ok(stream)
+        });
+        self.state = FallbackStreamState::Switching { fut };
+    }
+}
+
+impl tokio::io::AsyncRead for NoResponseFallbackStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            match &mut self.state {
+                FallbackStreamState::PrimaryConfirmed { primary } => {
+                    return Pin::new(primary.as_mut()).poll_read(cx, buf);
+                }
+                FallbackStreamState::FallbackActive { fallback } => {
+                    return Pin::new(fallback.as_mut()).poll_read(cx, buf);
+                }
+                FallbackStreamState::Switching { fut } => match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(fallback)) => {
+                        self.state = FallbackStreamState::FallbackActive { fallback };
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        self.state = FallbackStreamState::Poisoned;
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                },
+                FallbackStreamState::Probing {
+                    primary,
+                    deadline,
+                    write_buf: _,
+                } => {
+                    let before = buf.filled().len();
+                    match Pin::new(primary.as_mut()).poll_read(cx, buf) {
+                        std::task::Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                            let prev =
+                                std::mem::replace(&mut self.state, FallbackStreamState::Poisoned);
+                            if let FallbackStreamState::Probing { primary, .. } = prev {
+                                self.state = FallbackStreamState::PrimaryConfirmed { primary };
+                            }
+                            return std::task::Poll::Ready(Ok(()));
+                        }
+                        std::task::Poll::Ready(Ok(()) | Err(_)) => {
+                            let prev =
+                                std::mem::replace(&mut self.state, FallbackStreamState::Poisoned);
+                            let replay = match prev {
+                                FallbackStreamState::Probing { write_buf, .. } => write_buf,
+                                _ => Vec::new(),
+                            };
+                            self.start_switch(replay);
+                        }
+                        std::task::Poll::Pending => {
+                            if deadline.as_mut().poll(cx).is_ready() {
+                                let prev = std::mem::replace(
+                                    &mut self.state,
+                                    FallbackStreamState::Poisoned,
+                                );
+                                let replay = match prev {
+                                    FallbackStreamState::Probing { write_buf, .. } => write_buf,
+                                    _ => Vec::new(),
+                                };
+                                self.start_switch(replay);
+                            } else {
+                                return std::task::Poll::Pending;
+                            }
+                        }
+                    }
+                }
+                FallbackStreamState::Poisoned => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "no-response fallback stream closed",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for NoResponseFallbackStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let max_buf = self.max_buffer_size;
+        loop {
+            match &mut self.state {
+                FallbackStreamState::PrimaryConfirmed { primary } => {
+                    return Pin::new(primary.as_mut()).poll_write(cx, buf);
+                }
+                FallbackStreamState::FallbackActive { fallback } => {
+                    return Pin::new(fallback.as_mut()).poll_write(cx, buf);
+                }
+                FallbackStreamState::Switching { fut } => match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(fallback)) => {
+                        self.state = FallbackStreamState::FallbackActive { fallback };
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        self.state = FallbackStreamState::Poisoned;
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                },
+                FallbackStreamState::Probing {
+                    primary, write_buf, ..
+                } => match Pin::new(primary.as_mut()).poll_write(cx, buf) {
+                    std::task::Poll::Ready(Ok(n)) => {
+                        if write_buf.len().saturating_add(n) <= max_buf {
+                            write_buf.extend_from_slice(&buf[..n]);
+                        } else {
+                            let prev =
+                                std::mem::replace(&mut self.state, FallbackStreamState::Poisoned);
+                            if let FallbackStreamState::Probing { primary, .. } = prev {
+                                self.state = FallbackStreamState::PrimaryConfirmed { primary };
+                            }
+                        }
+                        return std::task::Poll::Ready(Ok(n));
+                    }
+                    std::task::Poll::Ready(Err(_)) => {
+                        let prev =
+                            std::mem::replace(&mut self.state, FallbackStreamState::Poisoned);
+                        let mut replay = match prev {
+                            FallbackStreamState::Probing { write_buf, .. } => write_buf,
+                            _ => Vec::new(),
+                        };
+                        if replay.len().saturating_add(buf.len()) <= max_buf {
+                            replay.extend_from_slice(buf);
+                            self.start_switch(replay);
+                            return std::task::Poll::Ready(Ok(buf.len()));
+                        }
+                        self.start_switch(replay);
+                    }
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                },
+                FallbackStreamState::Poisoned => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "no-response fallback stream closed",
+                    )));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut self.state {
+            FallbackStreamState::PrimaryConfirmed { primary }
+            | FallbackStreamState::Probing { primary, .. } => Pin::new(primary.as_mut()).poll_flush(cx),
+            FallbackStreamState::FallbackActive { fallback } => Pin::new(fallback.as_mut()).poll_flush(cx),
+            FallbackStreamState::Switching { fut } => match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(Ok(fallback)) => {
+                    self.state = FallbackStreamState::FallbackActive { fallback };
+                    std::task::Poll::Ready(Ok(()))
+                }
+                std::task::Poll::Ready(Err(err)) => {
+                    self.state = FallbackStreamState::Poisoned;
+                    std::task::Poll::Ready(Err(err))
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+            FallbackStreamState::Poisoned => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut self.state {
+            FallbackStreamState::PrimaryConfirmed { primary }
+            | FallbackStreamState::Probing { primary, .. } => {
+                Pin::new(primary.as_mut()).poll_shutdown(cx)
+            }
+            FallbackStreamState::FallbackActive { fallback } => {
+                Pin::new(fallback.as_mut()).poll_shutdown(cx)
+            }
+            FallbackStreamState::Switching { .. } | FallbackStreamState::Poisoned => {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl ProxyStream for NoResponseFallbackStream {}
+
+impl Outbound for NoResponseFallbackOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a SessionMeta,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn ProxyStream>>> + Send + 'a>> {
+        Box::pin(async move {
+            match tokio::time::timeout(self.wait, self.primary.dial_tcp(meta)).await {
+                Ok(Ok(primary)) => Ok(Box::new(NoResponseFallbackStream {
+                    state: FallbackStreamState::Probing {
+                        primary,
+                        deadline: Box::pin(tokio::time::sleep(self.wait)),
+                        write_buf: Vec::new(),
+                    },
+                    fallback_tag: self.fallback_tag.clone(),
+                    manager: Arc::clone(&self.manager),
+                    meta: meta.clone(),
+                    max_buffer_size: self.max_buffer_size,
+                }) as Box<dyn ProxyStream>),
+                _ => self.manager.dial_tcp_direct(&self.fallback_tag, meta).await,
+            }
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        meta: &'a SessionMeta,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Ok(Ok(conn)) = tokio::time::timeout(self.wait, self.primary.dial_udp(meta)).await
+            {
+                Ok(conn)
+            } else {
+                let fb = self.manager.get(&self.fallback_tag).ok_or_else(|| {
+                    ZurvanError::Other(format!(
+                        "fallback outbound '{}' not found",
+                        self.fallback_tag
+                    ))
+                })?;
+                fb.dial_udp(meta).await
+            }
+        })
+    }
+}
+
+pub struct FinalmaskOutbound {
+    tag: String,
+    inner: Arc<dyn Outbound>,
+    tcp_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
+}
+
+impl std::fmt::Debug for FinalmaskOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FinalmaskOutbound")
+            .field("tag", &self.tag)
+            .field("tcp_steps", &self.tcp_steps.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FinalmaskOutbound {
+    pub fn new(
+        tag: String,
+        inner: Arc<dyn Outbound>,
+        tcp_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
+    ) -> Self {
+        Self {
+            tag,
+            inner,
+            tcp_steps,
+        }
+    }
+}
+
+impl Outbound for FinalmaskOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        meta: &'a SessionMeta,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn ProxyStream>>> + Send + 'a>> {
+        Box::pin(async move {
+            let stream = self.inner.dial_tcp(meta).await?;
+            Ok(zurvan_transport::wrap_tcp_finalmask(
+                stream,
+                &self.tcp_steps,
+            ))
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        meta: &'a SessionMeta,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
+        self.inner.dial_udp(meta)
+    }
+}

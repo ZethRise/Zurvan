@@ -15,12 +15,17 @@ use zurvan_common::{ProxyStream, Result, ZurvanError};
 
 use crate::packet::{
     IcmpPacketView, ParsedPacket, TcpPacketView, UdpPacketView, build_icmp_echo_reply,
-    build_tcp_packet, build_udp_packet, parse_ip_packet, tcp_flags,
+    build_syn_ack_options, build_tcp_packet, build_tcp_packet_with_options, build_udp_packet,
+    parse_ip_packet, tcp_flags,
 };
 
-const MAX_OOO_SEGMENTS: usize = 128;
+const MAX_OOO_SEGMENTS: usize = 256;
 
-const MAX_UNACKED_SEGMENTS: usize = 256;
+const MAX_UNACKED_SEGMENTS: usize = 2048;
+
+const MAX_TCP_WINDOW: u32 = 4 * 1024 * 1024;
+
+const SERVER_WSCALE_SHIFT: u8 = 6;
 
 const DEFAULT_TCP_RTO: Duration = Duration::from_millis(200);
 
@@ -103,6 +108,8 @@ struct TcpFlowState {
     client_ack: Arc<AtomicU32>,
     peer_ack: Arc<AtomicU32>,
     peer_window: Arc<AtomicU32>,
+    peer_wscale: u8,
+    negotiated_mss: u16,
     peer_rst: Arc<AtomicBool>,
     advertised_zero_window: Arc<AtomicBool>,
     write_waker: Arc<StdMutex<Option<Waker>>>,
@@ -223,7 +230,7 @@ impl AsyncWrite for TunTcpStream {
         let calc_avail = |this: &Self| -> Option<usize> {
             let cur_seq = this.server_seq.load(Ordering::Acquire);
             let acked = this.peer_ack.load(Ordering::Acquire);
-            let win = this.peer_window.load(Ordering::Acquire).min(65_535);
+            let win = this.peer_window.load(Ordering::Acquire).min(MAX_TCP_WINDOW);
             let in_flight = cur_seq.wrapping_sub(acked);
             let unacked_full = this
                 .unacked
@@ -490,13 +497,18 @@ impl TunNetStack {
         if (seg.flags & tcp_flags::SYN) != 0 && (seg.flags & tcp_flags::ACK) == 0 {
             if let Some(mut existing) = self.tcp_flows.get_mut(&key) {
                 existing.last_active = now;
-                let syn_ack = build_tcp_packet(
+                let opts = build_syn_ack_options(
+                    existing.negotiated_mss,
+                    (existing.peer_wscale > 0).then_some(SERVER_WSCALE_SHIFT),
+                );
+                let syn_ack = build_tcp_packet_with_options(
                     key.dst,
                     key.src,
                     existing.initial_server_seq,
                     existing.client_ack.load(Ordering::Acquire),
                     tcp_flags::SYN | tcp_flags::ACK,
                     65_535,
+                    &opts,
                     &[],
                 )?;
                 let _ = self.egress_tx.try_send(syn_ack.freeze());
@@ -517,19 +529,29 @@ impl TunNetStack {
             let server_seq = Arc::new(AtomicU32::new(initial_peer_ack));
             let client_ack = Arc::new(AtomicU32::new(client_ack_num));
             let peer_ack = Arc::new(AtomicU32::new(initial_peer_ack));
+            let negotiated_mss_usize = seg.mss.map_or(self.config.tcp_mss, |m| {
+                usize::from(m).clamp(536, self.config.tcp_mss)
+            });
+            let negotiated_mss = u16::try_from(negotiated_mss_usize).unwrap_or(1440);
+            let peer_wscale = seg.wscale.unwrap_or(0).min(14);
+            let syn_opts = build_syn_ack_options(
+                negotiated_mss,
+                seg.wscale.map(|_| SERVER_WSCALE_SHIFT),
+            );
             let initial_win = u32::from(seg.window).clamp(16_384, 65_535);
             let peer_window = Arc::new(AtomicU32::new(initial_win));
             let peer_rst = Arc::new(AtomicBool::new(false));
             let advertised_zero_window = Arc::new(AtomicBool::new(false));
             let write_waker = Arc::new(StdMutex::new(None));
 
-            let syn_ack = build_tcp_packet(
+            let syn_ack = build_tcp_packet_with_options(
                 key.dst,
                 key.src,
                 initial_server_seq,
                 client_ack_num,
                 tcp_flags::SYN | tcp_flags::ACK,
                 65_535,
+                &syn_opts,
                 &[],
             )?;
             let _ = self.egress_tx.try_send(syn_ack.freeze());
@@ -544,6 +566,8 @@ impl TunNetStack {
                     client_ack: Arc::clone(&client_ack),
                     peer_ack: Arc::clone(&peer_ack),
                     peer_window: Arc::clone(&peer_window),
+                    peer_wscale,
+                    negotiated_mss,
                     peer_rst: Arc::clone(&peer_rst),
                     advertised_zero_window: Arc::clone(&advertised_zero_window),
                     write_waker: Arc::clone(&write_waker),
@@ -570,7 +594,7 @@ impl TunNetStack {
                 advertised_zero_window,
                 write_waker,
                 unacked,
-                tcp_mss: self.config.tcp_mss,
+                tcp_mss: negotiated_mss_usize,
                 flows: Arc::clone(&self.tcp_flows),
                 fin_sent: false,
             };
@@ -585,10 +609,10 @@ impl TunNetStack {
                 let mut retransmit_pkt: Option<Bytes> = None;
                 let mut should_wake = false;
                 if seq_le(entry.last_peer_ack, seg.ack) {
-                    let old_win = entry
-                        .peer_window
-                        .swap(u32::from(seg.window), Ordering::AcqRel);
-                    if u32::from(seg.window) > old_win {
+                    let scaled_win =
+                        (u32::from(seg.window) << entry.peer_wscale).min(MAX_TCP_WINDOW);
+                    let old_win = entry.peer_window.swap(scaled_win, Ordering::AcqRel);
+                    if scaled_win > old_win {
                         should_wake = true;
                     }
                 }

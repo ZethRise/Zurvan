@@ -824,6 +824,35 @@ mod windows_route {
             }
         }
 
+        if cfg.strict_route {
+            let _ = std::process::Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=ZurvanStrictDnsBlock",
+                    "dir=out",
+                    "action=block",
+                    "protocol=UDP",
+                    "remoteport=53",
+                ])
+                .output();
+            let _ = std::process::Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=ZurvanStrictDnsBlockTcp",
+                    "dir=out",
+                    "action=block",
+                    "protocol=TCP",
+                    "remoteport=53",
+                ])
+                .output();
+        }
+
         Ok(WindowsRouteState {
             interface_name: cfg.interface.clone(),
             interface_guid,
@@ -832,6 +861,24 @@ mod windows_route {
     }
 
     pub(super) fn rollback_windows_routes(state: WindowsRouteState) {
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=ZurvanStrictDnsBlock",
+            ])
+            .output();
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=ZurvanStrictDnsBlockTcp",
+            ])
+            .output();
         for row in state.installed_routes.into_iter().rev() {
             #[allow(unsafe_code)]
             unsafe {

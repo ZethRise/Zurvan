@@ -18,7 +18,7 @@ use zurvan_tls::{
 };
 use zurvan_transport::{
     AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
-    TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, httpupgrade_connect,
+    TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode, httpupgrade_connect,
 };
 
 use crate::vless::codec::{
@@ -275,10 +275,11 @@ impl VlessOutbound {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
             }
-            VlessTransport::Xhttp { path, host, .. } => {
+            VlessTransport::Xhttp { path, host, mode } => {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 let pad = AdaptivePaddingProfile::default();
-                Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
+                let xmode = XhttpMode::parse(mode.as_deref());
+                XhttpH2Stream::connect_mode(secured, h, path, xmode, &pad, None).await?
             }
         };
 

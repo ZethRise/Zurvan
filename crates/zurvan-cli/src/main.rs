@@ -455,6 +455,8 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 OutboundConfig {
                     tag: "direct".to_owned(),
                     detour: None,
+                    sockopt: None,
+                    finalmask: None,
                     settings: OutboundSettings::Direct {
                         bind_interface: None,
                         routing_mark: None,
@@ -488,6 +490,8 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             outbounds: vec![OutboundConfig {
                 tag: "direct".to_owned(),
                 detour: None,
+                sockopt: None,
+                finalmask: None,
                 settings: OutboundSettings::Direct {
                     bind_interface: None,
                     routing_mark: None,

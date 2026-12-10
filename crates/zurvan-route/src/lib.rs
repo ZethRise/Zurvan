@@ -2,6 +2,7 @@ pub mod domain_trie;
 pub mod process;
 pub mod router;
 pub mod sniff;
+pub mod srs;
 pub mod zrs;
 
 pub use domain_trie::DomainTrie;
@@ -14,6 +15,10 @@ pub use router::{
 };
 pub use sniff::{
     PeekedStream, SniffConfig, SniffProtocol, SniffResult, sniff_stream, sniff_tcp, sniff_udp,
+};
+pub use srs::{
+    SRS_MAGIC, SRS_VERSION_1, SRS_VERSION_2, SRS_VERSION_3, SrsDecoded, compile_srs_bytes_to_zrs,
+    decode_srs, encode_srs, is_srs_bytes,
 };
 pub use zrs::{
     CompileSummary, MmapRuleSet, RuleSetCompiler, RuleSetData, ZRS_MAGIC, ZRS_VERSION,

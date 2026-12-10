@@ -12,6 +12,7 @@ pub mod shadowtls;
 pub mod ss2022;
 pub mod ss_outbound;
 pub mod ssh;
+pub mod tailscale;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
@@ -65,6 +66,12 @@ pub use ss2022::{
 pub use ssh::{
     SSH_MSG_CHANNEL_OPEN, SshChannelStream, SshOutbound, SshOutboundConfig,
     decode_ssh_direct_tcpip_open, encode_ssh_direct_tcpip_open, verify_host_key,
+};
+pub use tailscale::{
+    DEFAULT_CONTROL_URL, DerpFrame, DerpMap, DerpNode, DerpRegion, DiscoEndpointTable,
+    DiscoMessage, MagicDnsConfig, MapRequest, NetMap, RegisterRequest, TailscaleControlConfig,
+    TailscaleInbound, TailscaleInboundConfig, TailscaleNodeState, TailscaleOutbound,
+    TailscaleOutboundConfig, TailscalePeer,
 };
 pub use trojan::{
     TrojanAcceptOutcome, TrojanCommand, TrojanInbound, TrojanOutbound, TrojanOutboundConfig,

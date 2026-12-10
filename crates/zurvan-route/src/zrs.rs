@@ -456,10 +456,23 @@ impl std::fmt::Debug for MmapRuleSet {
 
 impl MmapRuleSet {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let path_ref = path.as_ref();
+        let file = File::open(path_ref)?;
 
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
+
+        if crate::srs::is_srs_bytes(&mmap) {
+            let decoded = crate::srs::decode_srs(&mmap)?;
+            let cache_path = path_ref.with_extension("zrs");
+            compile_to_zrs_file(&decoded.data, &cache_path)?;
+            let cache_file = File::open(&cache_path)?;
+            #[allow(unsafe_code)]
+            let cache_mmap = unsafe { Mmap::map(&cache_file)? };
+            let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&cache_mmap[HEADER_LEN..])
+                .map_err(|err| ZurvanError::Protocol(format!(".zrs bytecheck failed: {err}")))?;
+            return Ok(Self { mmap: cache_mmap });
+        }
 
         if mmap.len() < HEADER_LEN {
             return Err(ZurvanError::Protocol(

@@ -2,8 +2,11 @@ use serde_json::Value;
 
 use crate::error::{ConfigError, ValidationIssue};
 use crate::schema::{
-    BlockMode, Config, InboundConfig, InboundSettings, OutboundConfig, OutboundSettings,
-    RealityClientConfig, RouteConfig, RouteRuleConfig, TlsClientConfig, TransportConfig,
+    BlockMode, Config, FinalmaskTcpStepConfig, FinalmaskUdpNoiseConfig, HappyEyeballsSettings,
+    InboundConfig, InboundSettings, NoResponseFallbackConfig, OutboundConfig,
+    OutboundFinalmaskConfig, OutboundSettings, OutboundSockoptConfig, RealityClientConfig,
+    RouteConfig, RouteRuleConfig, RuleAction, RuleSetConfig, TlsClientConfig, TransportConfig,
+    XhttpDownloadSettings, XmuxSettings,
 };
 use crate::secret::SecretString;
 
@@ -232,6 +235,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
             cfg.outbounds.push(OutboundConfig {
                 tag: name.to_owned(),
                 detour: None,
+                sockopt: None,
+                finalmask: None,
                 settings,
             });
         }
@@ -241,6 +246,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
         cfg.outbounds.push(OutboundConfig {
             tag: "DIRECT".to_owned(),
             detour: None,
+            sockopt: None,
+            finalmask: None,
             settings: OutboundSettings::Direct {
                 domain_strategy: None,
                 bind_interface: None,
@@ -252,6 +259,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
         cfg.outbounds.push(OutboundConfig {
             tag: "REJECT".to_owned(),
             detour: None,
+            sockopt: None,
+            finalmask: None,
             settings: OutboundSettings::Block {
                 mode: BlockMode::Silent,
             },
@@ -297,6 +306,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
             cfg.outbounds.push(OutboundConfig {
                 tag: name.to_owned(),
                 detour: None,
+                sockopt: None,
+                finalmask: None,
                 settings,
             });
         }
@@ -407,6 +418,38 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 "http" => InboundSettings::Http { users: Vec::new() },
                 "tproxy" => InboundSettings::Tproxy { network: None },
                 "redirect" => InboundSettings::Redirect,
+                "tailscale" => InboundSettings::Tailscale {
+                    control_url: item
+                        .get("control_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    auth_key: item
+                        .get("auth_key")
+                        .and_then(Value::as_str)
+                        .map(SecretString::new),
+                    hostname: item
+                        .get("hostname")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    state_dir: item
+                        .get("state_directory")
+                        .or_else(|| item.get("state_dir"))
+                        .and_then(Value::as_str)
+                        .map(std::path::PathBuf::from),
+                    ephemeral: item
+                        .get("ephemeral")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    advertise_exit_node: item
+                        .get("advertise_exit_node")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    advertise_routes: str_vec_field(item, "advertise_routes"),
+                    accept_routes: item
+                        .get("accept_routes")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                },
                 "tun" => InboundSettings::Tun {
                     interface_name: item
                         .get("interface_name")
@@ -527,12 +570,100 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
             cfg.outbounds.push(OutboundConfig {
                 tag,
                 detour,
+                sockopt: None,
+                finalmask: None,
                 settings,
             });
         }
     }
 
+    if let Some(endpoints) = root.get("endpoints").and_then(Value::as_array) {
+        for (idx, item) in endpoints.iter().enumerate() {
+            if item.get("type").and_then(Value::as_str) != Some("tailscale") {
+                continue;
+            }
+            let tag = item
+                .get("tag")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("ts-ep-{idx}"), str::to_owned);
+            let detour = item
+                .get("detour")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            cfg.outbounds.push(OutboundConfig {
+                tag,
+                detour,
+                sockopt: None,
+                finalmask: None,
+                settings: OutboundSettings::Tailscale {
+                    control_url: item
+                        .get("control_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    auth_key: item
+                        .get("auth_key")
+                        .and_then(Value::as_str)
+                        .map(SecretString::new),
+                    hostname: item
+                        .get("hostname")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    state_dir: item
+                        .get("state_directory")
+                        .or_else(|| item.get("state_dir"))
+                        .and_then(Value::as_str)
+                        .map(std::path::PathBuf::from),
+                    ephemeral: item
+                        .get("ephemeral")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    exit_node: item
+                        .get("exit_node")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    exit_node_allow_lan_access: item
+                        .get("exit_node_allow_lan_access")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    accept_routes: item
+                        .get("accept_routes")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    udp_timeout_secs: item
+                        .get("udp_timeout")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                },
+            });
+        }
+    }
+
     if let Some(route) = root.get("route") {
+        let mut rule_sets = Vec::new();
+        if let Some(rs_arr) = route.get("rule_set").and_then(Value::as_array) {
+            for rs in rs_arr {
+                let Some(tag) = rs.get("tag").and_then(Value::as_str) else {
+                    continue;
+                };
+                let path = rs
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(std::path::PathBuf::from);
+                let url = rs.get("url").and_then(Value::as_str).map(str::to_owned);
+                let update_interval_secs = rs
+                    .get("update_interval")
+                    .and_then(|v| {
+                        v.as_u64().or_else(|| {
+                            v.as_str().and_then(parse_duration_secs)
+                        })
+                    });
+                rule_sets.push(RuleSetConfig {
+                    tag: tag.to_owned(),
+                    path,
+                    url,
+                    update_interval_secs,
+                });
+            }
+        }
         cfg.route = RouteConfig {
             final_outbound: route
                 .get("final")
@@ -543,6 +674,7 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             rules: parse_sb_rules(route.get("rules")),
+            rule_sets,
             ..RouteConfig::default()
         };
     }
@@ -671,12 +803,24 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
                     continue;
                 }
             };
+            let stream = item.get("streamSettings");
+            let sockopt = parse_xray_sockopt(stream.and_then(|s| s.get("sockopt")));
+            let finalmask = parse_xray_finalmask(stream.and_then(|s| s.get("finalmask")));
+            let detour = item
+                .pointer("/proxySettings/tag")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    stream
+                        .and_then(|s| s.pointer("/sockopt/dialerProxy"))
+                        .and_then(Value::as_str)
+                })
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             cfg.outbounds.push(OutboundConfig {
                 tag,
-                detour: item
-                    .pointer("/proxySettings/tag")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                detour,
+                sockopt,
+                finalmask,
                 settings,
             });
         }
@@ -834,6 +978,11 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
             let x = s
                 .get("xhttpSettings")
                 .or_else(|| s.get("splithttpSettings"));
+            let extra = x.and_then(|v| v.get("extra"));
+            let (sc_max, xmux, dl_from_extra) = parse_xhttp_extra_value(extra);
+            let dl_top = x
+                .and_then(|v| v.get("downloadSettings"))
+                .and_then(parse_xhttp_download_settings);
             Some(TransportConfig::Xhttp {
                 path: x
                     .and_then(|v| v.get("path"))
@@ -847,6 +996,12 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
                     .and_then(|v| v.get("mode"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                sc_max_each_post_bytes: sc_max.or_else(|| {
+                    x.and_then(|v| v.get("scMaxEachPostBytes"))
+                        .and_then(parse_range_or_usize)
+                }),
+                xmux,
+                download_settings: dl_top.or(dl_from_extra).map(Box::new),
             })
         }
         Some("ws") => {
@@ -908,14 +1063,62 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
     }
 }
 
+fn parse_duration_secs(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if let Some(d) = trimmed.strip_suffix('d') {
+        return d.parse::<u64>().ok().map(|v| v.saturating_mul(86_400));
+    }
+    if let Some(h) = trimmed.strip_suffix('h') {
+        return h.parse::<u64>().ok().map(|v| v.saturating_mul(3_600));
+    }
+    if let Some(m) = trimmed.strip_suffix('m') {
+        return m.parse::<u64>().ok().map(|v| v.saturating_mul(60));
+    }
+    if let Some(sec) = trimmed.strip_suffix('s') {
+        return sec.parse::<u64>().ok();
+    }
+    trimmed.parse::<u64>().ok()
+}
+
 fn parse_sb_rules(rules: Option<&Value>) -> Vec<RouteRuleConfig> {
     let Some(arr) = rules.and_then(Value::as_array) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for r in arr {
-        let Some(outbound) = r.get("outbound").and_then(Value::as_str) else {
-            continue;
+        let action_str = r.get("action").and_then(Value::as_str).unwrap_or("route");
+        let (action, outbound) = match action_str {
+            "reject" => {
+                let method = r.get("method").and_then(Value::as_str).unwrap_or("default");
+                let act = if method == "drop" {
+                    RuleAction::RejectDrop
+                } else {
+                    RuleAction::Reject
+                };
+                (act, "block".to_owned())
+            }
+            "sniff" => (RuleAction::Sniff, String::new()),
+            "resolve" => (RuleAction::Resolve, String::new()),
+            "hijack-dns" => (RuleAction::Route, "dns-out".to_owned()),
+            _ => {
+                let Some(ob) = r.get("outbound").and_then(Value::as_str) else {
+                    continue;
+                };
+                (RuleAction::Route, ob.to_owned())
+            }
+        };
+        let ports: Vec<u16> = match r.get("port") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|p| u16::try_from(p).ok())
+                .collect(),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
         };
         out.push(RouteRuleConfig {
             inbound: str_vec_field(r, "inbound"),
@@ -928,8 +1131,11 @@ fn parse_sb_rules(rules: Option<&Value>) -> Vec<RouteRuleConfig> {
                 .into_iter()
                 .filter_map(|s| s.parse().ok())
                 .collect(),
+            port: ports,
+            process_name: str_vec_field(r, "process_name"),
             rule_set: str_vec_field(r, "rule_set"),
-            outbound: outbound.to_owned(),
+            action,
+            outbound,
             ..RouteRuleConfig::default()
         });
     }
@@ -960,4 +1166,264 @@ fn str_vec_field(v: &Value, key: &str) -> Vec<String> {
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
     }
+}
+
+fn parse_range_or_usize(v: &Value) -> Option<usize> {
+    if let Some(n) = v.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        let first = s.split('-').next().unwrap_or(s).trim();
+        return first.parse::<usize>().ok();
+    }
+    if let Some(obj) = v.as_object() {
+        return obj
+            .get("to")
+            .or_else(|| obj.get("from"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+    }
+    None
+}
+
+fn parse_range_or_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        let first = s.split('-').next().unwrap_or(s).trim();
+        return first.parse::<u64>().ok();
+    }
+    if let Some(obj) = v.as_object() {
+        return obj
+            .get("to")
+            .or_else(|| obj.get("from"))
+            .and_then(Value::as_u64);
+    }
+    None
+}
+
+pub(crate) fn parse_xhttp_download_settings(v: &Value) -> Option<XhttpDownloadSettings> {
+    let obj = v.as_object()?;
+    let x = obj
+        .get("xhttpSettings")
+        .or_else(|| obj.get("splithttpSettings"));
+    let tls = parse_xray_tls(Some(v));
+    let server = obj
+        .get("address")
+        .or_else(|| obj.get("server"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let server_port = obj
+        .get("port")
+        .or_else(|| obj.get("server_port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok());
+    let host = x
+        .and_then(|s| s.get("host"))
+        .or_else(|| obj.get("host"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let path = x
+        .and_then(|s| s.get("path"))
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mode = x
+        .and_then(|s| s.get("mode"))
+        .or_else(|| obj.get("mode"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if server.is_none() && host.is_none() && path.is_none() && tls.is_none() {
+        return None;
+    }
+    Some(XhttpDownloadSettings {
+        server,
+        server_port,
+        host,
+        path,
+        mode,
+        tls,
+    })
+}
+
+pub(crate) fn parse_xhttp_extra_value(
+    extra: Option<&Value>,
+) -> (
+    Option<usize>,
+    Option<XmuxSettings>,
+    Option<XhttpDownloadSettings>,
+) {
+    let Some(obj) = extra.and_then(Value::as_object) else {
+        return (None, None, None);
+    };
+    let sc_max = obj
+        .get("scMaxEachPostBytes")
+        .and_then(parse_range_or_usize);
+    let xmux = obj.get("xmux").and_then(Value::as_object).map(|x| {
+        XmuxSettings {
+            max_concurrency: x.get("maxConcurrency").and_then(parse_range_or_usize),
+            max_connections: x.get("maxConnections").and_then(parse_range_or_usize),
+            c_max_reuse_times: x.get("cMaxReuseTimes").and_then(parse_range_or_usize),
+            h_max_request_times: x.get("hMaxRequestTimes").and_then(parse_range_or_usize),
+            h_max_reusable_secs: x.get("hMaxReusableSecs").and_then(parse_range_or_u64),
+        }
+    });
+    let download = obj
+        .get("downloadSettings")
+        .and_then(parse_xhttp_download_settings);
+    (sc_max, xmux, download)
+}
+
+fn parse_xray_sockopt(sockopt: Option<&Value>) -> Option<OutboundSockoptConfig> {
+    let obj = sockopt?.as_object()?;
+    let dial_mode = obj
+        .get("dialMode")
+        .and_then(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s.to_owned())
+            } else {
+                v.as_object()
+                    .and_then(|m| m.get("mode").or_else(|| m.get("type")))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+        });
+    let tcp_user_timeout_ms = obj
+        .get("tcpUserTimeout")
+        .and_then(Value::as_u64);
+    let tcp_handshake_timeout_ms = obj
+        .get("tcpHandshakeTimeout")
+        .and_then(Value::as_u64);
+    let happy_eyeballs = obj
+        .get("happyEyeballs")
+        .and_then(Value::as_object)
+        .map(|h| HappyEyeballsSettings {
+            try_delay_ms: h.get("tryDelayMs").and_then(Value::as_u64),
+            prioritize_ipv6: h.get("prioritizeIPv6").and_then(Value::as_bool),
+            interleave: h
+                .get("interleave")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok()),
+            assurance_first_interleave: h
+                .get("assuranceFirstInterleave")
+                .and_then(Value::as_bool),
+            success_definition: h
+                .get("successDefinition")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    let no_response_fallback = obj
+        .get("fallback")
+        .and_then(|f| f.get("noResponseFallbackDialerProxy"))
+        .or_else(|| obj.get("noResponseFallbackDialerProxy"))
+        .and_then(|v| {
+            if let Some(tag) = v.as_str() {
+                return Some(NoResponseFallbackConfig {
+                    dialer_proxy: tag.to_owned(),
+                    wait_ms: 2500,
+                    max_buffer_size: 64 * 1024,
+                    pass_primary_conn_address: false,
+                });
+            }
+            let fo = v.as_object()?;
+            let tag = fo
+                .get("dialerProxy")
+                .or_else(|| fo.get("tag"))
+                .and_then(Value::as_str)?;
+            Some(NoResponseFallbackConfig {
+                dialer_proxy: tag.to_owned(),
+                wait_ms: fo.get("waitMs").and_then(Value::as_u64).unwrap_or(2500),
+                max_buffer_size: fo
+                    .get("maxBufferSize")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(64 * 1024),
+                pass_primary_conn_address: fo
+                    .get("passPrimaryConnAddress")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        });
+
+    if dial_mode.is_none()
+        && tcp_user_timeout_ms.is_none()
+        && tcp_handshake_timeout_ms.is_none()
+        && happy_eyeballs.is_none()
+        && no_response_fallback.is_none()
+    {
+        return None;
+    }
+
+    Some(OutboundSockoptConfig {
+        dial_mode,
+        tcp_user_timeout_ms,
+        tcp_handshake_timeout_ms,
+        happy_eyeballs,
+        no_response_fallback,
+    })
+}
+
+fn parse_xray_finalmask(finalmask: Option<&Value>) -> Option<OutboundFinalmaskConfig> {
+    let obj = finalmask?.as_object()?;
+    let mut tcp = Vec::new();
+    if let Some(arr) = obj.get("tcp").and_then(Value::as_array) {
+        for item in arr {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let settings = item.get("settings").unwrap_or(item);
+            match kind {
+                "merge" => tcp.push(FinalmaskTcpStepConfig::Merge {
+                    min_len: settings.get("minLen").and_then(parse_range_or_usize),
+                    max_len: settings.get("maxLen").and_then(parse_range_or_usize),
+                    wait_ms: settings.get("waitMs").and_then(parse_range_or_u64),
+                }),
+                "fragment" => tcp.push(FinalmaskTcpStepConfig::Fragment {
+                    packets: settings
+                        .get("packets")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    lengths: settings
+                        .get("lengths")
+                        .or_else(|| settings.get("length"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    delays: settings
+                        .get("delays")
+                        .or_else(|| settings.get("interval"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    max_split: settings.get("maxSplit").and_then(parse_range_or_usize),
+                }),
+                "borrow" => tcp.push(FinalmaskTcpStepConfig::Borrow {
+                    data: settings
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }),
+                _ => {}
+            }
+        }
+    }
+    let mut udp = Vec::new();
+    if let Some(arr) = obj.get("udp").and_then(Value::as_array) {
+        for item in arr {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "noise" {
+                let settings = item.get("settings").unwrap_or(item);
+                udp.push(FinalmaskUdpNoiseConfig {
+                    count: settings.get("count").and_then(parse_range_or_usize),
+                    min_len: settings.get("minLen").and_then(parse_range_or_usize),
+                    max_len: settings.get("maxLen").and_then(parse_range_or_usize),
+                    secret: settings
+                        .get("secret")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+        }
+    }
+    if tcp.is_empty() && udp.is_empty() {
+        return None;
+    }
+    Some(OutboundFinalmaskConfig { tcp, udp })
 }

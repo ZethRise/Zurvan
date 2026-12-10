@@ -23,8 +23,8 @@ pub use linux::LinuxTunDevice;
 pub use macos::{MacOsTunDevice, is_root};
 pub use packet::{
     IcmpPacketView, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ParsedPacket, TcpPacketView,
-    UdpPacketView, build_icmp_echo_reply, build_tcp_packet, build_udp_packet, parse_ip_packet,
-    tcp_flags,
+    UdpPacketView, build_icmp_echo_reply, build_syn_ack_options, build_tcp_packet,
+    build_tcp_packet_with_options, build_udp_packet, parse_ip_packet, tcp_flags,
 };
 pub use route::{RollbackExecutor, RouteAction, RouteGuard, TunRouteConfig, build_route_plan};
 pub use stack::{
@@ -220,5 +220,56 @@ mod tests {
         };
         assert_eq!(retx_view.seq, tx_view.seq);
         assert_eq!(retx_view.payload, b"HELLO");
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_wscale_negotiation_lifts_window_beyond_64k() {
+        let (stack, mut ch) = TunNetStack::new(TunStackConfig::default());
+        let cli = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 44444);
+        let srv = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+
+        let syn_opts = build_syn_ack_options(1400, Some(7));
+        let syn = build_tcp_packet_with_options(
+            cli,
+            srv,
+            5000,
+            0,
+            tcp_flags::SYN,
+            65535,
+            &syn_opts,
+            &[],
+        )
+        .unwrap();
+        stack.ingest_packet(&syn).unwrap();
+
+        let syn_ack = ch.egress_packets.recv().await.unwrap();
+        let ParsedPacket::Tcp(sa) = parse_ip_packet(&syn_ack).unwrap() else {
+            panic!("expected SYN|ACK");
+        };
+        assert_eq!(sa.mss, Some(1400));
+        assert!(sa.wscale.is_some());
+
+        let ack = build_tcp_packet(cli, srv, 5001, sa.seq.wrapping_add(1), tcp_flags::ACK, 2048, &[])
+            .unwrap();
+        stack.ingest_packet(&ack).unwrap();
+
+        let mut stream = ch.tcp_accept.recv().await.unwrap();
+        let big = vec![0xAB_u8; 160 * 1024];
+        let writer = tokio::spawn(async move {
+            stream.write_all(&big).await.unwrap();
+        });
+
+        let mut total = 0_usize;
+        while total < 160 * 1024 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), ch.egress_packets.recv())
+                .await
+                .expect("wscale should allow >64KiB in flight without ACK")
+                .unwrap();
+            if let ParsedPacket::Tcp(seg) = parse_ip_packet(&pkt).unwrap() {
+                total += seg.payload.len();
+            }
+        }
+        writer.await.unwrap();
+        assert_eq!(total, 160 * 1024);
     }
 }

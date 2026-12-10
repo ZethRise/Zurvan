@@ -335,7 +335,7 @@ impl TrojanOutbound {
         use crate::vless::{VlessSecurity, VlessTransport};
         use zurvan_transport::{
             AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig,
-            TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream,
+            TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode,
             default_tcp_fragment, httpupgrade_connect,
         };
 
@@ -404,10 +404,11 @@ impl TrojanOutbound {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
             }
-            VlessTransport::Xhttp { path, host, .. } => {
+            VlessTransport::Xhttp { path, host, mode } => {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 let pad = AdaptivePaddingProfile::default();
-                Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
+                let xmode = XhttpMode::parse(mode.as_deref());
+                XhttpH2Stream::connect_mode(secured, h, path, xmode, &pad, None).await?
             }
         };
 
@@ -428,7 +429,7 @@ impl TrojanOutbound {
         use crate::vless::{VlessSecurity, VlessTransport};
         use zurvan_transport::{
             AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
-            TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, httpupgrade_connect,
+            TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode, httpupgrade_connect,
         };
 
         let base_io = crate::dial_tcp_or_detour(
@@ -490,10 +491,11 @@ impl TrojanOutbound {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
             }
-            VlessTransport::Xhttp { path, host, .. } => {
+            VlessTransport::Xhttp { path, host, mode } => {
                 let h = host.as_deref().unwrap_or(&self.config.server);
                 let pad = AdaptivePaddingProfile::default();
-                Box::new(XhttpH2Stream::connect(secured, h, path, &pad).await?)
+                let xmode = XhttpMode::parse(mode.as_deref());
+                XhttpH2Stream::connect_mode(secured, h, path, xmode, &pad, None).await?
             }
         };
 

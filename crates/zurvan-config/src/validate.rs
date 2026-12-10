@@ -176,7 +176,8 @@ fn validate_inbound_settings(
         | InboundSettings::Http { .. }
         | InboundSettings::Mixed { .. }
         | InboundSettings::Tproxy { .. }
-        | InboundSettings::Redirect => {}
+        | InboundSettings::Redirect
+        | InboundSettings::Tailscale { .. } => {}
         InboundSettings::Vmess { users, tls, .. } => {
             validate_non_empty_users(prefix, "VMess", users.len(), issues);
             for (idx, u) in users.iter().enumerate() {
@@ -629,7 +630,8 @@ fn validate_outbound_settings(
         | OutboundSettings::Selector { .. }
         | OutboundSettings::UrlTest { .. }
         | OutboundSettings::Fallback { .. }
-        | OutboundSettings::LoadBalance { .. } => {}
+        | OutboundSettings::LoadBalance { .. }
+        | OutboundSettings::Tailscale { .. } => {}
     }
 }
 

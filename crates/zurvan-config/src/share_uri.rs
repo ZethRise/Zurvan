@@ -165,11 +165,21 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
 
     let build_transport = || -> Option<TransportConfig> {
         match params.get("type").map(String::as_str) {
-            Some("xhttp" | "splithttp") => Some(TransportConfig::Xhttp {
-                path: params.get("path").cloned(),
-                host: params.get("host").cloned(),
-                mode: params.get("mode").cloned(),
-            }),
+            Some("xhttp" | "splithttp") => {
+                let extra_val = params
+                    .get("extra")
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                let (sc_max, xmux, dl) =
+                    crate::compat::parse_xhttp_extra_value(extra_val.as_ref());
+                Some(TransportConfig::Xhttp {
+                    path: params.get("path").cloned(),
+                    host: params.get("host").cloned(),
+                    mode: params.get("mode").cloned(),
+                    sc_max_each_post_bytes: sc_max,
+                    xmux,
+                    download_settings: dl.map(Box::new),
+                })
+            }
             Some("ws") => Some(TransportConfig::Ws {
                 path: params.get("path").cloned(),
                 host: params.get("host").cloned(),
@@ -418,6 +428,8 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     Ok(OutboundConfig {
         tag,
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings,
     })
 }
@@ -522,6 +534,9 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
             path,
             host,
             mode: None,
+            sc_max_each_post_bytes: None,
+            xmux: None,
+            download_settings: None,
         }),
         "http" => Some(TransportConfig::TcpHttp { path, host }),
         "tcp" | "raw" if header_type.eq_ignore_ascii_case("http") => {
@@ -533,6 +548,8 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
     Ok(OutboundConfig {
         tag,
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::Vmess {
             server,
             server_port,
@@ -911,6 +928,8 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
     let tunnel_outbound = OutboundConfig {
         tag: tunnel_tag.clone(),
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::DnsTunnel {
             protocol,
             domain,
@@ -959,6 +978,8 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
                 out.push(OutboundConfig {
                     tag,
                     detour: Some(tunnel_tag),
+                    sockopt: None,
+                    finalmask: None,
                     settings: OutboundSettings::Shadowsocks {
                         server: "127.0.0.1".to_owned(),
                         server_port: port,
@@ -979,6 +1000,8 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
                 out.push(OutboundConfig {
                     tag,
                     detour: Some(tunnel_tag),
+                    sockopt: None,
+                    finalmask: None,
                     settings: OutboundSettings::Ssh {
                         server: "127.0.0.1".to_owned(),
                         server_port: port,

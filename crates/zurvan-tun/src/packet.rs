@@ -45,6 +45,8 @@ pub struct TcpPacketView<'a> {
     pub ack: u32,
     pub flags: u8,
     pub window: u16,
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
     pub payload: &'a [u8],
 }
 
@@ -123,6 +125,7 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
             }
             let flags = l4[13];
             let window = u16::from_be_bytes([l4[14], l4[15]]);
+            let (mss, wscale) = parse_tcp_options(&l4[20..data_offset]);
             Ok(ParsedPacket::Tcp(TcpPacketView {
                 src: SocketAddr::new(src_ip, src_port),
                 dst: SocketAddr::new(dst_ip, dst_port),
@@ -130,6 +133,8 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
                 ack,
                 flags,
                 window,
+                mss,
+                wscale,
                 payload: &l4[data_offset..],
             }))
         }
@@ -173,6 +178,47 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
     }
 }
 
+fn parse_tcp_options(opts: &[u8]) -> (Option<u16>, Option<u8>) {
+    let mut mss = None;
+    let mut wscale = None;
+    let mut i = 0_usize;
+    while i < opts.len() {
+        match opts[i] {
+            0 => break,
+            1 => i += 1,
+            2 if i + 4 <= opts.len() && opts[i + 1] == 4 => {
+                mss = Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
+                i += 4;
+            }
+            3 if i + 3 <= opts.len() && opts[i + 1] == 3 => {
+                wscale = Some(opts[i + 2].min(14));
+                i += 3;
+            }
+            _ => {
+                if i + 1 >= opts.len() {
+                    break;
+                }
+                let len = usize::from(opts[i + 1]);
+                if len < 2 {
+                    break;
+                }
+                i += len;
+            }
+        }
+    }
+    (mss, wscale)
+}
+
+pub fn build_syn_ack_options(mss: u16, wscale: Option<u8>) -> Vec<u8> {
+    let mut opts = Vec::with_capacity(8);
+    let [hi, lo] = mss.to_be_bytes();
+    opts.extend_from_slice(&[2, 4, hi, lo]);
+    if let Some(shift) = wscale {
+        opts.extend_from_slice(&[1, 3, 3, shift.min(14)]);
+    }
+    opts
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_tcp_packet(
     src: SocketAddr,
@@ -183,17 +229,39 @@ pub fn build_tcp_packet(
     window: u16,
     payload: &[u8],
 ) -> Result<BytesMut> {
-    let tcp_len = 20 + payload.len();
+    build_tcp_packet_with_options(src, dst, seq, ack, flags, window, &[], payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_packet_with_options(
+    src: SocketAddr,
+    dst: SocketAddr,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    options: &[u8],
+    payload: &[u8],
+) -> Result<BytesMut> {
+    let padded_opts = (options.len() + 3) & !3;
+    let header_len = 20 + padded_opts;
+    let data_offset = u8::try_from(header_len / 4)
+        .map_err(|_| ZurvanError::Protocol("TCP options too large".into()))?;
+    let tcp_len = header_len + payload.len();
     let mut tcp = BytesMut::with_capacity(tcp_len);
     tcp.put_u16(src.port());
     tcp.put_u16(dst.port());
     tcp.put_u32(seq);
     tcp.put_u32(ack);
-    tcp.put_u8(5 << 4);
+    tcp.put_u8(data_offset << 4);
     tcp.put_u8(flags);
     tcp.put_u16(window);
     tcp.put_u16(0);
     tcp.put_u16(0);
+    tcp.put_slice(options);
+    for _ in options.len()..padded_opts {
+        tcp.put_u8(0);
+    }
     tcp.put_slice(payload);
 
     let csum = transport_checksum(src.ip(), dst.ip(), PROTO_TCP, &tcp)?;

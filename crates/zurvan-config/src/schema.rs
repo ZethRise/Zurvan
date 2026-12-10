@@ -299,6 +299,24 @@ pub enum InboundSettings {
         target_host: String,
         target_port: u16,
     },
+    Tailscale {
+        #[serde(default)]
+        control_url: Option<String>,
+        #[serde(default)]
+        auth_key: Option<SecretString>,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        state_dir: Option<PathBuf>,
+        #[serde(default)]
+        ephemeral: bool,
+        #[serde(default)]
+        advertise_exit_node: bool,
+        #[serde(default)]
+        advertise_routes: Vec<String>,
+        #[serde(default)]
+        accept_routes: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,12 +384,117 @@ pub struct AnyTlsUser {
     pub password: SecretString,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HappyEyeballsSettings {
+    #[serde(default)]
+    pub try_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub prioritize_ipv6: Option<bool>,
+    #[serde(default)]
+    pub interleave: Option<usize>,
+    #[serde(default)]
+    pub assurance_first_interleave: Option<bool>,
+    #[serde(default)]
+    pub success_definition: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NoResponseFallbackConfig {
+    pub dialer_proxy: String,
+    #[serde(default = "default_fallback_wait_ms")]
+    pub wait_ms: u64,
+    #[serde(default = "default_fallback_max_buffer")]
+    pub max_buffer_size: usize,
+    #[serde(default)]
+    pub pass_primary_conn_address: bool,
+}
+
+const fn default_fallback_wait_ms() -> u64 {
+    2500
+}
+
+const fn default_fallback_max_buffer() -> usize {
+    64 * 1024
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundSockoptConfig {
+    #[serde(default)]
+    pub dial_mode: Option<String>,
+    #[serde(default)]
+    pub tcp_user_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub tcp_handshake_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub happy_eyeballs: Option<HappyEyeballsSettings>,
+    #[serde(default)]
+    pub no_response_fallback: Option<NoResponseFallbackConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FinalmaskTcpStepConfig {
+    Merge {
+        #[serde(default)]
+        min_len: Option<usize>,
+        #[serde(default)]
+        max_len: Option<usize>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+    },
+    Fragment {
+        #[serde(default)]
+        packets: Option<String>,
+        #[serde(default)]
+        lengths: Option<String>,
+        #[serde(default)]
+        delays: Option<String>,
+        #[serde(default)]
+        max_split: Option<usize>,
+    },
+    Borrow {
+        #[serde(default)]
+        data: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalmaskUdpNoiseConfig {
+    #[serde(default)]
+    pub count: Option<usize>,
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    #[serde(default)]
+    pub max_len: Option<usize>,
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundFinalmaskConfig {
+    #[serde(default)]
+    pub tcp: Vec<FinalmaskTcpStepConfig>,
+    #[serde(default)]
+    pub udp: Vec<FinalmaskUdpNoiseConfig>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundConfig {
     pub tag: String,
 
     #[serde(default)]
     pub detour: Option<String>,
+
+    #[serde(default)]
+    pub sockopt: Option<OutboundSockoptConfig>,
+
+    #[serde(default)]
+    pub finalmask: Option<OutboundFinalmaskConfig>,
 
     #[serde(flatten)]
     pub settings: OutboundSettings,
@@ -532,6 +655,26 @@ pub enum OutboundSettings {
         #[serde(default)]
         mtu: Option<u16>,
     },
+    Tailscale {
+        #[serde(default)]
+        control_url: Option<String>,
+        #[serde(default)]
+        auth_key: Option<SecretString>,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        state_dir: Option<PathBuf>,
+        #[serde(default)]
+        ephemeral: bool,
+        #[serde(default)]
+        exit_node: Option<String>,
+        #[serde(default)]
+        exit_node_allow_lan_access: bool,
+        #[serde(default)]
+        accept_routes: bool,
+        #[serde(default)]
+        udp_timeout_secs: Option<u64>,
+    },
     DnsTunnel {
         protocol: DnsTunnelProtocol,
         domain: String,
@@ -683,6 +826,38 @@ pub struct RealityClientConfig {
     pub short_id: Option<SecretString>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct XmuxSettings {
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    #[serde(default)]
+    pub max_connections: Option<usize>,
+    #[serde(default)]
+    pub c_max_reuse_times: Option<usize>,
+    #[serde(default)]
+    pub h_max_request_times: Option<usize>,
+    #[serde(default)]
+    pub h_max_reusable_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XhttpDownloadSettings {
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub tls: Option<TlsClientConfig>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum TransportConfig {
@@ -693,6 +868,12 @@ pub enum TransportConfig {
         host: Option<String>,
         #[serde(default)]
         mode: Option<String>,
+        #[serde(default)]
+        sc_max_each_post_bytes: Option<usize>,
+        #[serde(default)]
+        xmux: Option<XmuxSettings>,
+        #[serde(default)]
+        download_settings: Option<Box<XhttpDownloadSettings>>,
     },
     Ws {
         #[serde(default)]

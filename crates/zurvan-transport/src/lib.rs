@@ -41,7 +41,8 @@ pub use quic::{
 pub use ws::{WsConfig, WsStream};
 pub use xhttp::{
     AdaptivePaddingProfile, DownloadSettings, XhttpConfig, XhttpH2Stream, XhttpMode,
-    XhttpReorderBuffer, XhttpSession, XhttpSessionRegistry,
+    XhttpPacketUpStream, XhttpReorderBuffer, XhttpServerSessionStream, XhttpSession,
+    XhttpSessionRegistry, XmuxConfig, XmuxPool, accept_xhttp_h2, h2_client_handshake,
 };
 
 #[cfg(test)]
@@ -265,5 +266,58 @@ mod tests {
         let masked = udp_mask.mask_packet(b"quic-initial");
         assert_ne!(&masked[8..], b"quic-initial");
         assert_eq!(udp_mask.unmask_packet(&masked).unwrap(), b"quic-initial");
+    }
+
+    #[tokio::test]
+    async fn xhttp_packet_up_stream_up_and_xmux_roundtrip() {
+        let pad = AdaptivePaddingProfile::default();
+        for mode in [XhttpMode::PacketUp, XhttpMode::StreamUp, XhttpMode::StreamOne] {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(async move {
+                let mut stream = accept_xhttp_h2(s_io, "/xhttp").await.unwrap();
+                let mut buf = [0_u8; 20];
+                stream.read_exact(&mut buf).await.unwrap();
+                stream.write_all(&buf).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let mut cli = XhttpH2Stream::connect_mode(
+                c_io,
+                "cdn.example",
+                "/xhttp",
+                mode,
+                &pad,
+                Some(4096),
+            )
+            .await
+            .unwrap();
+            cli.write_all(b"hello-xhttp-split-01").await.unwrap();
+            let mut echo = [0_u8; 20];
+            cli.read_exact(&mut echo).await.unwrap();
+            assert_eq!(&echo, b"hello-xhttp-split-01");
+            cli.shutdown().await.unwrap();
+            srv.await.unwrap();
+        }
+
+        let pool = XmuxPool::new(XmuxConfig {
+            max_concurrency: 2,
+            max_connections: 2,
+            c_max_reuse_times: 4,
+            h_max_request_times: 4,
+            h_max_reusable_secs: 60,
+        });
+        let (c_io, s_io) = tokio::io::duplex(16 * 1024);
+        tokio::spawn(async move {
+            let mut srv = h2::server::handshake(s_io).await.unwrap();
+            while let Some(Ok(_)) = srv.accept().await {}
+        });
+        let _s1 = pool
+            .acquire_or_insert(|| async move { h2_client_handshake(c_io).await })
+            .await
+            .unwrap();
+        let _s2 = pool
+            .acquire_or_insert(|| async { unreachable!("should reuse pooled h2") })
+            .await
+            .unwrap();
+        assert_eq!(pool.active_connections().await, 1);
     }
 }

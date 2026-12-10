@@ -549,6 +549,8 @@ fn iodine_login_fragmentation_and_dnst_uri_spec_and_validation() {
     bad_cfg.outbounds.push(OutboundConfig {
         tag: "bad-dns".to_owned(),
         detour: None,
+        sockopt: None,
+        finalmask: None,
         settings: OutboundSettings::DnsTunnel {
             protocol: DnsTunnelProtocol::Vaydns,
             domain: "t.example.com".to_owned(),

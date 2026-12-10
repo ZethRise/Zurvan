@@ -22,11 +22,130 @@ pub enum XhttpMode {
     Auto,
 }
 
+impl XhttpMode {
+    pub fn parse(mode: Option<&str>) -> Self {
+        match mode.map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("stream-one") => Self::StreamOne,
+            Some(m) if m.eq_ignore_ascii_case("stream-up") => Self::StreamUp,
+            Some(m) if m.eq_ignore_ascii_case("packet-up") => Self::PacketUp,
+            _ => Self::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolve_h2(self, has_download_settings: bool) -> Self {
+        match self {
+            Self::Auto => {
+                if has_download_settings {
+                    Self::StreamUp
+                } else {
+                    Self::StreamOne
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmuxConfig {
+    pub max_concurrency: usize,
+    pub max_connections: usize,
+    pub c_max_reuse_times: usize,
+    pub h_max_request_times: usize,
+    pub h_max_reusable_secs: u64,
+}
+
+impl Default for XmuxConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 16,
+            max_connections: 4,
+            c_max_reuse_times: 0,
+            h_max_request_times: 0,
+            h_max_reusable_secs: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct XmuxEntry {
+    sender: h2::client::SendRequest<Bytes>,
+    created: Instant,
+    requests: usize,
+    active: usize,
+}
+
+#[derive(Debug)]
+pub struct XmuxPool {
+    config: XmuxConfig,
+    entries: Mutex<Vec<XmuxEntry>>,
+}
+
+impl XmuxPool {
+    pub fn new(config: XmuxConfig) -> Self {
+        Self {
+            config,
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub const fn config(&self) -> &XmuxConfig {
+        &self.config
+    }
+
+    pub async fn acquire_or_insert<F, Fut>(&self, dial: F) -> Result<h2::client::SendRequest<Bytes>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<h2::client::SendRequest<Bytes>>>,
+    {
+        let mut guard = self.entries.lock().await;
+        let max_age = self.config.h_max_reusable_secs;
+        let max_req = self.config.h_max_request_times;
+        let max_reuse = self.config.c_max_reuse_times;
+        guard.retain(|e| {
+            let age_ok = max_age == 0 || e.created.elapsed().as_secs() < max_age;
+            let req_ok = max_req == 0 || e.requests < max_req;
+            let reuse_ok = max_reuse == 0 || e.requests < max_reuse;
+            age_ok && req_ok && reuse_ok
+        });
+
+        let max_conc = self.config.max_concurrency.max(1);
+        if let Some(entry) = guard.iter_mut().find(|e| e.active < max_conc) {
+            entry.requests += 1;
+            entry.active += 1;
+            return Ok(entry.sender.clone());
+        }
+
+        let max_conns = self.config.max_connections.max(1);
+        drop(guard);
+        let sender = dial().await?;
+        let mut guard = self.entries.lock().await;
+        if guard.len() >= max_conns {
+            guard.remove(0);
+        }
+        guard.push(XmuxEntry {
+            sender: sender.clone(),
+            created: Instant::now(),
+            requests: 1,
+            active: 1,
+        });
+        Ok(sender)
+    }
+
+    pub async fn active_connections(&self) -> usize {
+        self.entries.lock().await.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadSettings {
+    pub server: Option<String>,
+    pub port: Option<u16>,
     pub host: String,
     pub path: String,
     pub mode: XhttpMode,
+    pub sni: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -498,3 +617,589 @@ impl tokio::io::AsyncWrite for XhttpH2Stream {
 }
 
 impl zurvan_common::ProxyStream for XhttpH2Stream {}
+
+const XHTTP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+fn normalize_xhttp_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn generate_session_uuid() -> String {
+    let mut bytes = [0_u8; 16];
+    rand::thread_rng().fill(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+pub async fn h2_client_handshake<S: zurvan_common::ProxyStream>(
+    io: S,
+) -> Result<h2::client::SendRequest<Bytes>> {
+    let (client, conn) = h2::client::handshake(io)
+        .await
+        .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 handshake: {err}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+#[derive(Debug)]
+pub struct XhttpPacketUpStream {
+    recv: h2::RecvStream,
+    buffered_in: Bytes,
+    upload_tx: Option<mpsc::Sender<Bytes>>,
+    max_chunk: usize,
+}
+
+impl XhttpPacketUpStream {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_h2(
+        upload_client: h2::client::SendRequest<Bytes>,
+        download_client: h2::client::SendRequest<Bytes>,
+        upload_host: &str,
+        upload_path: &str,
+        download_host: &str,
+        download_path: &str,
+        padding: AdaptivePaddingProfile,
+        max_each_post_bytes: usize,
+    ) -> Result<Self> {
+        let session_id = generate_session_uuid();
+        let dl_base = normalize_xhttp_path(download_path);
+        let up_base = normalize_xhttp_path(upload_path);
+        let dl_uri = format!("https://{download_host}{dl_base}/{session_id}");
+        let dl_req = http::Request::builder()
+            .method("GET")
+            .uri(dl_uri)
+            .header("x-padding", padding.generate_header_value())
+            .header("user-agent", XHTTP_UA)
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp get request build: {err}")))?;
+
+        let mut ready_dl = download_client
+            .ready()
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp dl ready: {err}")))?;
+        let (dl_resp_fut, _) = ready_dl
+            .send_request(dl_req, true)
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp dl send_request: {err}")))?;
+        let dl_resp = dl_resp_fut
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp dl response: {err}")))?;
+        if !dl_resp.status().is_success() {
+            return Err(ZurvanError::Protocol(format!(
+                "xhttp download returned HTTP {}",
+                dl_resp.status()
+            )));
+        }
+
+        let (upload_tx, mut upload_rx) = mpsc::channel::<Bytes>(64);
+        let up_host = upload_host.to_owned();
+        tokio::spawn(async move {
+            let mut seq: u64 = 0;
+            while let Some(chunk) = upload_rx.recv().await {
+                let Ok(mut ready_up) = upload_client.clone().ready().await else {
+                    break;
+                };
+                let uri = format!("https://{up_host}{up_base}/{session_id}/{seq}");
+                let Ok(req) = http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("x-padding", padding.generate_header_value())
+                    .header("content-type", "application/octet-stream")
+                    .header("user-agent", XHTTP_UA)
+                    .body(())
+                else {
+                    break;
+                };
+                let Ok((resp_fut, mut send)) = ready_up.send_request(req, false) else {
+                    break;
+                };
+                let mut offset = 0_usize;
+                while offset < chunk.len() {
+                    let end = (offset + 16 * 1024).min(chunk.len());
+                    let is_last = end == chunk.len();
+                    if send.send_data(chunk.slice(offset..end), is_last).is_err() {
+                        return;
+                    }
+                    offset = end;
+                }
+                if chunk.is_empty() {
+                    let _ = send.send_data(Bytes::new(), true);
+                }
+                tokio::spawn(async move {
+                    let _ = resp_fut.await;
+                });
+                seq += 1;
+            }
+        });
+
+        Ok(Self {
+            recv: dl_resp.into_body(),
+            buffered_in: Bytes::new(),
+            upload_tx: Some(upload_tx),
+            max_chunk: max_each_post_bytes.clamp(1024, 1024 * 1024),
+        })
+    }
+}
+
+impl tokio::io::AsyncRead for XhttpPacketUpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.buffered_in.is_empty() {
+            let take = self.buffered_in.len().min(buf.remaining());
+            let chunk = self.buffered_in.split_to(take);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        loop {
+            match self.recv.poll_data(cx) {
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    let _ = self.recv.flow_control().release_capacity(chunk.len());
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        self.buffered_in = chunk.slice(take..);
+                    }
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::other(err.to_string())));
+                }
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for XhttpPacketUpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let Some(tx) = &self.upload_tx else {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "xhttp packet-up closed",
+            )));
+        };
+        let n = buf.len().min(self.max_chunk);
+        match tx.try_send(Bytes::copy_from_slice(&buf[..n])) {
+            Ok(()) => std::task::Poll::Ready(Ok(n)),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => std::task::Poll::Ready(Err(
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "xhttp packet-up closed"),
+            )),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.upload_tx = None;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl zurvan_common::ProxyStream for XhttpPacketUpStream {}
+
+impl XhttpH2Stream {
+    pub async fn connect_stream_up_h2(
+        upload_client: h2::client::SendRequest<Bytes>,
+        download_client: h2::client::SendRequest<Bytes>,
+        upload_host: &str,
+        upload_path: &str,
+        download_host: &str,
+        download_path: &str,
+        padding: &AdaptivePaddingProfile,
+    ) -> Result<Self> {
+        let session_id = generate_session_uuid();
+        let dl_base = normalize_xhttp_path(download_path);
+        let up_base = normalize_xhttp_path(upload_path);
+
+        let dl_req = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{download_host}{dl_base}/{session_id}"))
+            .header("x-padding", padding.generate_header_value())
+            .header("user-agent", XHTTP_UA)
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up get build: {err}")))?;
+        let mut ready_dl = download_client
+            .ready()
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl ready: {err}")))?;
+        let (dl_resp_fut, _) = ready_dl
+            .send_request(dl_req, true)
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl send: {err}")))?;
+
+        let up_req = http::Request::builder()
+            .method("POST")
+            .uri(format!("https://{upload_host}{up_base}/{session_id}"))
+            .header("x-padding", padding.generate_header_value())
+            .header("content-type", "application/octet-stream")
+            .header("user-agent", XHTTP_UA)
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up post build: {err}")))?;
+        let mut ready_up = upload_client
+            .ready()
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up up ready: {err}")))?;
+        let (up_resp_fut, send) = ready_up
+            .send_request(up_req, false)
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up up send: {err}")))?;
+        tokio::spawn(async move {
+            let _ = up_resp_fut.await;
+        });
+
+        let dl_resp = dl_resp_fut
+            .await
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp stream-up dl resp: {err}")))?;
+        if !dl_resp.status().is_success() {
+            return Err(ZurvanError::Protocol(format!(
+                "xhttp stream-up download returned HTTP {}",
+                dl_resp.status()
+            )));
+        }
+
+        Ok(Self {
+            send,
+            recv: dl_resp.into_body(),
+            buffered_in: Bytes::new(),
+        })
+    }
+
+    pub async fn connect_mode<S: zurvan_common::ProxyStream>(
+        io: S,
+        host: &str,
+        path: &str,
+        mode: XhttpMode,
+        padding: &AdaptivePaddingProfile,
+        max_each_post_bytes: Option<usize>,
+    ) -> Result<zurvan_common::BoxedStream> {
+        match mode.resolve_h2(false) {
+            XhttpMode::StreamOne | XhttpMode::Auto => {
+                Ok(Box::new(Self::connect(io, host, path, padding).await?))
+            }
+            XhttpMode::StreamUp => {
+                let client = h2_client_handshake(io).await?;
+                Ok(Box::new(
+                    Self::connect_stream_up_h2(
+                        client.clone(),
+                        client,
+                        host,
+                        path,
+                        host,
+                        path,
+                        padding,
+                    )
+                    .await?,
+                ))
+            }
+            XhttpMode::PacketUp => {
+                let client = h2_client_handshake(io).await?;
+                Ok(Box::new(
+                    XhttpPacketUpStream::connect_h2(
+                        client.clone(),
+                        client,
+                        host,
+                        path,
+                        host,
+                        path,
+                        *padding,
+                        max_each_post_bytes.unwrap_or(1024 * 1024),
+                    )
+                    .await?,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_split_io<U, D>(
+        upload_io: U,
+        download_io: D,
+        upload_host: &str,
+        upload_path: &str,
+        download_host: &str,
+        download_path: &str,
+        mode: XhttpMode,
+        padding: &AdaptivePaddingProfile,
+        max_each_post_bytes: Option<usize>,
+    ) -> Result<zurvan_common::BoxedStream>
+    where
+        U: zurvan_common::ProxyStream,
+        D: zurvan_common::ProxyStream,
+    {
+        let up_client = h2_client_handshake(upload_io).await?;
+        let dl_client = h2_client_handshake(download_io).await?;
+        match mode.resolve_h2(true) {
+            XhttpMode::PacketUp => Ok(Box::new(
+                XhttpPacketUpStream::connect_h2(
+                    up_client,
+                    dl_client,
+                    upload_host,
+                    upload_path,
+                    download_host,
+                    download_path,
+                    *padding,
+                    max_each_post_bytes.unwrap_or(1024 * 1024),
+                )
+                .await?,
+            )),
+            _ => Ok(Box::new(
+                Self::connect_stream_up_h2(
+                    up_client,
+                    dl_client,
+                    upload_host,
+                    upload_path,
+                    download_host,
+                    download_path,
+                    padding,
+                )
+                .await?,
+            )),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct XhttpServerSessionStream {
+    uplink_rx: mpsc::Receiver<Bytes>,
+    buffered_in: Bytes,
+    send: h2::SendStream<Bytes>,
+}
+
+impl tokio::io::AsyncRead for XhttpServerSessionStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.buffered_in.is_empty() {
+            let take = self.buffered_in.len().min(buf.remaining());
+            let chunk = self.buffered_in.split_to(take);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match self.uplink_rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(chunk)) => {
+                let take = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    self.buffered_in = chunk.slice(take..);
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for XhttpServerSessionStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let max_chunk = buf.len().min(16 * 1024);
+        self.send.reserve_capacity(max_chunk);
+        match self.send.poll_capacity(cx) {
+            std::task::Poll::Ready(Some(Ok(cap))) => {
+                let send_len = cap.min(max_chunk);
+                self.send
+                    .send_data(Bytes::copy_from_slice(&buf[..send_len]), false)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                std::task::Poll::Ready(Ok(send_len))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                std::task::Poll::Ready(Err(std::io::Error::other(err.to_string())))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "xhttp server send stream closed",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let _ = self.send.send_data(Bytes::new(), true);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl zurvan_common::ProxyStream for XhttpServerSessionStream {}
+
+#[allow(clippy::too_many_lines)]
+pub async fn accept_xhttp_h2<S: zurvan_common::ProxyStream>(
+    io: S,
+    expected_path: &str,
+) -> Result<zurvan_common::BoxedStream> {
+    let mut server = h2::server::handshake(io)
+        .await
+        .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 server handshake: {err}")))?;
+    let base = normalize_xhttp_path(expected_path);
+    let Some(first) = server.accept().await else {
+        return Err(ZurvanError::Closed(
+            "xhttp h2 connection closed before request",
+        ));
+    };
+    let (req, mut respond) =
+        first.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?;
+    let req_path = req.uri().path().to_owned();
+    if !base.is_empty() && !req_path.starts_with(&base) {
+        let resp = http::Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp 404 build: {err}")))?;
+        let _ = respond.send_response(resp, true);
+        return Err(ZurvanError::Protocol(format!(
+            "xhttp path mismatch: got '{req_path}', expected '{base}'"
+        )));
+    }
+
+    let ok_resp = || {
+        http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .header("cache-control", "no-store")
+            .body(())
+            .map_err(|err| ZurvanError::Protocol(format!("xhttp response build: {err}")))
+    };
+
+    if req.method() == http::Method::POST {
+        let suffix = req_path.strip_prefix(&base).unwrap_or(&req_path);
+        if suffix.is_empty() || suffix == "/" {
+            let send = respond
+                .send_response(ok_resp()?, false)
+                .map_err(|err| ZurvanError::Protocol(format!("xhttp send_response: {err}")))?;
+            tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+            return Ok(Box::new(XhttpH2Stream {
+                send,
+                recv: req.into_body(),
+                buffered_in: Bytes::new(),
+            }));
+        }
+    }
+
+    let send = respond
+        .send_response(ok_resp()?, false)
+        .map_err(|err| ZurvanError::Protocol(format!("xhttp split send_response: {err}")))?;
+    let registry = XhttpSessionRegistry::new(XhttpConfig::default());
+    let cancel = CancellationToken::new();
+    let suffix = req_path
+        .strip_prefix(&base)
+        .unwrap_or(&req_path)
+        .trim_start_matches('/');
+    let session_id = suffix.split('/').next().unwrap_or("default").to_owned();
+    let (session, uplink_rx, _downlink_rx) = registry.create_session(session_id, &cancel)?;
+
+    tokio::spawn(async move {
+        while let Some(Ok((up_req, mut up_respond))) = server.accept().await {
+            if up_req.method() != http::Method::POST {
+                continue;
+            }
+            let up_path = up_req.uri().path().to_owned();
+            let tail = up_path
+                .strip_prefix(&base)
+                .unwrap_or(&up_path)
+                .trim_start_matches('/');
+            let mut parts = tail.split('/');
+            let _sid = parts.next();
+            let seq_opt = parts.next().and_then(|s| s.parse::<u64>().ok());
+            if let Ok(r) = http::Response::builder().status(http::StatusCode::OK).body(()) {
+                let _ = up_respond.send_response(r, true);
+            }
+            let sess = Arc::clone(&session);
+            let mut body = up_req.into_body();
+            if let Some(seq) = seq_opt {
+                tokio::spawn(async move {
+                    let mut assembled = Vec::new();
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        assembled.extend_from_slice(&chunk);
+                    }
+                    let _ = sess.push_sequenced(seq, Bytes::from(assembled)).await;
+                });
+            } else {
+                tokio::spawn(async move {
+                    let mut seq_local: u64 = 0;
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        if sess.push_sequenced(seq_local, chunk).await.is_err() {
+                            break;
+                        }
+                        seq_local += 1;
+                    }
+                });
+            }
+        }
+    });
+
+    Ok(Box::new(XhttpServerSessionStream {
+        uplink_rx,
+        buffered_in: Bytes::new(),
+        send,
+    }))
+}

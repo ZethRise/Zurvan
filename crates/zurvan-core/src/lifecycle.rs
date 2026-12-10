@@ -158,6 +158,44 @@ impl SessionHandler for LiveSessionHandler {
         Box::pin(async move {
             let snap = self.snapshot.load_full();
 
+            if meta.destination.port == 53 && (snap.dns_engine.is_some() || snap.fakeip.is_some()) {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut len_buf = [0_u8; 2];
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Ok(()),
+                        res = inbound_stream.read_exact(&mut len_buf) => {
+                            if res.is_err() {
+                                return Ok(());
+                            }
+                            let qlen = usize::from(u16::from_be_bytes(len_buf));
+                            if qlen == 0 || qlen > 4096 {
+                                return Ok(());
+                            }
+                            let mut qbuf = vec![0_u8; qlen];
+                            if inbound_stream.read_exact(&mut qbuf).await.is_err() {
+                                return Ok(());
+                            }
+                            let reply_opt = if let Some(dns) = &snap.dns_engine {
+                                dns.answer_raw_packet(&qbuf).await.ok()
+                            } else if let Some(pool) = &snap.fakeip {
+                                answer_fakeip_dns_packet(pool, &qbuf).ok().flatten()
+                            } else {
+                                None
+                            };
+                            if let Some(reply) = reply_opt
+                                && let Ok(rlen) = u16::try_from(reply.len())
+                            {
+                                let _ = inbound_stream.write_all(&rlen.to_be_bytes()).await;
+                                let _ = inbound_stream.write_all(&reply).await;
+                                let _ = inbound_stream.flush().await;
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Host::Ip(ip) = meta.destination.host
                 && let Some(pool) = &snap.fakeip
                 && let Some(domain) = pool.lookup_domain(ip)
@@ -1022,6 +1060,34 @@ fn spawn_live_inbound(
             };
             Arc::new(TunnelInbound::new(tag.clone(), bind_addr, target, handler))
         }
+        InboundSettings::Tailscale {
+            control_url,
+            auth_key,
+            hostname,
+            state_dir,
+            ephemeral,
+            advertise_exit_node,
+            advertise_routes,
+            accept_routes,
+        } => Arc::new(zurvan_proto::TailscaleInbound::new(
+            zurvan_proto::TailscaleInboundConfig {
+                tag: tag.clone(),
+                bind_addr,
+                control_url: control_url
+                    .clone()
+                    .unwrap_or_else(|| zurvan_proto::DEFAULT_CONTROL_URL.to_owned()),
+                auth_key: auth_key.as_ref().map(|k| k.expose().to_owned()),
+                hostname: hostname
+                    .clone()
+                    .unwrap_or_else(|| "zurvan-exit".to_owned()),
+                state_dir: state_dir.clone(),
+                ephemeral: *ephemeral,
+                advertise_exit_node: *advertise_exit_node,
+                advertise_routes: advertise_routes.clone(),
+                accept_routes: *accept_routes,
+            },
+            handler,
+        )?),
         InboundSettings::DnsTunnel {
             protocol,
             domain,
@@ -1288,7 +1354,12 @@ pub fn build_outbounds_with_observatory(
                             .unwrap_or_else(|| "GunService".to_owned()),
                         host: None,
                     },
-                    Some(TransportConfig::Xhttp { path, host, mode }) => VlessTransport::Xhttp {
+                    Some(TransportConfig::Xhttp {
+                        path,
+                        host,
+                        mode,
+                        ..
+                    }) => VlessTransport::Xhttp {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
                         mode: mode.clone(),
@@ -1355,7 +1426,12 @@ pub fn build_outbounds_with_observatory(
                             .unwrap_or_else(|| "GunService".to_owned()),
                         host: None,
                     },
-                    Some(TransportConfig::Xhttp { path, host, mode }) => VlessTransport::Xhttp {
+                    Some(TransportConfig::Xhttp {
+                        path,
+                        host,
+                        mode,
+                        ..
+                    }) => VlessTransport::Xhttp {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
                         mode: mode.clone(),
@@ -1534,7 +1610,12 @@ pub fn build_outbounds_with_observatory(
                             .unwrap_or_else(|| "GunService".to_owned()),
                         host: None,
                     },
-                    Some(TransportConfig::Xhttp { path, host, mode }) => VlessTransport::Xhttp {
+                    Some(TransportConfig::Xhttp {
+                        path,
+                        host,
+                        mode,
+                        ..
+                    }) => VlessTransport::Xhttp {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
                         mode: mode.clone(),
@@ -1745,6 +1826,34 @@ pub fn build_outbounds_with_observatory(
                 }
                 Arc::new(anytls_ob)
             }
+            OutboundSettings::Tailscale {
+                control_url,
+                auth_key,
+                hostname,
+                state_dir,
+                ephemeral,
+                exit_node,
+                exit_node_allow_lan_access,
+                accept_routes,
+                udp_timeout_secs,
+            } => Arc::new(zurvan_proto::TailscaleOutbound::new(
+                zurvan_proto::TailscaleOutboundConfig {
+                    tag: ob.tag.clone(),
+                    control_url: control_url
+                        .clone()
+                        .unwrap_or_else(|| zurvan_proto::DEFAULT_CONTROL_URL.to_owned()),
+                    auth_key: auth_key.as_ref().map(|k| k.expose().to_owned()),
+                    hostname: hostname
+                        .clone()
+                        .unwrap_or_else(|| "zurvan-client".to_owned()),
+                    state_dir: state_dir.clone(),
+                    ephemeral: *ephemeral,
+                    exit_node: exit_node.clone(),
+                    exit_node_allow_lan_access: *exit_node_allow_lan_access,
+                    accept_routes: *accept_routes,
+                    udp_timeout: Duration::from_secs(udp_timeout_secs.unwrap_or(60)),
+                },
+            )?),
             OutboundSettings::Hysteria2 {
                 server,
                 server_port,
@@ -1865,7 +1974,114 @@ pub fn build_outbounds_with_observatory(
         }
     }
 
+    for ob in &cfg.outbounds {
+        if let Some(dm_spec) = ob.sockopt.as_ref().and_then(|s| s.dial_mode.as_deref())
+            && zurvan_net::default_dial_mode().is_none()
+            && let Ok(parsed) = zurvan_net::DialModeOptions::parse(dm_spec)
+        {
+            zurvan_net::set_default_dial_mode(Some(parsed));
+        }
+        if let Some(fm) = &ob.finalmask
+            && !fm.tcp.is_empty()
+            && let Some(existing) = mgr.get(&ob.tag)
+        {
+            let steps = build_finalmask_steps(&fm.tcp);
+            if !steps.is_empty() {
+                let wrapped = Arc::new(crate::outbound::FinalmaskOutbound::new(
+                    ob.tag.clone(),
+                    existing,
+                    steps,
+                ));
+                mgr.register_shared(wrapped, ob.detour.clone());
+            }
+        }
+        if let Some(fb) = ob
+            .sockopt
+            .as_ref()
+            .and_then(|s| s.no_response_fallback.as_ref())
+            && let Some(existing) = mgr.get(&ob.tag)
+        {
+            let wrapped = Arc::new(crate::outbound::NoResponseFallbackOutbound::new(
+                ob.tag.clone(),
+                existing,
+                fb.dialer_proxy.clone(),
+                Arc::clone(&mgr),
+                Duration::from_millis(fb.wait_ms.max(100)),
+                fb.max_buffer_size,
+            ));
+            mgr.register_shared(wrapped, ob.detour.clone());
+        }
+    }
+
     Ok((mgr, obs_groups))
+}
+
+fn build_finalmask_steps(
+    cfg_steps: &[zurvan_config::FinalmaskTcpStepConfig],
+) -> Vec<zurvan_transport::TcpFinalmaskStep> {
+    let mut out = Vec::new();
+    for step in cfg_steps {
+        match step {
+            zurvan_config::FinalmaskTcpStepConfig::Merge {
+                min_len,
+                max_len,
+                wait_ms,
+            } => {
+                out.push(zurvan_transport::TcpFinalmaskStep::Merge(
+                    zurvan_transport::TcpMergeConfig {
+                        times: min_len.unwrap_or(2).max(1),
+                        delay_ms: wait_ms.unwrap_or(5),
+                        max_bytes: max_len.unwrap_or(16 * 1024),
+                    },
+                ));
+            }
+            zurvan_config::FinalmaskTcpStepConfig::Fragment {
+                packets,
+                lengths,
+                delays,
+                max_split,
+            } => {
+                let pkt = match packets.as_deref() {
+                    Some("tlshello") | None => zurvan_transport::FragmentPackets::TlsHello,
+                    Some(raw) => {
+                        let (from, to) = zurvan_transport::parse_range_u64(raw).unwrap_or((1, 1));
+                        zurvan_transport::FragmentPackets::Range { from, to }
+                    }
+                };
+                let (lmin, lmax) = lengths
+                    .as_deref()
+                    .and_then(|s| zurvan_transport::parse_range_usize(s).ok())
+                    .unwrap_or((10, 20));
+                let (dmin, dmax) = delays
+                    .as_deref()
+                    .and_then(|s| zurvan_transport::parse_range_u64(s).ok())
+                    .unwrap_or((1, 5));
+                let ms = max_split.unwrap_or(0);
+                out.push(zurvan_transport::TcpFinalmaskStep::Fragment(
+                    zurvan_transport::TcpFinalmaskFragmentConfig {
+                        packets: pkt,
+                        lengths: vec![(lmin, lmax)],
+                        delays_ms: vec![(dmin, dmax)],
+                        max_split: (ms, ms),
+                    },
+                ));
+            }
+            zurvan_config::FinalmaskTcpStepConfig::Borrow { data } => {
+                let bytes = data
+                    .as_deref()
+                    .and_then(|s| zurvan_transport::parse_hex_bytes(s).ok())
+                    .unwrap_or_default();
+                if !bytes.is_empty() {
+                    out.push(zurvan_transport::TcpFinalmaskStep::Borrow(
+                        zurvan_transport::TcpBorrowConfig {
+                            borrow_bytes: bytes,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn build_fakeip_from_config(cfg: &Config) -> Option<Arc<FakeIpPool>> {
@@ -2173,7 +2389,8 @@ async fn prewarm_and_collect_outbound_ips(cfg: &Config) -> Vec<IpAddr> {
             | OutboundSettings::Selector { .. }
             | OutboundSettings::UrlTest { .. }
             | OutboundSettings::Fallback { .. }
-            | OutboundSettings::LoadBalance { .. } => {}
+            | OutboundSettings::LoadBalance { .. }
+            | OutboundSettings::Tailscale { .. } => {}
         }
     }
 
