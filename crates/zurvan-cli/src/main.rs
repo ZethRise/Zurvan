@@ -801,8 +801,10 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                     drop(sysproxy_guard);
                     #[cfg(feature = "full")]
                     api_cancel.cancel();
-                    let remaining = engine.shutdown(std::time::Duration::from_millis(250)).await;
-                    drop(engine);
+                    let remaining = engine
+                        .shutdown_for_exit(std::time::Duration::from_millis(250))
+                        .await;
+                    std::mem::forget(engine);
                     println!("Zurvan stopped cleanly (remaining active sessions: {remaining}).");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     zurvan_net::fast_exit_process(0);

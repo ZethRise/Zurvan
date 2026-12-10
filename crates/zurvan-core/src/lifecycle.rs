@@ -132,6 +132,7 @@ impl std::fmt::Debug for CoreSnapshot {
 struct ActiveListener {
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
+    needs_teardown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -720,36 +721,52 @@ impl ZurvanEngine {
     }
 
     pub async fn shutdown(&self, drain_timeout: Duration) -> usize {
+        self.shutdown_inner(drain_timeout, false).await
+    }
+
+    pub async fn shutdown_for_exit(&self, drain_timeout: Duration) -> usize {
+        self.shutdown_inner(drain_timeout, true).await
+    }
+
+    async fn shutdown_inner(&self, drain_timeout: Duration, process_exit: bool) -> usize {
         self.root_cancel.cancel();
         let handles: Vec<tokio::task::JoinHandle<()>> =
             if let Ok(mut map) = self.active_listeners.lock() {
                 let listeners = std::mem::take(&mut *map);
                 listeners
                     .into_values()
-                    .map(|listener| {
+                    .filter_map(|listener| {
                         listener.cancel.cancel();
-                        listener.handle
+                        if !process_exit || listener.needs_teardown {
+                            Some(listener.handle)
+                        } else {
+                            None
+                        }
                     })
                     .collect()
             } else {
                 Vec::new()
             };
 
-        let listener_deadline = Instant::now() + drain_timeout.max(Duration::from_secs(5));
-
-        for handle in handles {
-            let rem = listener_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
+        if !handles.is_empty() {
+            let listener_deadline = Instant::now() + drain_timeout.max(Duration::from_secs(5));
+            for handle in handles {
+                let rem = listener_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = tokio::time::timeout(rem, handle).await;
             }
-            let _ = tokio::time::timeout(rem, handle).await;
         }
 
-        let session_deadline = Instant::now() + drain_timeout;
-        while self.tracker.snapshot().active_connections > 0 && Instant::now() < session_deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        let mut remaining = self.tracker.snapshot().active_connections;
+        if remaining > 0 {
+            let session_deadline = Instant::now() + drain_timeout;
+            while remaining > 0 && Instant::now() < session_deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                remaining = self.tracker.snapshot().active_connections;
+            }
         }
-        let remaining = self.tracker.snapshot().active_connections;
         if remaining > 0 {
             debug!(
                 remaining,
@@ -1259,6 +1276,10 @@ fn spawn_live_inbound(
         )),
     };
 
+    let needs_teardown = matches!(
+        cfg.settings,
+        InboundSettings::Tun { .. } | InboundSettings::Tproxy { .. }
+    );
     let handle = tokio::spawn(async move {
         if let Err(err) = inbound.start(run_cancel).await {
             warn!(tag = %tag, addr = %bind_addr, error = %err, "inbound listener exited with error");
@@ -1268,6 +1289,7 @@ fn spawn_live_inbound(
     Ok(ActiveListener {
         cancel: child_cancel,
         handle,
+        needs_teardown,
     })
 }
 
