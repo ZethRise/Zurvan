@@ -119,7 +119,7 @@ async fn real_delay_ping_tunnels_http_204_through_live_vless_proxy() {
     };
     let uuid_str = "005eb207-839f-4e13-95ea-274ccb863d24";
     let uuid_bytes = *uuid::Uuid::parse_str(uuid_str).unwrap().as_bytes();
-    let mut table = VlessUserTable::new();
+    let table = VlessUserTable::new();
     table
         .insert_uuid_str("tester".to_owned(), uuid_str, None)
         .unwrap();

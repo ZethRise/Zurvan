@@ -208,3 +208,115 @@ async fn tun_stack_negotiates_sack_permitted_and_emits_sack_blocks() {
     let sack_ack = ch.egress_packets.recv().await.unwrap();
     assert!(sack_ack.len() > 40);
 }
+
+#[tokio::test]
+async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
+    use std::sync::Arc;
+    use zurvan_common::{Network, Outbound, SessionMeta};
+    use zurvan_config::{InboundConfig, InboundSettings};
+    use zurvan_proto::{VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessTransport};
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                    let _ = s.flush().await;
+                }
+            });
+        }
+    });
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let vless_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut cfg = Config {
+        inbounds: vec![InboundConfig {
+            tag: "vless-in".to_owned(),
+            listen: "127.0.0.1".to_owned(),
+            listen_port: vless_port,
+            sniff: false,
+            sniff_override_destination: false,
+            settings: InboundSettings::Vless {
+                users: vec![zurvan_config::VlessUser {
+                    name: Some("seed".to_owned()),
+                    uuid: zurvan_config::SecretString::new(
+                        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    ),
+                    flow: None,
+                }],
+                tls: None,
+                decryption: None,
+                transport: None,
+            },
+        }],
+        outbounds: vec![OutboundConfig {
+            tag: "direct".to_owned(),
+            detour: None,
+            sockopt: None,
+            finalmask: None,
+            settings: OutboundSettings::Direct {
+                bind_interface: None,
+                routing_mark: None,
+                domain_strategy: None,
+            },
+        }],
+        ..Config::default()
+    };
+    cfg.route.final_outbound = Some("direct".to_owned());
+
+    let tracker = ConnectionTracker::new(TrackerConfig::default());
+    let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let uuid_str = "11111111-2222-3333-4444-555555555555";
+    engine
+        .add_live_user("vless-in", "alice", uuid_str)
+        .unwrap();
+
+    let ob = VlessOutbound::new(VlessOutboundConfig {
+        tag: "vless-out".to_owned(),
+        server: "127.0.0.1".to_owned(),
+        server_port: vless_port,
+        uuid: *uuid::Uuid::parse_str(uuid_str).unwrap().as_bytes(),
+        flow: None,
+        encryption: None,
+        security: VlessSecurity::None,
+        transport: VlessTransport::Raw,
+        connect_timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let meta = SessionMeta::new(
+        Network::Tcp,
+        "127.0.0.1:50000".parse().unwrap(),
+        Address::from_socket_addr(echo_addr),
+        "test",
+    );
+    let mut stream = ob.dial_tcp(&meta).await.unwrap();
+    stream.write_all(b"hello-didvan!").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reply = [0_u8; 13];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"hello-didvan!");
+    drop(stream);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stats = engine.query_user_stats(true);
+    let alice = stats.iter().find(|(n, _, _)| n == "alice").unwrap();
+    assert!(alice.1 >= 13, "expected uplink >= 13, got {}", alice.1);
+    assert!(alice.2 >= 13, "expected downlink >= 13, got {}", alice.2);
+
+    assert!(engine.remove_live_user("alice"));
+    let mut blocked = ob.dial_tcp(&meta).await.unwrap();
+    let _ = blocked.write_all(b"should-fail").await;
+    let mut r = [0_u8; 4];
+    assert!(blocked.read_exact(&mut r).await.is_err());
+
+    let _ = engine.shutdown(Duration::from_millis(200)).await;
+}

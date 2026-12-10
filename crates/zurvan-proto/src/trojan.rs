@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use sha2::{Digest as _, Sha224};
@@ -96,21 +95,31 @@ impl std::fmt::Debug for TrojanAcceptOutcome {
 
 #[derive(Debug, Clone)]
 pub struct TrojanServer {
-    users: HashMap<[u8; 56], String>,
+    users: std::sync::Arc<dashmap::DashMap<[u8; 56], String>>,
     fallback_addr: Option<SocketAddr>,
 }
 
 impl TrojanServer {
     pub fn new(fallback_addr: Option<SocketAddr>) -> Self {
         Self {
-            users: HashMap::new(),
+            users: std::sync::Arc::new(dashmap::DashMap::new()),
             fallback_addr,
         }
     }
 
     pub fn add_user(&mut self, name: impl Into<String>, password: &str) {
+        self.add_user_live(name, password);
+    }
+
+    pub fn add_user_live(&self, name: impl Into<String>, password: &str) {
         let hash = trojan_password_hash(password);
         self.users.insert(hash, name.into());
+    }
+
+    pub fn remove_user_by_name(&self, name: &str) -> bool {
+        let before = self.users.len();
+        self.users.retain(|_, v| v != name);
+        self.users.len() < before
     }
 
     pub async fn handle_connection(
@@ -214,13 +223,13 @@ impl TrojanServer {
     }
 
     fn find_user_ct(&self, candidate: &[u8]) -> Option<String> {
-        let mut matched: Option<&String> = None;
-        for (hash, name) in &self.users {
-            if constant_time_eq(hash, candidate) {
-                matched = Some(name);
+        let mut matched: Option<String> = None;
+        for entry in self.users.iter() {
+            if constant_time_eq(entry.key(), candidate) {
+                matched = Some(entry.value().clone());
             }
         }
-        matched.cloned()
+        matched
     }
 }
 
@@ -681,6 +690,10 @@ impl TrojanInbound {
             tls,
             handler,
         }
+    }
+
+    pub fn server_handle(&self) -> std::sync::Arc<TrojanServer> {
+        std::sync::Arc::clone(&self.server)
     }
 }
 

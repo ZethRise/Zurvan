@@ -136,13 +136,20 @@ impl ControlPlane {
     }
 
     pub fn add_user(&self, user: DynamicUser) {
+        if let Some(engine) = &self.engine {
+            let _ = engine.add_live_user(&user.inbound_tag, &user.id, &user.credential);
+        }
         let id = user.id.clone();
         self.users.insert(id.clone(), user);
         self.user_stats.entry(id).or_default();
     }
 
     pub fn remove_user(&self, id: &str) -> bool {
-        self.users.remove(id).is_some()
+        let live_removed = self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.remove_live_user(id));
+        self.users.remove(id).is_some() || live_removed
     }
 
     pub fn list_users(&self) -> Vec<DynamicUser> {
@@ -164,29 +171,49 @@ impl ControlPlane {
     }
 
     pub fn query_user_stats(&self, reset: bool) -> Vec<TrafficStat> {
-        self.user_stats
-            .iter()
-            .map(|e| {
-                let (bytes_up, bytes_down) = e.value().read(reset);
-                TrafficStat {
-                    name: e.key().clone(),
-                    bytes_up,
-                    bytes_down,
-                }
+        let mut merged: std::collections::BTreeMap<String, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for e in &self.user_stats {
+            let (up, down) = e.value().read(reset);
+            merged.insert(e.key().clone(), (up, down));
+        }
+        if let Some(engine) = &self.engine {
+            for (name, up, down) in engine.query_user_stats(reset) {
+                let entry = merged.entry(name).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(up);
+                entry.1 = entry.1.saturating_add(down);
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(name, (bytes_up, bytes_down))| TrafficStat {
+                name,
+                bytes_up,
+                bytes_down,
             })
             .collect()
     }
 
     pub fn query_inbound_stats(&self, reset: bool) -> Vec<TrafficStat> {
-        self.inbound_stats
-            .iter()
-            .map(|e| {
-                let (bytes_up, bytes_down) = e.value().read(reset);
-                TrafficStat {
-                    name: e.key().clone(),
-                    bytes_up,
-                    bytes_down,
-                }
+        let mut merged: std::collections::BTreeMap<String, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for e in &self.inbound_stats {
+            let (up, down) = e.value().read(reset);
+            merged.insert(e.key().clone(), (up, down));
+        }
+        if let Some(engine) = &self.engine {
+            for (name, up, down) in engine.query_inbound_stats(reset) {
+                let entry = merged.entry(name).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(up);
+                entry.1 = entry.1.saturating_add(down);
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(name, (bytes_up, bytes_down))| TrafficStat {
+                name,
+                bytes_up,
+                bytes_down,
             })
             .collect()
     }

@@ -732,10 +732,12 @@ impl Inbound for TuicInbound {
     }
 }
 
+pub type VmessUserList = Arc<std::sync::RwLock<Vec<(String, [u8; 16])>>>;
+
 pub struct VmessInbound {
     tag: String,
     bind_addr: SocketAddr,
-    user_uuids: Vec<[u8; 16]>,
+    users: VmessUserList,
     tls: Option<Arc<TlsServer>>,
     transport: ServerTransport,
     handler: Arc<dyn SessionHandler>,
@@ -743,10 +745,11 @@ pub struct VmessInbound {
 
 impl std::fmt::Debug for VmessInbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.users.read().map_or(0, |g| g.len());
         f.debug_struct("VmessInbound")
             .field("tag", &self.tag)
             .field("bind_addr", &self.bind_addr)
-            .field("users", &self.user_uuids.len())
+            .field("users", &count)
             .field("transport", &self.transport)
             .finish_non_exhaustive()
     }
@@ -761,14 +764,23 @@ impl VmessInbound {
         transport: ServerTransport,
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
+        let list = user_uuids
+            .into_iter()
+            .enumerate()
+            .map(|(i, u)| (format!("vmess-user-{i}"), u))
+            .collect();
         Self {
             tag,
             bind_addr,
-            user_uuids,
+            users: Arc::new(std::sync::RwLock::new(list)),
             tls,
             transport,
             handler,
         }
+    }
+
+    pub fn users_handle(&self) -> VmessUserList {
+        Arc::clone(&self.users)
     }
 }
 
@@ -782,10 +794,11 @@ impl Inbound for VmessInbound {
             let listener = TcpListener::bind(self.bind_addr)
                 .await
                 .map_err(ZurvanError::Io)?;
+            let initial_users = self.users.read().map_or(0, |g| g.len());
             info!(
                 tag = %self.tag,
                 addr = %self.bind_addr,
-                users = self.user_uuids.len(),
+                users = initial_users,
                 transport = ?self.transport,
                 "VMess AEAD inbound listening"
             );
@@ -804,7 +817,7 @@ impl Inbound for VmessInbound {
                         let _ = tcp.set_nodelay(true);
                         let tls = self.tls.clone();
                         let transport = self.transport.clone();
-                        let uuids = self.user_uuids.clone();
+                        let users_ref = Arc::clone(&self.users);
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
@@ -823,9 +836,15 @@ impl Inbound for VmessInbound {
                             let Ok(mut stream) = accept_server_transport(stream, &transport).await else {
                                 return;
                             };
+                            let snapshot: Vec<(String, [u8; 16])> =
+                                users_ref.read().map_or_else(|_| Vec::new(), |g| g.clone());
+                            let uuids: Vec<[u8; 16]> = snapshot.iter().map(|(_, u)| *u).collect();
                             if let Ok((dest, user_idx)) = vmess_accept_header(&mut stream, &uuids).await {
                                 let mut meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
-                                meta.user_id = Some(format!("vmess-user-{user_idx}").into());
+                                let uname = snapshot
+                                    .get(user_idx)
+                                    .map_or_else(|| format!("vmess-user-{user_idx}"), |(n, _)| n.clone());
+                                meta.user_id = Some(uname.into());
                                 let _ = handler.handle_tcp(meta, stream, conn_cancel).await;
                             }
                         });

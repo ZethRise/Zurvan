@@ -380,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn vless_v0_and_mlkem768x25519plus_and_vision_direct_mode() {
-        let mut users = VlessUserTable::new();
+        let users = VlessUserTable::new();
         let uuid = users
             .insert_uuid_str(
                 "alice",

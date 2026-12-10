@@ -65,6 +65,10 @@ impl VlessInbound {
             listener_options: TcpListenerOptions::default(),
         }
     }
+
+    pub fn users_handle(&self) -> Arc<VlessUserTable> {
+        Arc::clone(&self.users)
+    }
 }
 
 impl Inbound for VlessInbound {

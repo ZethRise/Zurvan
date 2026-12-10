@@ -148,6 +148,8 @@ struct LiveSessionHandler {
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     tracker: Arc<ConnectionTracker>,
     root_cancel: RootCancellation,
+    user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
+    inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
 }
 
 impl SessionHandler for LiveSessionHandler {
@@ -302,7 +304,7 @@ impl SessionHandler for LiveSessionHandler {
                 },
             };
 
-            match copy_bidirectional_with_hook(
+            let relay_res = copy_bidirectional_with_hook(
                 &mut inbound_stream,
                 &mut outbound_stream,
                 &guard.counters(),
@@ -310,8 +312,44 @@ impl SessionHandler for LiveSessionHandler {
                 snap.relay_config,
                 &zurvan_net::LinuxSpliceFastPath::default(),
             )
-            .await
-            {
+            .await;
+
+            let stats_snap = guard.counters().snapshot();
+            let up = stats_snap.bytes_up;
+            let down = stats_snap.bytes_down;
+            if up > 0 || down > 0 {
+                let ib_entry = self
+                    .inbound_stats
+                    .entry(meta.inbound_tag.to_string())
+                    .or_insert_with(|| {
+                        (
+                            std::sync::atomic::AtomicU64::new(0),
+                            std::sync::atomic::AtomicU64::new(0),
+                        )
+                    });
+                ib_entry
+                    .0
+                    .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+                ib_entry
+                    .1
+                    .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+                if let Some(uid) = &meta.user_id {
+                    let u_entry = self.user_stats.entry(uid.to_string()).or_insert_with(|| {
+                        (
+                            std::sync::atomic::AtomicU64::new(0),
+                            std::sync::atomic::AtomicU64::new(0),
+                        )
+                    });
+                    u_entry
+                        .0
+                        .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+                    u_entry
+                        .1
+                        .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            match relay_res {
                 Ok(_)
                 | Err(
                     ZurvanError::Timeout {
@@ -498,12 +536,21 @@ impl SessionHandler for LiveSessionHandler {
     }
 }
 
+enum LiveInboundUsers {
+    Vless(Arc<zurvan_proto::VlessUserTable>),
+    Trojan(Arc<zurvan_proto::TrojanServer>),
+    Vmess(zurvan_proto::server_inbounds::VmessUserList),
+}
+
 pub struct ZurvanEngine {
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     generation: GenerationCounter,
     root_cancel: RootCancellation,
     tracker: Arc<ConnectionTracker>,
     active_listeners: Mutex<BTreeMap<ListenerSpec, ActiveListener>>,
+    live_users: Arc<dashmap::DashMap<String, LiveInboundUsers>>,
+    user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
+    inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
     bind_sockets: bool,
 }
 
@@ -591,12 +638,17 @@ impl ZurvanEngine {
             spawn_reverse_bridges(&config, &snap, &root_cancel.token());
         }
 
+        let live_users = Arc::new(dashmap::DashMap::new());
+        let user_stats = Arc::new(dashmap::DashMap::new());
+        let inbound_stats = Arc::new(dashmap::DashMap::new());
         let mut active_map = BTreeMap::new();
         if bind_sockets {
             let handler: Arc<dyn SessionHandler> = Arc::new(LiveSessionHandler {
                 snapshot: Arc::clone(&snap),
                 tracker: Arc::clone(&tracker),
                 root_cancel: root_cancel.clone(),
+                user_stats: Arc::clone(&user_stats),
+                inbound_stats: Arc::clone(&inbound_stats),
             });
             let needs_bypass = config.inbounds.iter().any(|ib| {
                 matches!(
@@ -617,6 +669,7 @@ impl ZurvanEngine {
                         &spec,
                         &upstream_ips,
                         Arc::clone(&handler),
+                        &live_users,
                         &root_cancel.token(),
                     )?;
                     active_map.insert(spec, active);
@@ -630,8 +683,106 @@ impl ZurvanEngine {
             root_cancel,
             tracker,
             active_listeners: Mutex::new(active_map),
+            live_users,
+            user_stats,
+            inbound_stats,
             bind_sockets,
         })
+    }
+
+    pub fn add_live_user(&self, inbound_tag: &str, id: &str, credential: &str) -> Result<()> {
+        let Some(entry) = self.live_users.get(inbound_tag) else {
+            return Err(ZurvanError::Other(format!(
+                "inbound '{inbound_tag}' does not support live user mutation"
+            )));
+        };
+        match entry.value() {
+            LiveInboundUsers::Vless(table) => {
+                let _ = table.insert_uuid_str(id.to_owned(), credential, None)?;
+                Ok(())
+            }
+            LiveInboundUsers::Trojan(srv) => {
+                srv.add_user_live(id.to_owned(), credential);
+                Ok(())
+            }
+            LiveInboundUsers::Vmess(list) => {
+                let parsed = uuid::Uuid::parse_str(credential)
+                    .map_err(|e| ZurvanError::Protocol(format!("invalid VMess UUID: {e}")))?;
+                if let Ok(mut g) = list.write() {
+                    g.retain(|(n, _)| n != id);
+                    g.push((id.to_owned(), *parsed.as_bytes()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn remove_live_user(&self, id: &str) -> bool {
+        let mut removed = false;
+        for entry in self.live_users.iter() {
+            match entry.value() {
+                LiveInboundUsers::Vless(table) => {
+                    if table.remove_by_name(id) {
+                        removed = true;
+                    }
+                }
+                LiveInboundUsers::Trojan(srv) => {
+                    if srv.remove_user_by_name(id) {
+                        removed = true;
+                    }
+                }
+                LiveInboundUsers::Vmess(list) => {
+                    if let Ok(mut g) = list.write() {
+                        let before = g.len();
+                        g.retain(|(n, _)| n != id);
+                        if g.len() < before {
+                            removed = true;
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn query_user_stats(&self, reset: bool) -> Vec<(String, u64, u64)> {
+        self.user_stats
+            .iter()
+            .map(|e| {
+                let (up, down) = if reset {
+                    (
+                        e.value().0.swap(0, std::sync::atomic::Ordering::AcqRel),
+                        e.value().1.swap(0, std::sync::atomic::Ordering::AcqRel),
+                    )
+                } else {
+                    (
+                        e.value().0.load(std::sync::atomic::Ordering::Relaxed),
+                        e.value().1.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                };
+                (e.key().clone(), up, down)
+            })
+            .collect()
+    }
+
+    pub fn query_inbound_stats(&self, reset: bool) -> Vec<(String, u64, u64)> {
+        self.inbound_stats
+            .iter()
+            .map(|e| {
+                let (up, down) = if reset {
+                    (
+                        e.value().0.swap(0, std::sync::atomic::Ordering::AcqRel),
+                        e.value().1.swap(0, std::sync::atomic::Ordering::AcqRel),
+                    )
+                } else {
+                    (
+                        e.value().0.load(std::sync::atomic::Ordering::Relaxed),
+                        e.value().1.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                };
+                (e.key().clone(), up, down)
+            })
+            .collect()
     }
 
     pub fn snapshot(&self) -> Arc<CoreSnapshot> {
@@ -668,6 +819,8 @@ impl ZurvanEngine {
                 snapshot: Arc::clone(&self.snapshot),
                 tracker: Arc::clone(&self.tracker),
                 root_cancel: self.root_cancel.clone(),
+                user_stats: Arc::clone(&self.user_stats),
+                inbound_stats: Arc::clone(&self.inbound_stats),
             });
             let needs_bypass = new_config.inbounds.iter().any(|ib| {
                 matches!(
@@ -688,6 +841,7 @@ impl ZurvanEngine {
                         spec,
                         &upstream_ips,
                         Arc::clone(&handler),
+                        &self.live_users,
                         &self.root_cancel.token(),
                     )?;
                     newly_bound.push((spec.clone(), active));
@@ -844,6 +998,7 @@ fn spawn_live_inbound(
     spec: &ListenerSpec,
     upstream_ips: &[IpAddr],
     handler: Arc<dyn SessionHandler>,
+    live_users: &Arc<dashmap::DashMap<String, LiveInboundUsers>>,
     parent_cancel: &CancellationToken,
 ) -> Result<ActiveListener> {
     let child_cancel = parent_cancel.child_token();
@@ -874,7 +1029,7 @@ fn spawn_live_inbound(
             Arc::new(HttpInbound::new(tag.clone(), bind_addr, auth, handler))
         }
         InboundSettings::Vless { users, tls, .. } => {
-            let mut table = VlessUserTable::new();
+            let table = VlessUserTable::new();
             for u in users {
                 table.insert_uuid_str(
                     u.name.clone().unwrap_or_else(|| u.uuid.expose().to_owned()),
@@ -883,13 +1038,9 @@ fn spawn_live_inbound(
                 )?;
             }
             let security = build_vless_server_security(tls.as_ref())?;
-            Arc::new(VlessInbound::new(
-                tag.clone(),
-                bind_addr,
-                table,
-                security,
-                handler,
-            ))
+            let ib = VlessInbound::new(tag.clone(), bind_addr, table, security, handler);
+            live_users.insert(tag.clone(), LiveInboundUsers::Vless(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Vmess {
             users,
@@ -923,14 +1074,16 @@ fn spawn_live_inbound(
                 )
                 | None => ServerTransport::Raw,
             };
-            Arc::new(VmessInbound::new(
+            let ib = VmessInbound::new(
                 tag.clone(),
                 bind_addr,
                 uuids,
                 tls_srv,
                 srv_transport,
                 handler,
-            ))
+            );
+            live_users.insert(tag.clone(), LiveInboundUsers::Vmess(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::WireGuard {
             private_key, peers, ..
@@ -970,13 +1123,9 @@ fn spawn_live_inbound(
                 );
             }
             let tls_srv = build_tls_server_opt(tls.as_ref())?;
-            Arc::new(TrojanInbound::new(
-                tag.clone(),
-                bind_addr,
-                srv,
-                tls_srv,
-                handler,
-            ))
+            let ib = TrojanInbound::new(tag.clone(), bind_addr, srv, tls_srv, handler);
+            live_users.insert(tag.clone(), LiveInboundUsers::Trojan(ib.server_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Shadowsocks {
             method, password, ..

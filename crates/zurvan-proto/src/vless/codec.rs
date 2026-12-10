@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -259,7 +258,7 @@ pub struct VlessUserEntry {
 
 #[derive(Debug, Default)]
 pub struct VlessUserTable {
-    users: HashMap<[u8; 16], VlessUserEntry>,
+    users: dashmap::DashMap<[u8; 16], VlessUserEntry>,
 }
 
 impl VlessUserTable {
@@ -268,7 +267,7 @@ impl VlessUserTable {
     }
 
     pub fn insert_uuid_str(
-        &mut self,
+        &self,
         name: impl Into<Arc<str>>,
         uuid_str: &str,
         flow: Option<String>,
@@ -288,9 +287,15 @@ impl VlessUserTable {
         Ok(bytes)
     }
 
+    pub fn remove_by_name(&self, name: &str) -> bool {
+        let before = self.users.len();
+        self.users.retain(|_, v| v.name.as_ref() != name);
+        self.users.len() < before
+    }
+
     #[inline]
-    pub fn get(&self, uuid: &[u8; 16]) -> Option<&VlessUserEntry> {
-        self.users.get(uuid)
+    pub fn get(&self, uuid: &[u8; 16]) -> Option<VlessUserEntry> {
+        self.users.get(uuid).map(|r| r.value().clone())
     }
 
     pub fn len(&self) -> usize {
