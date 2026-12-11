@@ -238,6 +238,21 @@ scripts/                  Linux tc netem chaos lab and 72h soak monitor
 tests/interop/            Docker Compose cross-core interoperability lab
 ```
 
+## Documentation
+
+| Guide | Description |
+| :--- | :--- |
+| [Getting Started](docs/getting-started.md) | Installation, prebuilt releases, build profiles, and quick-start examples |
+| [Architecture](docs/architecture.md) | 14-crate workspace layout, zero-alloc slab relay, `arc-swap` hot reload, invariants |
+| [CLI Reference](docs/cli-reference.md) | All 13 `zurvan` subcommands (`run`, `check`, `ping`, `convert`, `keygen`, `doctor`, etc.) |
+| [Configuration Reference](docs/configuration.md) | Complete TOML/JSON/YAML schema, `sockopt`, `fallbacks`, services, and offloads |
+| [Protocols & Share URIs](docs/protocols.md) | Full inbound/outbound protocol matrix, 6 DNS tunnel protocols, and share URI codecs |
+| [Transports, TLS & Anti-DPI](docs/transports-tls.md) | Post-quantum TLS 1.3, uTLS fingerprints, REALITY, XHTTP, gRPC, QUIC/Brutal, FinalMask |
+| [Routing & Split-DNS](docs/routing-dns.md) | Zero-copy `.zrs` rule-sets, protocol sniffer, outbound groups, DoH/DoT/DoQ, FakeIP |
+| [TUN, TPROXY & System Proxy](docs/tun-tproxy-sysproxy.md) | Native TUN on Linux/Windows/macOS/Android, loop prevention, TPROXY, OS services |
+| [API Reference](docs/api-reference.md) | Control Plane & Clash REST API, Prometheus `/metrics`, V2Ray gRPC, and SSM API |
+| [FFI & Mobile SDK](docs/ffi-mobile-sdk.md) | `zurvan-ffi` C ABI (`zurvan.h`), `--features mobile` `< 25 MB` RSS, Android `VpnService` |
+
 ## Security
 
 Do not report security-sensitive issues or vulnerabilities in public issues. Read [SECURITY.md](SECURITY.md) and send private reports to `ZethRise@proton.me`.
