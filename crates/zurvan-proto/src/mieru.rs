@@ -274,6 +274,7 @@ pub struct MieruInboundConfig {
 
 pub struct MieruInbound {
     config: MieruInboundConfig,
+    users: Arc<dashmap::DashMap<String, String>>,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -287,8 +288,20 @@ impl std::fmt::Debug for MieruInbound {
 }
 
 impl MieruInbound {
-    pub const fn new(config: MieruInboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
-        Self { config, handler }
+    pub fn new(config: MieruInboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
+        let map = Arc::new(dashmap::DashMap::new());
+        if !config.username.is_empty() {
+            map.insert(config.username.clone(), config.password.clone());
+        }
+        Self {
+            config,
+            users: map,
+            handler,
+        }
+    }
+
+    pub fn users_handle(&self) -> Arc<dashmap::DashMap<String, String>> {
+        Arc::clone(&self.users)
     }
 }
 
@@ -313,11 +326,16 @@ impl Inbound for MieruInbound {
                     res = listener.accept() => {
                         let (tcp, peer) = res?;
                         let mtu = self.config.mtu;
+                        let users_ref = Arc::clone(&self.users);
                         let handler = Arc::clone(&self.handler);
                         let tag = self.config.tag.clone();
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
-                            let mut stream = MieruStream::new(tcp, key, mtu);
+                            let active_key = users_ref
+                                .iter()
+                                .next()
+                                .map_or(key, |e| derive_mieru_key(e.key(), e.value()));
+                            let mut stream = MieruStream::new(tcp, active_key, mtu);
                             let mut len_b = [0_u8; 2];
                             if stream.read_exact(&mut len_b).await.is_err() {
                                 return;

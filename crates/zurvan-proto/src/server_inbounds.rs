@@ -11,7 +11,7 @@ use zurvan_tls::{SniCertResolver, TlsServer};
 use zurvan_transport::{QuicBiStream, QuicCongestionControl, QuicOptions, bind_quic_server};
 
 use crate::anytls::{
-    AnyTlsCommand, AnyTlsPaddingScheme, AnyTlsStream, anytls_server_auth, read_anytls_frame,
+    AnyTlsCommand, AnyTlsPaddingScheme, AnyTlsStream, read_anytls_frame,
 };
 use crate::hysteria2::{
     Hy2UdpReassembler, decode_hy2_udp_fragment, encode_hy2_h3_auth_response, fragment_hy2_udp,
@@ -165,10 +165,14 @@ impl Inbound for ShadowsocksInbound {
     }
 }
 
+pub type NamedSecretMap = Arc<dashmap::DashMap<String, String>>;
+pub type TuicUserList = Arc<std::sync::RwLock<Vec<(String, [u8; 16], String)>>>;
+pub type WireGuardPeerList = Arc<std::sync::RwLock<Vec<(String, [u8; 32])>>>;
+
 pub struct AnyTlsInbound {
     tag: String,
     bind_addr: SocketAddr,
-    password: String,
+    users: NamedSecretMap,
     tls: Option<Arc<TlsServer>>,
     handler: Arc<dyn SessionHandler>,
 }
@@ -178,6 +182,7 @@ impl std::fmt::Debug for AnyTlsInbound {
         f.debug_struct("AnyTlsInbound")
             .field("tag", &self.tag)
             .field("bind_addr", &self.bind_addr)
+            .field("users", &self.users.len())
             .field("tls", &self.tls.is_some())
             .finish_non_exhaustive()
     }
@@ -191,14 +196,30 @@ impl AnyTlsInbound {
         tls: Option<Arc<TlsServer>>,
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
-        let password = passwords.first().cloned().unwrap_or_default();
+        let map = Arc::new(dashmap::DashMap::new());
+        for (i, pw) in passwords.iter().enumerate() {
+            map.insert(format!("anytls-user-{i}"), pw.clone());
+        }
         Self {
             tag,
             bind_addr,
-            password,
+            users: map,
             tls,
             handler,
         }
+    }
+
+    #[must_use]
+    pub fn with_named_users(self, named: &[(String, String)]) -> Self {
+        self.users.clear();
+        for (n, p) in named {
+            self.users.insert(n.clone(), p.clone());
+        }
+        self
+    }
+
+    pub fn users_handle(&self) -> NamedSecretMap {
+        Arc::clone(&self.users)
     }
 }
 
@@ -231,7 +252,7 @@ impl Inbound for AnyTlsInbound {
                             }
                         };
                         let _ = tcp.set_nodelay(true);
-                        let password = self.password.clone();
+                        let users_ref = Arc::clone(&self.users);
                         let tls = self.tls.clone();
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
@@ -248,10 +269,22 @@ impl Inbound for AnyTlsInbound {
                             } else {
                                 Box::new(tcp)
                             };
-                            if let Err(err) = anytls_server_auth(&mut io, &password).await {
-                                debug!(tag = %tag, %peer, error = %err, "AnyTLS auth failed");
-                                return;
-                            }
+                            let snapshot: Vec<(String, String)> = users_ref
+                                .iter()
+                                .map(|e| (e.key().clone(), e.value().clone()))
+                                .collect();
+                            let matched_user = match crate::anytls::anytls_server_auth_multi(
+                                &mut io, &snapshot,
+                            )
+                            .await
+                            {
+                                Ok(u) => u,
+                                Err(err) => {
+                                    debug!(tag = %tag, %peer, error = %err, "AnyTLS auth failed");
+                                    return;
+                                }
+                            };
+                            let _ = matched_user;
                             let Ok(frame) = read_anytls_frame(&mut io).await else {
                                 return;
                             };
@@ -345,7 +378,7 @@ pub struct Hysteria2Inbound {
     bind_addr: SocketAddr,
     cert_resolver: Arc<SniCertResolver>,
     up_mbps: Option<u64>,
-    passwords: Vec<String>,
+    users: NamedSecretMap,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -354,6 +387,7 @@ impl std::fmt::Debug for Hysteria2Inbound {
         f.debug_struct("Hysteria2Inbound")
             .field("tag", &self.tag)
             .field("bind_addr", &self.bind_addr)
+            .field("users", &self.users.len())
             .finish_non_exhaustive()
     }
 }
@@ -371,15 +405,30 @@ impl Hysteria2Inbound {
             bind_addr,
             cert_resolver,
             up_mbps,
-            passwords: Vec::new(),
+            users: Arc::new(dashmap::DashMap::new()),
             handler,
         }
     }
 
     #[must_use]
-    pub fn with_passwords(mut self, passwords: Vec<String>) -> Self {
-        self.passwords = passwords;
+    pub fn with_passwords(self, passwords: Vec<String>) -> Self {
+        for (i, p) in passwords.into_iter().enumerate() {
+            self.users.insert(format!("hy2-user-{i}"), p);
+        }
         self
+    }
+
+    #[must_use]
+    pub fn with_named_users(self, named: &[(String, String)]) -> Self {
+        self.users.clear();
+        for (n, p) in named {
+            self.users.insert(n.clone(), p.clone());
+        }
+        self
+    }
+
+    pub fn users_handle(&self) -> NamedSecretMap {
+        Arc::clone(&self.users)
     }
 }
 
@@ -416,7 +465,7 @@ impl Inbound for Hysteria2Inbound {
                         let Some(incoming) = maybe_incoming else { break };
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
-                        let passwords = self.passwords.clone();
+                        let users_ref = Arc::clone(&self.users);
                         let up_mbps = self.up_mbps;
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
@@ -472,7 +521,7 @@ impl Inbound for Hysteria2Inbound {
                             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                                 let h = Arc::clone(&handler);
                                 let t = tag.clone();
-                                let pws = passwords.clone();
+                                let pws = Arc::clone(&users_ref);
                                 let sc = conn_cancel.child_token();
                                 tokio::spawn(async move {
                                     let mut first = [0_u8; 1];
@@ -485,7 +534,8 @@ impl Inbound for Hysteria2Inbound {
                                         full.push(first[0]);
                                         full.append(&mut rest);
                                         let authed = pws.is_empty()
-                                            || pws.iter().any(|p| {
+                                            || pws.iter().any(|entry| {
+                                                let p = entry.value();
                                                 !p.is_empty()
                                                     && full
                                                         .windows(p.len())
@@ -592,15 +642,17 @@ pub struct TuicInbound {
     tag: String,
     bind_addr: SocketAddr,
     cert_resolver: Arc<SniCertResolver>,
-    users: Vec<([u8; 16], String)>,
+    users: TuicUserList,
     handler: Arc<dyn SessionHandler>,
 }
 
 impl std::fmt::Debug for TuicInbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.users.read().map_or(0, |g| g.len());
         f.debug_struct("TuicInbound")
             .field("tag", &self.tag)
             .field("bind_addr", &self.bind_addr)
+            .field("users", &count)
             .finish_non_exhaustive()
     }
 }
@@ -616,15 +668,33 @@ impl TuicInbound {
             tag,
             bind_addr,
             cert_resolver,
-            users: Vec::new(),
+            users: Arc::new(std::sync::RwLock::new(Vec::new())),
             handler,
         }
     }
 
     #[must_use]
-    pub fn with_users(mut self, users: Vec<([u8; 16], String)>) -> Self {
-        self.users = users;
+    pub fn with_users(self, users: Vec<([u8; 16], String)>) -> Self {
+        if let Ok(mut g) = self.users.write() {
+            *g = users
+                .into_iter()
+                .enumerate()
+                .map(|(i, (u, p))| (format!("tuic-user-{i}"), u, p))
+                .collect();
+        }
         self
+    }
+
+    #[must_use]
+    pub fn with_named_users(self, users: Vec<(String, [u8; 16], String)>) -> Self {
+        if let Ok(mut g) = self.users.write() {
+            *g = users;
+        }
+        self
+    }
+
+    pub fn users_handle(&self) -> TuicUserList {
+        Arc::clone(&self.users)
     }
 }
 
@@ -655,7 +725,7 @@ impl Inbound for TuicInbound {
                         let Some(incoming) = maybe_incoming else { break };
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
-                        let users = self.users.clone();
+                        let users = Arc::clone(&self.users);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
                             let Ok(conn) = incoming.await else { return };
@@ -666,7 +736,7 @@ impl Inbound for TuicInbound {
                             ));
 
                             let auth_conn = conn.clone();
-                            let auth_users = users.clone();
+                            let auth_users = Arc::clone(&users);
                             let auth_table = Arc::clone(&assoc_table);
                             let auth_cancel = conn_cancel.child_token();
                             tokio::spawn(async move {
@@ -676,8 +746,11 @@ impl Inbound for TuicInbound {
                                         uni = auth_conn.accept_uni() => {
                                             let Ok(mut recv) = uni else { break };
                                             let Ok(buf) = recv.read_to_end(128).await else { continue };
-                                            if buf.len() >= 50 && buf[1] == 0x00 && !auth_users.is_empty() {
-                                                let ok = auth_users.iter().any(|(uuid, pw)| {
+                                            let snapshot: Vec<(String, [u8; 16], String)> = auth_users
+                                                .read()
+                                                .map_or_else(|_| Vec::new(), |g| g.clone());
+                                            if buf.len() >= 50 && buf[1] == 0x00 && !snapshot.is_empty() {
+                                                let ok = snapshot.iter().any(|(_, uuid, pw)| {
                                                     derive_tuic_exporter_token(&auth_conn, uuid, pw.as_bytes())
                                                         .is_ok_and(|tok| verify_tuic_auth(&buf, uuid, &tok).is_ok())
                                                 });
@@ -1020,7 +1093,7 @@ impl zurvan_common::PacketConn for WgInboundUdpConn {
 pub struct WireGuardInbound {
     tag: String,
     bind_addr: SocketAddr,
-    peer_public_keys: Vec<[u8; 32]>,
+    peers: WireGuardPeerList,
     private_key: Option<[u8; 32]>,
     preshared_key: Option<[u8; 32]>,
     amnezia: Option<AmneziaWgConfig>,
@@ -1029,10 +1102,11 @@ pub struct WireGuardInbound {
 
 impl std::fmt::Debug for WireGuardInbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.peers.read().map_or(0, |g| g.len());
         f.debug_struct("WireGuardInbound")
             .field("tag", &self.tag)
             .field("bind_addr", &self.bind_addr)
-            .field("peers", &self.peer_public_keys.len())
+            .field("peers", &count)
             .finish_non_exhaustive()
     }
 }
@@ -1045,15 +1119,24 @@ impl WireGuardInbound {
         amnezia: Option<AmneziaWgConfig>,
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
+        let list = peer_public_keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (format!("wg-peer-{i}"), k))
+            .collect();
         Self {
             tag,
             bind_addr,
-            peer_public_keys,
+            peers: Arc::new(std::sync::RwLock::new(list)),
             private_key: None,
             preshared_key: None,
             amnezia,
             handler,
         }
+    }
+
+    pub fn peers_handle(&self) -> WireGuardPeerList {
+        Arc::clone(&self.peers)
     }
 
     #[must_use]
@@ -1081,10 +1164,11 @@ impl Inbound for WireGuardInbound {
                     .await
                     .map_err(ZurvanError::Io)?,
             );
+            let peer_count = self.peers.read().map_or(0, |g| g.len());
             info!(
                 tag = %self.tag,
                 addr = %self.bind_addr,
-                peers = self.peer_public_keys.len(),
+                peers = peer_count,
                 amnezia = self.amnezia.is_some(),
                 "WireGuard server inbound listening"
             );

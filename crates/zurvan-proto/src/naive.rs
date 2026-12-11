@@ -302,6 +302,7 @@ pub struct NaiveInboundConfig {
 
 pub struct NaiveInbound {
     config: NaiveInboundConfig,
+    users: Arc<dashmap::DashMap<String, String>>,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -315,8 +316,20 @@ impl std::fmt::Debug for NaiveInbound {
 }
 
 impl NaiveInbound {
-    pub const fn new(config: NaiveInboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
-        Self { config, handler }
+    pub fn new(config: NaiveInboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
+        let map = Arc::new(dashmap::DashMap::new());
+        for (u, p) in &config.users {
+            map.insert(u.clone(), p.clone());
+        }
+        Self {
+            config,
+            users: map,
+            handler,
+        }
+    }
+
+    pub fn users_handle(&self) -> Arc<dashmap::DashMap<String, String>> {
+        Arc::clone(&self.users)
     }
 }
 
@@ -351,7 +364,7 @@ impl Inbound for NaiveInbound {
                     res = listener.accept() => {
                         let (tcp, peer) = res?;
                         let acceptor = Arc::clone(&tls_server);
-                        let users = self.config.users.clone();
+                        let users = Arc::clone(&self.users);
                         let handler = Arc::clone(&self.handler);
                         let tag = self.config.tag.clone();
                         let conn_cancel = cancel.child_token();
@@ -366,18 +379,22 @@ impl Inbound for NaiveInbound {
                                     }
                                     continue;
                                 }
+                                let mut authed_user: Option<String> = None;
                                 if !users.is_empty() {
-                                    let authorized = req
+                                    authed_user = req
                                         .headers()
                                         .get("proxy-authorization")
                                         .and_then(|v| v.to_str().ok())
                                         .and_then(|s| s.strip_prefix("Basic "))
                                         .and_then(|b64| STANDARD.decode(b64).ok())
                                         .and_then(|raw| String::from_utf8(raw).ok())
-                                        .is_some_and(|pair| {
-                                            users.iter().any(|(u, p)| pair == format!("{u}:{p}"))
+                                        .and_then(|pair| {
+                                            users.iter().find_map(|e| {
+                                                (pair == format!("{}:{}", e.key(), e.value()))
+                                                    .then(|| e.key().clone())
+                                            })
                                         });
-                                    if !authorized {
+                                    if authed_user.is_none() {
                                         let r = http::Response::builder().status(407).body(()).ok();
                                         if let Some(resp) = r {
                                             let _ = respond.send_response(resp, true);
@@ -385,6 +402,7 @@ impl Inbound for NaiveInbound {
                                         continue;
                                     }
                                 }
+                                let _ = authed_user;
                                 let dest_str = req.uri().to_string();
                                 let Ok(dest) = dest_str.parse::<Address>() else { continue };
                                 let want_pad = req

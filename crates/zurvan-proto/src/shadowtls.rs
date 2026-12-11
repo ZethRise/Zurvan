@@ -477,6 +477,7 @@ pub struct ShadowTlsInboundConfig {
 
 pub struct ShadowTlsInbound {
     config: ShadowTlsInboundConfig,
+    users: std::sync::Arc<dashmap::DashMap<String, String>>,
     handler: std::sync::Arc<dyn crate::inbound::SessionHandler>,
 }
 
@@ -491,11 +492,23 @@ impl std::fmt::Debug for ShadowTlsInbound {
 }
 
 impl ShadowTlsInbound {
-    pub const fn new(
+    pub fn new(
         config: ShadowTlsInboundConfig,
         handler: std::sync::Arc<dyn crate::inbound::SessionHandler>,
     ) -> Self {
-        Self { config, handler }
+        let map = std::sync::Arc::new(dashmap::DashMap::new());
+        for (i, pw) in config.passwords.iter().enumerate() {
+            map.insert(format!("shadowtls-user-{i}"), pw.clone());
+        }
+        Self {
+            config,
+            users: map,
+            handler,
+        }
+    }
+
+    pub fn users_handle(&self) -> std::sync::Arc<dashmap::DashMap<String, String>> {
+        std::sync::Arc::clone(&self.users)
     }
 }
 
@@ -520,6 +533,7 @@ impl zurvan_common::Inbound for ShadowTlsInbound {
                     res = listener.accept() => {
                         let (mut client, peer) = res?;
                         let cfg = self.config.clone();
+                        let users = std::sync::Arc::clone(&self.users);
                         let handler = std::sync::Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
@@ -529,11 +543,10 @@ impl zurvan_common::Inbound for ShadowTlsInbound {
                             if n == 0 {
                                 return;
                             }
-                            let matched_pw = cfg
-                                .passwords
-                                .iter()
-                                .find(|pw| verify_shadowtls_client_hello_session_id(&ch[..n], pw))
-                                .cloned();
+                            let matched_pw = users.iter().find_map(|e| {
+                                verify_shadowtls_client_hello_session_id(&ch[..n], e.value())
+                                    .then(|| e.value().clone())
+                            });
                             let Ok(mut decoy) = zurvan_net::connect_tcp_host(
                                 &cfg.handshake_server,
                                 cfg.handshake_port,

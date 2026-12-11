@@ -216,6 +216,7 @@ pub struct Hysteria1InboundConfig {
 
 pub struct Hysteria1Inbound {
     config: Hysteria1InboundConfig,
+    users: Arc<dashmap::DashMap<String, String>>,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -229,8 +230,20 @@ impl std::fmt::Debug for Hysteria1Inbound {
 }
 
 impl Hysteria1Inbound {
-    pub const fn new(config: Hysteria1InboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
-        Self { config, handler }
+    pub fn new(config: Hysteria1InboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
+        let map = Arc::new(dashmap::DashMap::new());
+        if !config.auth_str.is_empty() {
+            map.insert("default".to_owned(), config.auth_str.clone());
+        }
+        Self {
+            config,
+            users: map,
+            handler,
+        }
+    }
+
+    pub fn users_handle(&self) -> Arc<dashmap::DashMap<String, String>> {
+        Arc::clone(&self.users)
     }
 }
 
@@ -262,7 +275,7 @@ impl Inbound for Hysteria1Inbound {
                     () = cancel.cancelled() => break,
                     incoming = endpoint.accept() => {
                         let Some(inc) = incoming else { break };
-                        let expected_auth = self.config.auth_str.clone();
+                        let users = Arc::clone(&self.users);
                         let handler = Arc::clone(&self.handler);
                         let tag = self.config.tag.clone();
                         let conn_cancel = cancel.child_token();
@@ -281,7 +294,9 @@ impl Inbound for Hysteria1Inbound {
                             let auth_ok = serde_json::from_slice::<serde_json::Value>(&body)
                                 .ok()
                                 .and_then(|v| v.get("auth").and_then(|a| a.as_str()).map(str::to_owned))
-                                .is_some_and(|a| expected_auth.is_empty() || a == expected_auth);
+                                .is_some_and(|a| {
+                                    users.is_empty() || users.iter().any(|e| e.value() == &a)
+                                });
                             let _ = auth_s.write_all(&[u8::from(auth_ok)]).await;
                             if !auth_ok {
                                 return;

@@ -552,6 +552,9 @@ enum LiveInboundUsers {
         users: zurvan_proto::server_inbounds::ShadowsocksUserList,
     },
     DnsTunnel(zurvan_proto::dns_tunnel_outbound::DnsTunnelUserMap),
+    NamedSecret(zurvan_proto::server_inbounds::NamedSecretMap),
+    Tuic(zurvan_proto::server_inbounds::TuicUserList),
+    WireGuard(zurvan_proto::server_inbounds::WireGuardPeerList),
 }
 
 pub struct ZurvanEngine {
@@ -741,6 +744,40 @@ impl ZurvanEngine {
                 users.insert(credential.to_owned(), id.to_owned());
                 Ok(())
             }
+            LiveInboundUsers::NamedSecret(users) => {
+                users.insert(id.to_owned(), credential.to_owned());
+                Ok(())
+            }
+            LiveInboundUsers::Tuic(users) => {
+                let (uuid_str, pw) = credential
+                    .split_once(':')
+                    .map_or((credential, ""), |(u, p)| (u, p));
+                let parsed = uuid::Uuid::parse_str(uuid_str)
+                    .map_err(|e| ZurvanError::Protocol(format!("invalid TUIC UUID: {e}")))?;
+                if let Ok(mut g) = users.write() {
+                    g.retain(|(n, _, _)| n != id);
+                    g.push((id.to_owned(), *parsed.as_bytes(), pw.to_owned()));
+                }
+                Ok(())
+            }
+            LiveInboundUsers::WireGuard(peers) => {
+                use base64::Engine;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(credential.trim())
+                    .map_err(|e| ZurvanError::Protocol(format!("invalid WireGuard pubkey: {e}")))?;
+                if decoded.len() != 32 {
+                    return Err(ZurvanError::Protocol(
+                        "WireGuard peer public key must be 32 bytes".into(),
+                    ));
+                }
+                let mut key = [0_u8; 32];
+                key.copy_from_slice(&decoded);
+                if let Ok(mut g) = peers.write() {
+                    g.retain(|(n, _)| n != id);
+                    g.push((id.to_owned(), key));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -781,6 +818,29 @@ impl ZurvanEngine {
                     users.retain(|_, v| v != id);
                     if users.len() < before {
                         removed = true;
+                    }
+                }
+                LiveInboundUsers::NamedSecret(users) => {
+                    if users.remove(id).is_some() {
+                        removed = true;
+                    }
+                }
+                LiveInboundUsers::Tuic(users) => {
+                    if let Ok(mut g) = users.write() {
+                        let before = g.len();
+                        g.retain(|(n, _, _)| n != id);
+                        if g.len() < before {
+                            removed = true;
+                        }
+                    }
+                }
+                LiveInboundUsers::WireGuard(peers) => {
+                    if let Ok(mut g) = peers.write() {
+                        let before = g.len();
+                        g.retain(|(n, _)| n != id);
+                        if g.len() < before {
+                            removed = true;
+                        }
                     }
                 }
             }
@@ -1155,6 +1215,10 @@ fn spawn_live_inbound(
             {
                 wg_in = wg_in.with_private_key(pk_arr, None);
             }
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::WireGuard(wg_in.peers_handle()),
+            );
             Arc::new(wg_in)
         }
         InboundSettings::Trojan { users, tls, .. } => {
@@ -1198,18 +1262,21 @@ fn spawn_live_inbound(
             Arc::new(ib)
         }
         InboundSettings::AnyTls { users, tls } => {
-            let passwords: Vec<String> = users
+            let named: Vec<(String, String)> = users
                 .iter()
-                .map(|u| u.password.expose().to_owned())
+                .enumerate()
+                .map(|(i, u)| {
+                    (
+                        u.name.clone().unwrap_or_else(|| format!("anytls-user-{i}")),
+                        u.password.expose().to_owned(),
+                    )
+                })
                 .collect();
             let tls_srv = build_tls_server_opt(tls.as_ref())?;
-            Arc::new(AnyTlsInbound::new(
-                tag.clone(),
-                bind_addr,
-                &passwords,
-                tls_srv,
-                handler,
-            ))
+            let ib = AnyTlsInbound::new(tag.clone(), bind_addr, &[], tls_srv, handler)
+                .with_named_users(&named);
+            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Hysteria2 {
             users,
@@ -1218,28 +1285,40 @@ fn spawn_live_inbound(
             ..
         } => {
             let resolver = build_sni_cert_resolver(tls.as_ref(), "hy2.zurvan.local")?;
-            let passwords: Vec<String> = users
+            let named: Vec<(String, String)> = users
                 .iter()
-                .map(|u| u.password.expose().to_owned())
+                .enumerate()
+                .map(|(i, u)| {
+                    (
+                        u.name.clone().unwrap_or_else(|| format!("hy2-user-{i}")),
+                        u.password.expose().to_owned(),
+                    )
+                })
                 .collect();
-            Arc::new(
-                Hysteria2Inbound::new(tag.clone(), bind_addr, resolver, *up_mbps, handler)
-                    .with_passwords(passwords),
-            )
+            let ib = Hysteria2Inbound::new(tag.clone(), bind_addr, resolver, *up_mbps, handler)
+                .with_named_users(&named);
+            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Tuic { users, tls, .. } => {
             let resolver = build_sni_cert_resolver(tls.as_ref(), "tuic.zurvan.local")?;
-            let tuic_users: Vec<([u8; 16], String)> = users
+            let tuic_users: Vec<(String, [u8; 16], String)> = users
                 .iter()
-                .filter_map(|u| {
-                    uuid::Uuid::parse_str(u.uuid.expose())
-                        .ok()
-                        .map(|id| (*id.as_bytes(), u.password.expose().to_owned()))
+                .enumerate()
+                .filter_map(|(i, u)| {
+                    uuid::Uuid::parse_str(u.uuid.expose()).ok().map(|id| {
+                        (
+                            u.name.clone().unwrap_or_else(|| format!("tuic-user-{i}")),
+                            *id.as_bytes(),
+                            u.password.expose().to_owned(),
+                        )
+                    })
                 })
                 .collect();
-            Arc::new(
-                TuicInbound::new(tag.clone(), bind_addr, resolver, handler).with_users(tuic_users),
-            )
+            let ib = TuicInbound::new(tag.clone(), bind_addr, resolver, handler)
+                .with_named_users(tuic_users);
+            live_users.insert(tag.clone(), LiveInboundUsers::Tuic(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Tun {
             interface_name,
@@ -1443,7 +1522,7 @@ fn spawn_live_inbound(
         }
         InboundSettings::Naive { users, tls } => {
             let (cert_pem, key_pem) = load_pem_pair(tls)?;
-            Arc::new(zurvan_proto::NaiveInbound::new(
+            let ib = zurvan_proto::NaiveInbound::new(
                 zurvan_proto::NaiveInboundConfig {
                     tag: tag.clone(),
                     bind_addr,
@@ -1455,7 +1534,9 @@ fn spawn_live_inbound(
                     key_pem,
                 },
                 handler,
-            ))
+            );
+            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::ShadowTls {
             version,
@@ -1463,20 +1544,24 @@ fn spawn_live_inbound(
             handshake_port,
             passwords,
             detour,
-        } => Arc::new(zurvan_proto::ShadowTlsInbound::new(
-            zurvan_proto::ShadowTlsInboundConfig {
-                tag: tag.clone(),
-                bind_addr,
-                version: *version,
-                handshake_server: handshake_server.clone(),
-                handshake_port: *handshake_port,
-                passwords: passwords.iter().map(|p| p.expose().to_owned()).collect(),
-                detour_target: detour
-                    .as_deref()
-                    .and_then(|d| d.parse::<zurvan_common::Address>().ok()),
-            },
-            handler,
-        )),
+        } => {
+            let ib = zurvan_proto::ShadowTlsInbound::new(
+                zurvan_proto::ShadowTlsInboundConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    version: *version,
+                    handshake_server: handshake_server.clone(),
+                    handshake_port: *handshake_port,
+                    passwords: passwords.iter().map(|p| p.expose().to_owned()).collect(),
+                    detour_target: detour
+                        .as_deref()
+                        .and_then(|d| d.parse::<zurvan_common::Address>().ok()),
+                },
+                handler,
+            );
+            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            Arc::new(ib)
+        }
         InboundSettings::Hysteria1 {
             auth_str,
             up_mbps,
@@ -1484,7 +1569,7 @@ fn spawn_live_inbound(
             tls,
         } => {
             let (cert_pem, key_pem) = load_pem_pair(tls)?;
-            Arc::new(zurvan_proto::Hysteria1Inbound::new(
+            let ib = zurvan_proto::Hysteria1Inbound::new(
                 zurvan_proto::Hysteria1InboundConfig {
                     tag: tag.clone(),
                     bind_addr,
@@ -1498,22 +1583,28 @@ fn spawn_live_inbound(
                     key_pem,
                 },
                 handler,
-            ))
+            );
+            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Mieru {
             username,
             password,
             mtu,
-        } => Arc::new(zurvan_proto::MieruInbound::new(
-            zurvan_proto::MieruInboundConfig {
-                tag: tag.clone(),
-                bind_addr,
-                username: username.clone(),
-                password: password.expose().to_owned(),
-                mtu: *mtu,
-            },
-            handler,
-        )),
+        } => {
+            let ib = zurvan_proto::MieruInbound::new(
+                zurvan_proto::MieruInboundConfig {
+                    tag: tag.clone(),
+                    bind_addr,
+                    username: username.clone(),
+                    password: password.expose().to_owned(),
+                    mtu: *mtu,
+                },
+                handler,
+            );
+            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            Arc::new(ib)
+        }
     };
 
     let needs_teardown = matches!(

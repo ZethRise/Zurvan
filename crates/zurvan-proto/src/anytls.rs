@@ -108,6 +108,33 @@ pub async fn anytls_server_auth<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+pub async fn anytls_server_auth_multi<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    users: &[(String, String)],
+) -> Result<String> {
+    let mut got = [0_u8; 32];
+    reader.read_exact(&mut got).await?;
+    let pad_len = usize::from(reader.read_u16().await?);
+    if pad_len > 4096 {
+        return Err(ZurvanError::Protocol(
+            "AnyTLS auth padding exceeds 4 KiB bound".to_owned(),
+        ));
+    }
+    if pad_len > 0 {
+        let mut discard = vec![0_u8; pad_len];
+        reader.read_exact(&mut discard).await?;
+    }
+    for (name, pw) in users {
+        let expected = anytls_password_hash(pw);
+        if constant_time_eq(&got, &expected) {
+            return Ok(name.clone());
+        }
+    }
+    Err(ZurvanError::Protocol(
+        "AnyTLS authentication failed".to_owned(),
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnyTlsFrame {
     pub command: AnyTlsCommand,
