@@ -961,19 +961,39 @@ impl Inbound for VmessInbound {
                             } else {
                                 Box::new(tcp)
                             };
-                            let Ok(mut stream) = accept_server_transport(stream, &transport).await else {
+                            let Ok(stream) = accept_server_transport(stream, &transport).await else {
                                 return;
                             };
                             let snapshot: Vec<(String, [u8; 16])> =
                                 users_ref.read().map_or_else(|_| Vec::new(), |g| g.clone());
                             let uuids: Vec<[u8; 16]> = snapshot.iter().map(|(_, u)| *u).collect();
-                            if let Ok((dest, user_idx)) = vmess_accept_header(&mut stream, &uuids).await {
-                                let mut meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
-                                let uname = snapshot
-                                    .get(user_idx)
-                                    .map_or_else(|| format!("vmess-user-{user_idx}"), |(n, _)| n.clone());
-                                meta.user_id = Some(uname.into());
-                                let _ = handler.handle_tcp(meta, stream, conn_cancel).await;
+                            match crate::vmess::accept_vmess_aead(stream, &uuids).await {
+                                Ok(accepted) => {
+                                    let net = if accepted.is_udp {
+                                        Network::Udp
+                                    } else {
+                                        Network::Tcp
+                                    };
+                                    let mut meta = SessionMeta::new(
+                                        net,
+                                        peer,
+                                        accepted.destination,
+                                        tag.as_str(),
+                                    );
+                                    let uname = snapshot
+                                        .get(accepted.user_idx)
+                                        .map_or_else(
+                                            || format!("vmess-user-{}", accepted.user_idx),
+                                            |(n, _)| n.clone(),
+                                        );
+                                    meta.user_id = Some(uname.into());
+                                    let _ = handler
+                                        .handle_tcp(meta, Box::new(accepted.stream), conn_cancel)
+                                        .await;
+                                }
+                                Err(err) => {
+                                    debug!(tag = %tag, %peer, error = %err, "VMess AEAD accept failed");
+                                }
                             }
                         });
                     }
@@ -982,68 +1002,6 @@ impl Inbound for VmessInbound {
             Ok(())
         })
     }
-}
-
-async fn vmess_accept_header(
-    stream: &mut BoxedStream,
-    user_uuids: &[[u8; 16]],
-) -> Result<(Address, usize)> {
-    use aes::Aes128;
-    use aes::cipher::{BlockDecrypt as _, KeyInit as _};
-    use md5::{Digest as _, Md5};
-    use sha2::Sha256;
-    use tokio::io::AsyncReadExt;
-
-    let mut auth_id = [0_u8; 16];
-    stream
-        .read_exact(&mut auth_id)
-        .await
-        .map_err(ZurvanError::Io)?;
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-
-    let mut matched: Option<(usize, [u8; 16])> = None;
-    for (idx, uuid) in user_uuids.iter().enumerate() {
-        let mut md5 = Md5::new();
-        md5.update(uuid);
-        md5.update(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
-        let cmd_key: [u8; 16] = md5.finalize().into();
-
-        let mut sha = Sha256::new();
-        sha.update(cmd_key);
-        sha.update(b"AES Auth ID Encryption");
-        let auth_key_full = sha.finalize();
-        let cipher = Aes128::new_from_slice(&auth_key_full[..16])
-            .map_err(|_| ZurvanError::Protocol("invalid VMess auth key".into()))?;
-        let mut block = aes::Block::from(auth_id);
-        cipher.decrypt_block(&mut block);
-        let ts = u64::from_be_bytes([
-            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
-        ]);
-        if ts.abs_diff(now_secs) <= 120 {
-            matched = Some((idx, cmd_key));
-            break;
-        }
-    }
-
-    let Some((user_idx, _cmd_key)) = matched else {
-        return Err(ZurvanError::Protocol("VMess AEAD AuthID mismatch".into()));
-    };
-
-    let mut len_and_nonce = [0_u8; 26];
-    stream
-        .read_exact(&mut len_and_nonce)
-        .await
-        .map_err(ZurvanError::Io)?;
-    Ok((
-        Address::from_socket_addr(SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            80,
-        )),
-        user_idx,
-    ))
 }
 
 type UdpFlowTx = tokio::sync::mpsc::Sender<(Vec<u8>, Address)>;

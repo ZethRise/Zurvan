@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arc_swap::ArcSwap;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{EchConfig, EchMode};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs as aws_lc;
-use rustls::pki_types::{CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, EchConfigListBytes, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 use zurvan_common::{BoxFuture, BoxedStream, ProxyStream, Result, Transport, ZurvanError};
@@ -225,6 +226,54 @@ impl TlsServer {
     }
 }
 
+#[derive(Debug)]
+struct NoCertVerifier(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TlsClientOptions {
     pub alpn: Vec<Vec<u8>>,
@@ -235,6 +284,7 @@ pub struct TlsClientOptions {
     pub ech_config_list: Option<Vec<u8>>,
 
     pub prefer_pq_kx: bool,
+    pub insecure: bool,
 }
 
 impl Default for TlsClientOptions {
@@ -246,6 +296,7 @@ impl Default for TlsClientOptions {
             client_key_pem: None,
             ech_config_list: None,
             prefer_pq_kx: true,
+            insecure: false,
         }
     }
 }
@@ -277,6 +328,7 @@ impl TlsClient {
         } else {
             compact_crypto_provider()
         };
+        let provider_for_verifier = Arc::clone(&provider);
         let builder = if let Some(ech_bytes) = options.ech_config_list {
             let ech_cfg = EchConfig::new(
                 EchConfigListBytes::from(ech_bytes),
@@ -292,7 +344,12 @@ impl TlsClient {
                 .map_err(|err| ZurvanError::Protocol(format!("rustls client versions: {err}")))?
         };
 
-        let mut config = if let (Some(cert_pem), Some(key_pem)) =
+        let mut config = if options.insecure {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerifier(provider_for_verifier)))
+                .with_no_client_auth()
+        } else if let (Some(cert_pem), Some(key_pem)) =
             (&options.client_cert_pem, &options.client_key_pem)
         {
             let mut cert_reader = BufReader::new(cert_pem.as_slice());

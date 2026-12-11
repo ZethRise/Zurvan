@@ -271,7 +271,7 @@ impl TrojanOutbound {
 
         match &config.security {
             VlessSecurity::None => {}
-            VlessSecurity::Tls { alpn, .. } => {
+            VlessSecurity::Tls { alpn, insecure, .. } => {
                 let tcp_alpn: Vec<Vec<u8>> = match &config.transport {
                     crate::vless::VlessTransport::Ws { .. }
                     | crate::vless::VlessTransport::HttpUpgrade { .. } => {
@@ -285,6 +285,7 @@ impl TrojanOutbound {
                 };
                 tls_client = Some(zurvan_tls::TlsClient::new(zurvan_tls::TlsClientOptions {
                     alpn: tcp_alpn,
+                    insecure: *insecure,
                     ..zurvan_tls::TlsClientOptions::default()
                 })?);
             }

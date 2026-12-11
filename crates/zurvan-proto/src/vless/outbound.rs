@@ -33,6 +33,7 @@ pub enum VlessSecurity {
     Tls {
         server_name: String,
         alpn: Vec<String>,
+        insecure: bool,
     },
     Reality {
         server_name: String,

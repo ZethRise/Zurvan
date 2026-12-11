@@ -496,6 +496,18 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
                 .filter(|s| !s.is_empty())
         })
         .map(str::to_owned);
+    let insecure = ["allowInsecure", "allow_insecure", "insecure", "skip-cert-verify"]
+        .iter()
+        .find_map(|k| v.get(*k))
+        .is_some_and(|val| match val {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Number(n) => n.as_u64() == Some(1),
+            serde_json::Value::String(s) => {
+                let s = s.trim();
+                s == "1" || s.eq_ignore_ascii_case("true")
+            }
+            _ => false,
+        });
     let tls = tls_enabled.then_some(TlsClientConfig {
         enabled: true,
         server_name: sni,
@@ -510,7 +522,7 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        insecure: false,
+        insecure,
         ech: false,
         reality: None,
     });

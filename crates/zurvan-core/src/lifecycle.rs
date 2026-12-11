@@ -1885,6 +1885,7 @@ fn build_outbounds_full(
                                     .clone()
                                     .unwrap_or_else(|| server.clone()),
                                 alpn: t.alpn.clone(),
+                                insecure: t.insecure,
                             }
                         }
                     }
@@ -1959,6 +1960,7 @@ fn build_outbounds_full(
                     Some(t) if t.enabled => VlessSecurity::Tls {
                         server_name: t.server_name.clone().unwrap_or_else(|| server.clone()),
                         alpn: t.alpn.clone(),
+                        insecure: t.insecure,
                     },
                     _ => VlessSecurity::None,
                 };
@@ -2138,12 +2140,14 @@ fn build_outbounds_full(
                                     .clone()
                                     .unwrap_or_else(|| server.clone()),
                                 alpn: t.alpn.clone(),
+                                insecure: t.insecure,
                             }
                         }
                     }
                     _ => VlessSecurity::Tls {
                         server_name: server.clone(),
                         alpn: Vec::new(),
+                        insecure: false,
                     },
                 };
                 let tr = match transport {
