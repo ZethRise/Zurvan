@@ -242,6 +242,7 @@ pub struct ShadowsocksOutbound {
     config: ShadowsocksOutboundConfig,
     method: ShadowsocksMethod,
     master_key: Vec<u8>,
+    identity_psk: Option<Vec<u8>>,
     dialer: Option<std::sync::Arc<dyn zurvan_common::Dialer>>,
 }
 
@@ -258,15 +259,23 @@ impl std::fmt::Debug for ShadowsocksOutbound {
 impl ShadowsocksOutbound {
     pub fn new(config: ShadowsocksOutboundConfig) -> Result<Self> {
         let method = ShadowsocksMethod::parse(&config.method)?;
-        let master_key = if let Some(c2022) = method.as_ss2022() {
-            decode_psk(c2022, &config.password)?
+        let (identity_psk, master_key) = if let Some(c2022) = method.as_ss2022() {
+            if let Some((ipsk_b64, upsk_b64)) = config.password.split_once(':') {
+                (
+                    Some(decode_psk(c2022, ipsk_b64)?),
+                    decode_psk(c2022, upsk_b64)?,
+                )
+            } else {
+                (None, decode_psk(c2022, &config.password)?)
+            }
         } else {
-            evp_bytes_to_key(config.password.as_bytes(), method.key_len())
+            (None, evp_bytes_to_key(config.password.as_bytes(), method.key_len()))
         };
         Ok(Self {
             config,
             method,
             master_key,
+            identity_psk,
             dialer: None,
         })
     }
@@ -289,9 +298,14 @@ impl ShadowsocksOutbound {
         )
         .await?;
 
-        let stream =
-            ShadowsocksTcpStream::connect(tcp, self.method, &self.master_key, &meta.destination)
-                .await?;
+        let stream = ShadowsocksTcpStream::connect_with_identity(
+            tcp,
+            self.method,
+            &self.master_key,
+            self.identity_psk.as_deref(),
+            &meta.destination,
+        )
+        .await?;
         Ok(Box::new(stream))
     }
 }
@@ -423,9 +437,19 @@ pub struct ShadowsocksTcpStream<S> {
 
 impl<S: ProxyStream> ShadowsocksTcpStream<S> {
     pub async fn connect(
+        stream: S,
+        method: ShadowsocksMethod,
+        master_key: &[u8],
+        dest: &Address,
+    ) -> Result<Self> {
+        Self::connect_with_identity(stream, method, master_key, None, dest).await
+    }
+
+    pub async fn connect_with_identity(
         mut stream: S,
         method: ShadowsocksMethod,
         master_key: &[u8],
+        identity_psk: Option<&[u8]>,
         dest: &Address,
     ) -> Result<Self> {
         let salt_len = method.key_len();
@@ -440,8 +464,20 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
         let mut write_aead = SsAeadState::new(method.aead_alg(), &subkey)?;
         let addr_bytes = encode_ss_address(dest)?;
 
-        let mut init_wire = Vec::with_capacity(salt_len + addr_bytes.len() + 64);
+        let mut init_wire = Vec::with_capacity(salt_len + addr_bytes.len() + 80);
         init_wire.extend_from_slice(&req_salt);
+
+        if let Some(c2022) = method.as_ss2022()
+            && let Some(ipsk) = identity_psk
+        {
+            let eih = crate::ss2022::Ss2022IdentityTable::encode_eih(
+                c2022,
+                ipsk,
+                master_key,
+                &req_salt,
+            )?;
+            init_wire.extend_from_slice(&eih);
+        }
 
         if method.is_2022() {
             let pad_len: usize = 16;
@@ -540,6 +576,34 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
                 {
                     matched = Some((uname.clone(), key.clone(), candidate, fixed));
                     break;
+                }
+            }
+            if matched.is_none()
+                && let Some(c2022) = method.as_ss2022()
+                && let Some((_, server_ipsk)) = users.iter().find(|(n, _)| n == "default")
+            {
+                let mut id_table = crate::ss2022::Ss2022IdentityTable::new();
+                for (uname, key) in users {
+                    if uname != "default" {
+                        id_table.insert(uname.clone(), key.clone());
+                    }
+                }
+                let mut eih = [0_u8; 16];
+                eih.copy_from_slice(&fixed_ct[..16]);
+                if let Ok(Some((uname, upsk))) =
+                    id_table.resolve_eih(c2022, server_ipsk, &eih, &client_salt)
+                {
+                    let mut real_fixed_ct = [0_u8; 11 + 16];
+                    real_fixed_ct[..11].copy_from_slice(&fixed_ct[16..27]);
+                    stream.read_exact(&mut real_fixed_ct[11..]).await?;
+                    let read_subkey = derive_session_subkey(c2022, upsk, &client_salt);
+                    if let Ok(mut candidate) = SsAeadState::new(method.aead_alg(), &read_subkey)
+                        && let Ok(fixed) = candidate.open(&real_fixed_ct)
+                        && fixed.len() == 11
+                        && fixed[0] == 0x00
+                    {
+                        matched = Some((uname.to_owned(), upsk.to_vec(), candidate, fixed));
+                    }
                 }
             }
             let Some((uname, key, mut read_aead, fixed)) = matched else {

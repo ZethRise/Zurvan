@@ -322,6 +322,7 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn live_user_hot_add_billing_and_removal_on_ss2022_inbound() {
     use std::sync::Arc;
     use zurvan_common::{Network, Outbound, SessionMeta};
@@ -409,11 +410,28 @@ async fn live_user_hot_add_billing_and_removal_on_ss2022_inbound() {
     assert_eq!(&reply, b"hello-ss2022!");
     drop(stream);
 
+    let ob_eih = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
+        tag: "ss2022-eih-out".to_owned(),
+        server: "127.0.0.1".to_owned(),
+        server_port: ss_port,
+        method: "2022-blake3-aes-128-gcm".to_owned(),
+        password: format!("{seed_psk}:{bob_psk}"),
+        connect_timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let mut eih_stream = ob_eih.dial_tcp(&meta).await.unwrap();
+    eih_stream.write_all(b"eih-ss2022!!").await.unwrap();
+    eih_stream.flush().await.unwrap();
+    let mut eih_reply = [0_u8; 12];
+    eih_stream.read_exact(&mut eih_reply).await.unwrap();
+    assert_eq!(&eih_reply, b"eih-ss2022!!");
+    drop(eih_stream);
+
     tokio::time::sleep(Duration::from_millis(50)).await;
     let stats = engine.query_user_stats(true);
     let bob = stats.iter().find(|(n, _, _)| n == "bob").unwrap();
-    assert!(bob.1 >= 13, "expected uplink >= 13, got {}", bob.1);
-    assert!(bob.2 >= 13, "expected downlink >= 13, got {}", bob.2);
+    assert!(bob.1 >= 25, "expected uplink >= 25, got {}", bob.1);
+    assert!(bob.2 >= 25, "expected downlink >= 25, got {}", bob.2);
 
     assert!(engine.remove_live_user("bob"));
     let mut blocked = ob.dial_tcp(&meta).await.unwrap();

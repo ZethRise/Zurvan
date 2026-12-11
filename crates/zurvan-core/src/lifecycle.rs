@@ -152,6 +152,43 @@ struct LiveSessionHandler {
     inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
 }
 
+impl LiveSessionHandler {
+    fn record_traffic(&self, meta: &SessionMeta, up: u64, down: u64) {
+        if up == 0 && down == 0 {
+            return;
+        }
+        let ib_entry = self
+            .inbound_stats
+            .entry(meta.inbound_tag.to_string())
+            .or_insert_with(|| {
+                (
+                    std::sync::atomic::AtomicU64::new(0),
+                    std::sync::atomic::AtomicU64::new(0),
+                )
+            });
+        ib_entry
+            .0
+            .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+        ib_entry
+            .1
+            .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+        if let Some(uid) = &meta.user_id {
+            let u_entry = self.user_stats.entry(uid.to_string()).or_insert_with(|| {
+                (
+                    std::sync::atomic::AtomicU64::new(0),
+                    std::sync::atomic::AtomicU64::new(0),
+                )
+            });
+            u_entry
+                .0
+                .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
+            u_entry
+                .1
+                .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl SessionHandler for LiveSessionHandler {
     #[allow(clippy::too_many_lines)]
     fn handle_tcp(
@@ -315,39 +352,7 @@ impl SessionHandler for LiveSessionHandler {
             .await;
 
             let stats_snap = guard.counters().snapshot();
-            let up = stats_snap.bytes_up;
-            let down = stats_snap.bytes_down;
-            if up > 0 || down > 0 {
-                let ib_entry = self
-                    .inbound_stats
-                    .entry(meta.inbound_tag.to_string())
-                    .or_insert_with(|| {
-                        (
-                            std::sync::atomic::AtomicU64::new(0),
-                            std::sync::atomic::AtomicU64::new(0),
-                        )
-                    });
-                ib_entry
-                    .0
-                    .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
-                ib_entry
-                    .1
-                    .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
-                if let Some(uid) = &meta.user_id {
-                    let u_entry = self.user_stats.entry(uid.to_string()).or_insert_with(|| {
-                        (
-                            std::sync::atomic::AtomicU64::new(0),
-                            std::sync::atomic::AtomicU64::new(0),
-                        )
-                    });
-                    u_entry
-                        .0
-                        .fetch_add(up, std::sync::atomic::Ordering::Relaxed);
-                    u_entry
-                        .1
-                        .fetch_add(down, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            self.record_traffic(&meta, stats_snap.bytes_up, stats_snap.bytes_down);
 
             match relay_res {
                 Ok(_)
@@ -503,6 +508,7 @@ impl SessionHandler for LiveSessionHandler {
                             );
                             return Err(err);
                         }
+                        self.record_traffic(&meta, n as u64, 0);
                     }
                     res = outbound_pkt.recv_from(&mut down_buf) => {
                         let (n, src) = match res {
@@ -528,6 +534,7 @@ impl SessionHandler for LiveSessionHandler {
                             );
                             return Err(err);
                         }
+                        self.record_traffic(&meta, 0, n as u64);
                     }
                 }
             }
