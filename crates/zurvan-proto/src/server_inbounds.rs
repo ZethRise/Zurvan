@@ -14,7 +14,8 @@ use crate::anytls::{
     AnyTlsCommand, AnyTlsPaddingScheme, AnyTlsStream, read_anytls_frame,
 };
 use crate::hysteria2::{
-    Hy2UdpReassembler, decode_hy2_udp_fragment, encode_hy2_h3_auth_response, fragment_hy2_udp,
+    Hy2UdpReassembler, decode_hy2_udp_fragment, encode_h3_settings_stream,
+    encode_hy2_h3_auth_response, extract_hy2_auth_password, fragment_hy2_udp,
     read_hy2_tcp_request, write_hy2_tcp_response,
 };
 use crate::inbound::SessionHandler;
@@ -481,6 +482,14 @@ impl Inbound for Hysteria2Inbound {
                             let Ok(conn) = incoming.await else { return };
                             let peer = conn.remote_address();
 
+                            let settings_conn = conn.clone();
+                            tokio::spawn(async move {
+                                if let Ok(mut ctrl) = settings_conn.open_uni().await {
+                                    let _ = ctrl.write_all(&encode_h3_settings_stream()).await;
+                                    std::future::pending::<()>().await;
+                                }
+                            });
+
                             let udp_conn = conn.clone();
                             let udp_handler = Arc::clone(&handler);
                             let udp_tag = tag.clone();
@@ -542,13 +551,15 @@ impl Inbound for Hysteria2Inbound {
                                         let mut full = Vec::with_capacity(1 + rest.len());
                                         full.push(first[0]);
                                         full.append(&mut rest);
+                                        let extracted_auth = extract_hy2_auth_password(&full);
                                         let authed = pws.is_empty()
                                             || pws.iter().any(|entry| {
                                                 let p = entry.value();
                                                 !p.is_empty()
-                                                    && full
-                                                        .windows(p.len())
-                                                        .any(|w| w == p.as_bytes())
+                                                    && (extracted_auth.as_deref() == Some(p.as_str())
+                                                        || full
+                                                            .windows(p.len())
+                                                            .any(|w| w == p.as_bytes()))
                                             });
                                         let rx_bps = up_mbps.unwrap_or(0).saturating_mul(125_000);
                                         let reply_frame = if authed {

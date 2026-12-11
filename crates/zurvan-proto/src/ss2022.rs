@@ -12,6 +12,7 @@ use zurvan_common::{Address, Host, Result, ZurvanError};
 use zurvan_crypto::{AeadAlgorithm, AeadCipher, ReplayFilter, blake3_derive_key, blake3_hash};
 
 const SESSION_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+const IDENTITY_SUBKEY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
 
 pub const SS2022_MAX_TIMESTAMP_DIFF_SECS: u64 = 30;
 const TYPE_CLIENT: u8 = 0x00;
@@ -73,6 +74,14 @@ pub fn derive_session_subkey(cipher: Ss2022Cipher, psk: &[u8], salt: &[u8]) -> V
     derived[..cipher.key_len()].to_vec()
 }
 
+pub fn derive_identity_subkey(cipher: Ss2022Cipher, identity_psk: &[u8], salt: &[u8]) -> Vec<u8> {
+    let mut km = Vec::with_capacity(identity_psk.len() + salt.len());
+    km.extend_from_slice(identity_psk);
+    km.extend_from_slice(salt);
+    let derived = blake3_derive_key(IDENTITY_SUBKEY_CONTEXT, &km);
+    derived[..cipher.key_len()].to_vec()
+}
+
 #[derive(Debug, Default)]
 pub struct Ss2022IdentityTable {
     users: HashMap<[u8; 16], (String, Vec<u8>)>,
@@ -94,11 +103,9 @@ impl Ss2022IdentityTable {
         user_psk: &[u8],
         salt: &[u8],
     ) -> Result<[u8; 16]> {
+        let subkey = derive_identity_subkey(cipher, identity_psk, salt);
         let mut block = user_psk_hash(user_psk);
-        for (b, &s) in block.iter_mut().zip(salt.iter().take(16)) {
-            *b ^= s;
-        }
-        aes_ecb_encrypt_block(cipher, identity_psk, &mut block)?;
+        aes_ecb_encrypt_block(cipher, &subkey, &mut block)?;
         Ok(block)
     }
 
@@ -109,11 +116,9 @@ impl Ss2022IdentityTable {
         eih: &[u8; 16],
         salt: &[u8],
     ) -> Result<Option<(&str, &[u8])>> {
+        let subkey = derive_identity_subkey(cipher, identity_psk, salt);
         let mut block = *eih;
-        aes_ecb_decrypt_block(cipher, identity_psk, &mut block)?;
-        for (b, &s) in block.iter_mut().zip(salt.iter().take(16)) {
-            *b ^= s;
-        }
+        aes_ecb_decrypt_block(cipher, &subkey, &mut block)?;
         Ok(self
             .users
             .get(&block)

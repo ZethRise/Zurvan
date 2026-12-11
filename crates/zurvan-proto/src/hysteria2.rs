@@ -425,6 +425,169 @@ fn encode_qpack_prefixed_int(prefix_mask: u8, prefix_bits: u8, mut val: u64, out
     out.push(val as u8);
 }
 
+pub fn encode_h3_settings_stream() -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    encode_quic_varint(0x33, &mut payload);
+    encode_quic_varint(1, &mut payload);
+    let mut out = vec![0x00];
+    out.extend_from_slice(&encode_h3_frame(0x04, &payload));
+    out
+}
+
+#[allow(clippy::unreadable_literal)]
+const HPACK_HUFFMAN_CODES: [(u32, u8); 128] = [
+    (0x1ff8, 13), (0x7fffd8, 23), (0xfffffe2, 28), (0xfffffe3, 28),
+    (0xfffffe4, 28), (0xfffffe5, 28), (0xfffffe6, 28), (0xfffffe7, 28),
+    (0xfffffe8, 28), (0xffffea, 24), (0x3ffffffc, 30), (0xfffffe9, 28),
+    (0xfffffea, 28), (0x3ffffffd, 30), (0xfffffeb, 28), (0xfffffec, 28),
+    (0xfffffed, 28), (0xfffffee, 28), (0xfffffef, 28), (0xffffff0, 28),
+    (0xffffff1, 28), (0xffffff2, 28), (0x3ffffffe, 30), (0xffffff3, 28),
+    (0xffffff4, 28), (0xffffff5, 28), (0xffffff6, 28), (0xffffff7, 28),
+    (0xffffff8, 28), (0xffffff9, 28), (0xffffffa, 28), (0xffffffb, 28),
+    (0x14, 6), (0x3f8, 10), (0x3f9, 10), (0xffa, 12),
+    (0x1ff9, 13), (0x15, 6), (0xf8, 8), (0x7fa, 11),
+    (0x3fa, 10), (0x3fb, 10), (0xf9, 8), (0x7fb, 11),
+    (0xfa, 8), (0x16, 6), (0x17, 6), (0x18, 6),
+    (0x0, 5), (0x1, 5), (0x2, 5), (0x19, 6),
+    (0x1a, 6), (0x1b, 6), (0x1c, 6), (0x1d, 6),
+    (0x1e, 6), (0x1f, 6), (0x5c, 7), (0xfb, 8),
+    (0x7ffc, 15), (0x20, 6), (0xffb, 12), (0x3fc, 10),
+    (0x1ffa, 13), (0x21, 6), (0x5d, 7), (0x5e, 7),
+    (0x5f, 7), (0x60, 7), (0x61, 7), (0x62, 7),
+    (0x63, 7), (0x64, 7), (0x65, 7), (0x66, 7),
+    (0x67, 7), (0x68, 7), (0x69, 7), (0x6a, 7),
+    (0x6b, 7), (0x6c, 7), (0x6d, 7), (0x6e, 7),
+    (0x6f, 7), (0x70, 7), (0x71, 7), (0x72, 7),
+    (0xfc, 8), (0x73, 7), (0xfd, 8), (0x1ffb, 13),
+    (0x7fff0, 19), (0x1ffc, 13), (0x3ffc, 14), (0x22, 6),
+    (0x7ffd, 15), (0x3, 5), (0x23, 6), (0x4, 5),
+    (0x24, 6), (0x5, 5), (0x25, 6), (0x26, 6),
+    (0x27, 6), (0x6, 5), (0x74, 7), (0x75, 7),
+    (0x28, 6), (0x29, 6), (0x2a, 6), (0x7, 5),
+    (0x2b, 6), (0x76, 7), (0x2c, 6), (0x8, 5),
+    (0x9, 5), (0x2d, 6), (0x77, 7), (0x78, 7),
+    (0x79, 7), (0x7a, 7), (0x7b, 7), (0x7ffe, 15),
+    (0x7fc, 11), (0x3ffd, 14), (0x1ffd, 13), (0xffffffc, 28),
+];
+
+fn decode_hpack_huffman_ascii(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    let mut acc: u64 = 0;
+    let mut bits: u8 = 0;
+    for &byte in src {
+        acc = (acc << 8) | u64::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            let mut matched = false;
+            for (sym, &(code, len)) in HPACK_HUFFMAN_CODES.iter().enumerate() {
+                if len <= bits {
+                    let shift = bits - len;
+                    let candidate = ((acc >> shift) & ((1_u64 << len) - 1)) as u32;
+                    if candidate == code {
+                        out.push(sym as u8);
+                        bits -= len;
+                        acc &= (1_u64 << bits).saturating_sub(1);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                break;
+            }
+        }
+    }
+    if bits <= 7 && (bits == 0 || acc == ((1_u64 << bits) - 1)) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn decode_qpack_prefixed_int(data: &[u8], prefix_bits: u8) -> Option<(usize, usize)> {
+    let first = *data.first()?;
+    let mask = ((1_u16 << prefix_bits) - 1) as u8;
+    let mut val = usize::from(first & mask);
+    if val < usize::from(mask) {
+        return Some((val, 1));
+    }
+    let mut shift = 0_u32;
+    let mut idx = 1;
+    while let Some(&b) = data.get(idx) {
+        idx += 1;
+        val = val.checked_add(usize::from(b & 0x7F).checked_shl(shift)?)?;
+        if (b & 0x80) == 0 {
+            return Some((val, idx));
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    None
+}
+
+fn decode_qpack_string(data: &[u8], prefix_bits: u8) -> Option<(String, usize)> {
+    let first = *data.first()?;
+    let huffman = (first & (1_u8 << prefix_bits)) != 0;
+    let (len, hdr_len) = decode_qpack_prefixed_int(data, prefix_bits)?;
+    let end = hdr_len.checked_add(len)?;
+    let slice = data.get(hdr_len..end)?;
+    let bytes = if huffman {
+        decode_hpack_huffman_ascii(slice)?
+    } else {
+        slice.to_vec()
+    };
+    let s = String::from_utf8(bytes).ok()?;
+    Some((s, end))
+}
+
+pub fn extract_hy2_auth_password(frame: &[u8]) -> Option<String> {
+    let (frame_type, consumed_t) = decode_quic_varint_slice(frame).ok()?;
+    if frame_type != 0x01 {
+        return None;
+    }
+    let (frame_len, consumed_l) = decode_quic_varint_slice(&frame[consumed_t..]).ok()?;
+    let start = consumed_t + consumed_l;
+    let end = start.saturating_add(frame_len as usize).min(frame.len());
+    let block = frame.get(start..end)?;
+    if block.len() < 2 {
+        return None;
+    }
+    let (_, c1) = decode_qpack_prefixed_int(block, 8)?;
+    let (_, c2) = decode_qpack_prefixed_int(block.get(c1..)?, 7)?;
+    let mut pos = c1 + c2;
+    while pos < block.len() {
+        let b = block[pos];
+        if (b & 0x80) != 0 {
+            let (_, n) = decode_qpack_prefixed_int(&block[pos..], 6)?;
+            pos += n;
+        } else if (b & 0x40) != 0 {
+            let (_, n1) = decode_qpack_prefixed_int(&block[pos..], 4)?;
+            pos += n1;
+            let (_, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
+            pos += n2;
+        } else if (b & 0x20) != 0 {
+            let (name, n1) = decode_qpack_string(&block[pos..], 3)?;
+            pos += n1;
+            let (val, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
+            pos += n2;
+            if name.eq_ignore_ascii_case("hysteria-auth") {
+                return Some(val);
+            }
+        } else if (b & 0x10) != 0 {
+            let (_, n) = decode_qpack_prefixed_int(&block[pos..], 4)?;
+            pos += n;
+        } else {
+            let (_, n1) = decode_qpack_prefixed_int(&block[pos..], 3)?;
+            pos += n1;
+            let (_, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
+            pos += n2;
+        }
+    }
+    None
+}
+
 pub fn encode_hy2_h3_auth_request(password: &str, rx_bps: u64) -> Vec<u8> {
     let mut header_block = Vec::with_capacity(128 + password.len());
     header_block.push(0x00);
@@ -671,8 +834,7 @@ impl Hysteria2Outbound {
             .open_uni()
             .await
             .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 open_uni control: {e}")))?;
-        let mut settings_stream = vec![0x00];
-        settings_stream.extend_from_slice(&encode_h3_frame(0x04, &[]));
+        let settings_stream = encode_h3_settings_stream();
         ctrl.write_all(&settings_stream)
             .await
             .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 write settings: {e}")))?;
