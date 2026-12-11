@@ -16,7 +16,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-6c5ce7?style=for-the-badge" alt="MPL-2.0 License"></a>
 </p>
 
-> **v0.1.0** — Zurvan is a next-generation proxy core engineered from scratch in Rust to deliver predictable low RSS memory, zero-allocation steady-state relaying, zero-leak long-running stability, and modern censorship resilience.
+> [!WARNING]
+> **v0.1.0** — Zurvan is a proxy core engineered from scratch in Rust, it's STILL in development and may not be stable yet. the project is formed and built with AI Agents help.
 
 ## What Zurvan does
 
