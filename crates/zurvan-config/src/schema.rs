@@ -284,6 +284,8 @@ pub enum InboundSettings {
         alpn: Option<String>,
         #[serde(default)]
         tls: Option<TlsServerConfig>,
+        #[serde(default)]
+        users: Vec<DnsTunnelUser>,
     },
     Tun {
         #[serde(default)]
@@ -385,6 +387,13 @@ pub struct TrojanUser {
     #[serde(default)]
     pub name: Option<String>,
     pub password: SecretString,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsTunnelUser {
+    pub name: String,
+    pub token: SecretString,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -836,6 +845,8 @@ pub enum OutboundSettings {
         sni: Option<String>,
         #[serde(default)]
         mkey: Option<SecretString>,
+        #[serde(default)]
+        auth_token: Option<SecretString>,
         #[serde(default)]
         encryption: Option<String>,
         #[serde(default)]

@@ -292,6 +292,7 @@ async fn iodine_dns_tunnel_inbound_and_outbound_live_e2e() {
             cert_pem: None,
             key_pem: None,
             alpn: None,
+            users: Vec::new(),
         },
         handler,
     );
@@ -318,6 +319,7 @@ async fn iodine_dns_tunnel_inbound_and_outbound_live_e2e() {
         encryption: MasterDnsEncryption::ChaCha20Poly1305,
         schedule: ResolverSchedule::LowestRtt,
         timeout: Duration::from_secs(3),
+        auth_token: None,
     })
     .unwrap();
 

@@ -564,6 +564,7 @@ fn iodine_login_fragmentation_and_dnst_uri_spec_and_validation() {
             alpn: None,
             sni: None,
             mkey: None,
+            auth_token: None,
             encryption: None,
             schedule: None,
             backend: None,

@@ -849,11 +849,15 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             alpn,
             sni,
             mkey,
+            auth_token,
             encryption,
             schedule,
             backend,
         } => {
             let mut q = Vec::new();
+            if let Some(tok) = auth_token {
+                q.push(format!("token={}", tok.expose()));
+            }
             if let Some(pk) = pubkey {
                 q.push(format!("pubkey={pk}"));
             }
@@ -1024,6 +1028,11 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
             alpn: params.get("alpn").cloned(),
             sni: params.get("sni").cloned(),
             mkey: params.get("mkey").cloned().map(SecretString::new),
+            auth_token: params
+                .get("token")
+                .or_else(|| params.get("auth_token"))
+                .cloned()
+                .map(SecretString::new),
             encryption: params.get("encryption").cloned(),
             schedule: params.get("schedule").cloned(),
             backend: backend.clone(),

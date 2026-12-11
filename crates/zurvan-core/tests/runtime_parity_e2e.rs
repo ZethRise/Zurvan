@@ -320,3 +320,135 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
 
     let _ = engine.shutdown(Duration::from_millis(200)).await;
 }
+
+#[tokio::test]
+async fn live_user_hot_add_billing_and_removal_on_ss2022_inbound() {
+    use std::sync::Arc;
+    use zurvan_common::{Network, Outbound, SessionMeta};
+    use zurvan_config::{InboundConfig, InboundSettings, SecretString};
+    use zurvan_proto::{ShadowsocksOutbound, ShadowsocksOutboundConfig};
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                    let _ = s.flush().await;
+                }
+            });
+        }
+    });
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ss_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let seed_psk = "AQIDBAUGBwgJCgsMDQ4PEA==";
+    let bob_psk = "ERITFBUWFxgZGhscHR4fIA==";
+    let mut cfg = Config {
+        inbounds: vec![InboundConfig {
+            tag: "ss2022-in".to_owned(),
+            listen: "127.0.0.1".to_owned(),
+            listen_port: ss_port,
+            sniff: false,
+            sniff_override_destination: false,
+            settings: InboundSettings::Shadowsocks {
+                method: "2022-blake3-aes-128-gcm".to_owned(),
+                password: SecretString::new(seed_psk),
+                users: Vec::new(),
+            },
+        }],
+        outbounds: vec![OutboundConfig {
+            tag: "direct".to_owned(),
+            detour: None,
+            sockopt: None,
+            finalmask: None,
+            settings: OutboundSettings::Direct {
+                bind_interface: None,
+                routing_mark: None,
+                domain_strategy: None,
+            },
+        }],
+        ..Config::default()
+    };
+    cfg.route.final_outbound = Some("direct".to_owned());
+
+    let tracker = ConnectionTracker::new(TrackerConfig::default());
+    let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    engine
+        .add_live_user("ss2022-in", "bob", bob_psk)
+        .unwrap();
+
+    let ob = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
+        tag: "ss2022-out".to_owned(),
+        server: "127.0.0.1".to_owned(),
+        server_port: ss_port,
+        method: "2022-blake3-aes-128-gcm".to_owned(),
+        password: bob_psk.to_owned(),
+        connect_timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let meta = SessionMeta::new(
+        Network::Tcp,
+        "127.0.0.1:50001".parse().unwrap(),
+        Address::from_socket_addr(echo_addr),
+        "test",
+    );
+    let mut stream = ob.dial_tcp(&meta).await.unwrap();
+    stream.write_all(b"hello-ss2022!").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reply = [0_u8; 13];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"hello-ss2022!");
+    drop(stream);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stats = engine.query_user_stats(true);
+    let bob = stats.iter().find(|(n, _, _)| n == "bob").unwrap();
+    assert!(bob.1 >= 13, "expected uplink >= 13, got {}", bob.1);
+    assert!(bob.2 >= 13, "expected downlink >= 13, got {}", bob.2);
+
+    assert!(engine.remove_live_user("bob"));
+    let mut blocked = ob.dial_tcp(&meta).await.unwrap();
+    let _ = blocked.write_all(b"denied").await;
+    let mut r = [0_u8; 4];
+    assert!(blocked.read_exact(&mut r).await.is_err());
+
+    let _ = engine.shutdown(Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn live_multi_user_auth_and_removal_for_dns_tunnel() {
+    use std::sync::Arc;
+    use zurvan_proto::dns_tunnel_outbound::{
+        DnsTunnelUserMap, verify_dns_tunnel_auth, write_dns_tunnel_auth_preamble,
+    };
+
+    let users: DnsTunnelUserMap = Arc::new(dashmap::DashMap::new());
+    users.insert("tok-carol-123".to_owned(), "carol".to_owned());
+
+    let (mut cli, mut srv) = tokio::io::duplex(4096);
+    write_dns_tunnel_auth_preamble(&mut cli, "tok-carol-123")
+        .await
+        .unwrap();
+    cli.write_all(b"tunnel-data").await.unwrap();
+    let uid = verify_dns_tunnel_auth(&mut srv, &users).await.unwrap();
+    assert_eq!(uid, "carol");
+    let mut payload = [0_u8; 11];
+    srv.read_exact(&mut payload).await.unwrap();
+    assert_eq!(&payload, b"tunnel-data");
+
+    users.retain(|_, v| v != "carol");
+    let (mut bad_cli, mut bad_srv) = tokio::io::duplex(4096);
+    write_dns_tunnel_auth_preamble(&mut bad_cli, "tok-carol-123")
+        .await
+        .unwrap();
+    assert!(verify_dns_tunnel_auth(&mut bad_srv, &users).await.is_err());
+}

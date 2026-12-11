@@ -29,6 +29,50 @@ pub enum DnsTunnelKind {
     Iodine,
 }
 
+pub const DNS_TUNNEL_AUTH_MAGIC: [u8; 4] = *b"ZDTU";
+
+pub type DnsTunnelUserMap = Arc<dashmap::DashMap<String, String>>;
+
+pub async fn write_dns_tunnel_auth_preamble<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    token: &str,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let len = u16::try_from(token.len())
+        .map_err(|_| ZurvanError::Protocol("DNS tunnel auth token too long".into()))?;
+    let mut hdr = Vec::with_capacity(6 + token.len());
+    hdr.extend_from_slice(&DNS_TUNNEL_AUTH_MAGIC);
+    hdr.extend_from_slice(&len.to_be_bytes());
+    hdr.extend_from_slice(token.as_bytes());
+    stream.write_all(&hdr).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+pub async fn verify_dns_tunnel_auth<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    users: &DnsTunnelUserMap,
+) -> Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut hdr = [0_u8; 6];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[..4] != DNS_TUNNEL_AUTH_MAGIC {
+        return Err(ZurvanError::Protocol("DNS tunnel missing auth preamble".into()));
+    }
+    let len = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
+    if len == 0 || len > 512 {
+        return Err(ZurvanError::Protocol("DNS tunnel invalid auth token length".into()));
+    }
+    let mut tok_bytes = vec![0_u8; len];
+    stream.read_exact(&mut tok_bytes).await?;
+    let token = String::from_utf8(tok_bytes)
+        .map_err(|_| ZurvanError::Protocol("DNS tunnel auth token not utf8".into()))?;
+    users
+        .get(&token)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| ZurvanError::Protocol("DNS tunnel auth rejected".into()))
+}
+
 #[derive(Debug, Clone)]
 pub struct DnsTunnelOutboundConfig {
     pub tag: String,
@@ -47,6 +91,7 @@ pub struct DnsTunnelOutboundConfig {
     pub encryption: MasterDnsEncryption,
     pub schedule: ResolverSchedule,
     pub timeout: Duration,
+    pub auth_token: Option<String>,
 }
 
 enum ActiveClient {
@@ -207,7 +252,11 @@ impl Outbound for DnsTunnelOutbound {
                 m.encryption = self.cfg.encryption;
                 m.max_qname_len = self.cfg.max_qname_len;
                 let stream = MasterDnsStream::connect(m, Arc::clone(&self.resolvers), &self.cancel);
-                return Ok(Box::new(stream) as BoxedStream);
+                let mut s: BoxedStream = Box::new(stream);
+                if let Some(tok) = &self.cfg.auth_token {
+                    write_dns_tunnel_auth_preamble(&mut s, tok).await?;
+                }
+                return Ok(s);
             }
 
             let mut guard = self.active.lock().await;
@@ -223,19 +272,24 @@ impl Outbound for DnsTunnelOutbound {
                 }
                 None => Err(ZurvanError::Closed("dns tunnel client not connected")),
             };
-            if open_res.is_ok() {
-                return open_res;
-            }
-            *guard = Some(self.connect_client().await?);
-            match guard.as_ref() {
-                Some(ActiveClient::Dnstt(c)) => {
-                    c.open_stream().await.map(|s| Box::new(s) as BoxedStream)
+            let mut stream = if let Ok(s) = open_res {
+                s
+            } else {
+                *guard = Some(self.connect_client().await?);
+                match guard.as_ref() {
+                    Some(ActiveClient::Dnstt(c)) => {
+                        c.open_stream().await.map(|s| Box::new(s) as BoxedStream)?
+                    }
+                    Some(ActiveClient::Slipstream(c)) => {
+                        c.open_stream().await.map(|s| Box::new(s) as BoxedStream)?
+                    }
+                    None => return Err(ZurvanError::Closed("dns tunnel reconnect failed")),
                 }
-                Some(ActiveClient::Slipstream(c)) => {
-                    c.open_stream().await.map(|s| Box::new(s) as BoxedStream)
-                }
-                None => Err(ZurvanError::Closed("dns tunnel reconnect failed")),
+            };
+            if let Some(tok) = &self.cfg.auth_token {
+                write_dns_tunnel_auth_preamble(&mut stream, tok).await?;
             }
+            Ok(stream)
         })
     }
 
@@ -264,10 +318,12 @@ pub struct DnsTunnelInboundConfig {
     pub alpn: Option<String>,
     pub cert_pem: Option<String>,
     pub key_pem: Option<String>,
+    pub users: Vec<(String, String)>,
 }
 
 pub struct DnsTunnelInbound {
     cfg: DnsTunnelInboundConfig,
+    users: DnsTunnelUserMap,
     handler: Arc<dyn SessionHandler>,
 }
 
@@ -284,7 +340,19 @@ impl std::fmt::Debug for DnsTunnelInbound {
 
 impl DnsTunnelInbound {
     pub fn new(cfg: DnsTunnelInboundConfig, handler: Arc<dyn SessionHandler>) -> Self {
-        Self { cfg, handler }
+        let map = Arc::new(dashmap::DashMap::new());
+        for (name, token) in &cfg.users {
+            map.insert(token.clone(), name.clone());
+        }
+        Self {
+            cfg,
+            users: map,
+            handler,
+        }
+    }
+
+    pub fn users_handle(&self) -> DnsTunnelUserMap {
+        Arc::clone(&self.users)
     }
 
     fn make_meta(&self) -> SessionMeta {
@@ -336,15 +404,28 @@ impl Inbound for DnsTunnelInbound {
                     let srv = DnsttServer::new(srv_cfg, &cancel);
                     let accept_srv = Arc::clone(&srv);
                     let handler = Arc::clone(&self.handler);
+                    let users = Arc::clone(&self.users);
                     let meta = self.make_meta();
                     let acc_cancel = cancel.clone();
                     tokio::spawn(async move {
                         while let Ok(stream) = accept_srv.accept_stream().await {
-                            let h = Arc::clone(&handler);
-                            let m = meta.clone();
-                            let c = acc_cancel.child_token();
+                            let sess_handler = Arc::clone(&handler);
+                            let sess_users = Arc::clone(&users);
+                            let mut sess_meta = meta.clone();
+                            let sess_cancel = acc_cancel.child_token();
                             tokio::spawn(async move {
-                                let _ = h.handle_tcp(m, Box::new(stream), c).await;
+                                let mut sess_stream: BoxedStream = Box::new(stream);
+                                if !sess_users.is_empty() {
+                                    match verify_dns_tunnel_auth(&mut sess_stream, &sess_users)
+                                        .await
+                                    {
+                                        Ok(uid) => sess_meta.user_id = Some(uid.into()),
+                                        Err(_) => return,
+                                    }
+                                }
+                                let _ = sess_handler
+                                    .handle_tcp(sess_meta, sess_stream, sess_cancel)
+                                    .await;
                             });
                         }
                     });
@@ -371,15 +452,28 @@ impl Inbound for DnsTunnelInbound {
                     let srv = SlipstreamServer::new(scfg, &cancel)?;
                     let accept_srv = Arc::clone(&srv);
                     let handler = Arc::clone(&self.handler);
+                    let users = Arc::clone(&self.users);
                     let meta = self.make_meta();
                     let acc_cancel = cancel.clone();
                     tokio::spawn(async move {
                         while let Ok(stream) = accept_srv.accept_stream().await {
-                            let h = Arc::clone(&handler);
-                            let m = meta.clone();
-                            let c = acc_cancel.child_token();
+                            let sess_handler = Arc::clone(&handler);
+                            let sess_users = Arc::clone(&users);
+                            let mut sess_meta = meta.clone();
+                            let sess_cancel = acc_cancel.child_token();
                             tokio::spawn(async move {
-                                let _ = h.handle_tcp(m, Box::new(stream), c).await;
+                                let mut sess_stream: BoxedStream = Box::new(stream);
+                                if !sess_users.is_empty() {
+                                    match verify_dns_tunnel_auth(&mut sess_stream, &sess_users)
+                                        .await
+                                    {
+                                        Ok(uid) => sess_meta.user_id = Some(uid.into()),
+                                        Err(_) => return,
+                                    }
+                                }
+                                let _ = sess_handler
+                                    .handle_tcp(sess_meta, sess_stream, sess_cancel)
+                                    .await;
                             });
                         }
                     });
@@ -394,15 +488,28 @@ impl Inbound for DnsTunnelInbound {
                     let srv = MasterDnsServer::new(mcfg, &cancel);
                     let accept_srv = Arc::clone(&srv);
                     let handler = Arc::clone(&self.handler);
+                    let users = Arc::clone(&self.users);
                     let meta = self.make_meta();
                     let acc_cancel = cancel.clone();
                     tokio::spawn(async move {
                         while let Ok(stream) = accept_srv.accept_stream().await {
-                            let h = Arc::clone(&handler);
-                            let m = meta.clone();
-                            let c = acc_cancel.child_token();
+                            let sess_handler = Arc::clone(&handler);
+                            let sess_users = Arc::clone(&users);
+                            let mut sess_meta = meta.clone();
+                            let sess_cancel = acc_cancel.child_token();
                             tokio::spawn(async move {
-                                let _ = h.handle_tcp(m, Box::new(stream), c).await;
+                                let mut sess_stream: BoxedStream = Box::new(stream);
+                                if !sess_users.is_empty() {
+                                    match verify_dns_tunnel_auth(&mut sess_stream, &sess_users)
+                                        .await
+                                    {
+                                        Ok(uid) => sess_meta.user_id = Some(uid.into()),
+                                        Err(_) => return,
+                                    }
+                                }
+                                let _ = sess_handler
+                                    .handle_tcp(sess_meta, sess_stream, sess_cancel)
+                                    .await;
                             });
                         }
                     });
@@ -428,12 +535,29 @@ impl Inbound for DnsTunnelInbound {
                                     )
                                 {
                                     let reply_payload = reassembler.push(frag).unwrap_or_default();
-                                    if let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
-                                        &parsed,
-                                        self.cfg.record_type,
-                                        &self.cfg.domain,
-                                        &reply_payload,
-                                    ) {
+                                    let allowed = if self.users.is_empty() {
+                                        true
+                                    } else if reply_payload.len() >= 6
+                                        && reply_payload[..4] == DNS_TUNNEL_AUTH_MAGIC
+                                    {
+                                        let tlen = usize::from(u16::from_be_bytes([
+                                            reply_payload[4],
+                                            reply_payload[5],
+                                        ]));
+                                        reply_payload.len() >= 6 + tlen
+                                            && std::str::from_utf8(&reply_payload[6..6 + tlen])
+                                                .is_ok_and(|t| self.users.contains_key(t))
+                                    } else {
+                                        false
+                                    };
+                                    if allowed
+                                        && let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
+                                            &parsed,
+                                            self.cfg.record_type,
+                                            &self.cfg.domain,
+                                            &reply_payload,
+                                        )
+                                    {
                                         let _ = sock.send_to(&resp, peer).await;
                                     }
                                 }

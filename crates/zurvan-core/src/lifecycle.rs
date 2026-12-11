@@ -540,6 +540,11 @@ enum LiveInboundUsers {
     Vless(Arc<zurvan_proto::VlessUserTable>),
     Trojan(Arc<zurvan_proto::TrojanServer>),
     Vmess(zurvan_proto::server_inbounds::VmessUserList),
+    Shadowsocks {
+        method: zurvan_proto::ShadowsocksMethod,
+        users: zurvan_proto::server_inbounds::ShadowsocksUserList,
+    },
+    DnsTunnel(zurvan_proto::dns_tunnel_outbound::DnsTunnelUserMap),
 }
 
 pub struct ZurvanEngine {
@@ -714,6 +719,21 @@ impl ZurvanEngine {
                 }
                 Ok(())
             }
+            LiveInboundUsers::Shadowsocks { method, users } => {
+                let key = zurvan_proto::server_inbounds::derive_shadowsocks_master_key(
+                    *method, credential,
+                )?;
+                if let Ok(mut g) = users.write() {
+                    g.retain(|(n, _)| n != id);
+                    g.push((id.to_owned(), key));
+                }
+                Ok(())
+            }
+            LiveInboundUsers::DnsTunnel(users) => {
+                users.retain(|_, v| v != id);
+                users.insert(credential.to_owned(), id.to_owned());
+                Ok(())
+            }
         }
     }
 
@@ -738,6 +758,22 @@ impl ZurvanEngine {
                         if g.len() < before {
                             removed = true;
                         }
+                    }
+                }
+                LiveInboundUsers::Shadowsocks { users, .. } => {
+                    if let Ok(mut g) = users.write() {
+                        let before = g.len();
+                        g.retain(|(n, _)| n != id);
+                        if g.len() < before {
+                            removed = true;
+                        }
+                    }
+                }
+                LiveInboundUsers::DnsTunnel(users) => {
+                    let before = users.len();
+                    users.retain(|_, v| v != id);
+                    if users.len() < before {
+                        removed = true;
                     }
                 }
             }
@@ -1128,14 +1164,32 @@ fn spawn_live_inbound(
             Arc::new(ib)
         }
         InboundSettings::Shadowsocks {
-            method, password, ..
-        } => Arc::new(ShadowsocksInbound::new(
-            tag.clone(),
-            bind_addr,
             method,
-            password.expose(),
-            handler,
-        )?),
+            password,
+            users,
+        } => {
+            let extra: Vec<(String, String)> = users
+                .iter()
+                .map(|u| (u.name.clone(), u.password.expose().to_owned()))
+                .collect();
+            let ib = ShadowsocksInbound::new_multi(
+                tag.clone(),
+                bind_addr,
+                method,
+                password.expose(),
+                &extra,
+                handler,
+            )?;
+            let (ss_method, ss_users) = ib.users_handle();
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::Shadowsocks {
+                    method: ss_method,
+                    users: ss_users,
+                },
+            );
+            Arc::new(ib)
+        }
         InboundSettings::AnyTls { users, tls } => {
             let passwords: Vec<String> = users
                 .iter()
@@ -1310,6 +1364,7 @@ fn spawn_live_inbound(
             encryption,
             alpn,
             tls,
+            users,
         } => {
             let kind = match protocol {
                 DnsTunnelProtocol::Dnstt => zurvan_proto::DnsTunnelKind::Dnstt,
@@ -1337,7 +1392,11 @@ fn spawn_live_inbound(
                 },
                 None => (None, None),
             };
-            Arc::new(zurvan_proto::DnsTunnelInbound::new(
+            let dns_users: Vec<(String, String)> = users
+                .iter()
+                .map(|u| (u.name.clone(), u.token.expose().to_owned()))
+                .collect();
+            let ib = zurvan_proto::DnsTunnelInbound::new(
                 zurvan_proto::DnsTunnelInboundConfig {
                     tag: tag.clone(),
                     bind_addr,
@@ -1356,9 +1415,12 @@ fn spawn_live_inbound(
                     alpn: alpn.clone(),
                     cert_pem,
                     key_pem,
+                    users: dns_users,
                 },
                 handler,
-            ))
+            );
+            live_users.insert(tag.clone(), LiveInboundUsers::DnsTunnel(ib.users_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Masque { tls } => {
             let (cert_pem, key_pem) = load_pem_pair(tls)?;
@@ -2077,6 +2139,7 @@ fn build_outbounds_full(
                 alpn,
                 sni,
                 mkey,
+                auth_token,
                 encryption,
                 schedule,
                 ..
@@ -2126,6 +2189,7 @@ fn build_outbounds_full(
                         encryption: enc,
                         schedule: sched,
                         timeout: Duration::from_secs(5),
+                        auth_token: auth_token.as_ref().map(|s| s.expose().to_owned()),
                     },
                 )?)
             }

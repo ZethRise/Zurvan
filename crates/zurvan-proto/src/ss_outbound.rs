@@ -493,43 +493,65 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
     }
 
     pub async fn accept(
-        mut stream: S,
+        stream: S,
         method: ShadowsocksMethod,
         master_key: &[u8],
     ) -> Result<(Address, Self)> {
+        let users = vec![("default".to_owned(), master_key.to_vec())];
+        let (_user, dest, ss) = Self::accept_multi(stream, method, &users).await?;
+        Ok((dest, ss))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn accept_multi(
+        mut stream: S,
+        method: ShadowsocksMethod,
+        users: &[(String, Vec<u8>)],
+    ) -> Result<(String, Address, Self)> {
+        if users.is_empty() {
+            return Err(ZurvanError::Protocol(
+                "Shadowsocks inbound has no configured users".to_owned(),
+            ));
+        }
         let salt_len = method.key_len();
         let mut client_salt = vec![0_u8; salt_len];
         stream.read_exact(&mut client_salt).await?;
 
-        let read_subkey = if let Some(c2022) = method.as_ss2022() {
-            derive_session_subkey(c2022, master_key, &client_salt)
-        } else {
-            derive_classic_subkey(master_key, &client_salt, salt_len)?
-        };
-        let mut read_aead = SsAeadState::new(method.aead_alg(), &read_subkey)?;
-
         let mut resp_salt = vec![0_u8; salt_len];
         rand::rngs::OsRng.fill_bytes(&mut resp_salt);
-        let write_subkey = if let Some(c2022) = method.as_ss2022() {
-            derive_session_subkey(c2022, master_key, &resp_salt)
-        } else {
-            derive_classic_subkey(master_key, &resp_salt, salt_len)?
-        };
-        let mut write_aead = SsAeadState::new(method.aead_alg(), &write_subkey)?;
-
         let mut plain_read_buf = BytesMut::new();
         let mut init_resp = Vec::with_capacity(salt_len + 64);
         init_resp.extend_from_slice(&resp_salt);
 
-        let dest = if method.is_2022() {
+        let (matched_user, master_key, read_aead, write_aead, dest) = if method.is_2022() {
             let mut fixed_ct = [0_u8; 11 + 16];
             stream.read_exact(&mut fixed_ct).await?;
-            let fixed = read_aead.open(&fixed_ct)?;
-            if fixed.len() != 11 || fixed[0] != 0x00 {
-                return Err(ZurvanError::Protocol(
-                    "invalid SS-2022 client fixed header".to_owned(),
-                ));
+            let mut matched = None;
+            for (uname, key) in users {
+                let read_subkey = if let Some(c2022) = method.as_ss2022() {
+                    derive_session_subkey(c2022, key, &client_salt)
+                } else {
+                    continue;
+                };
+                if let Ok(mut candidate) = SsAeadState::new(method.aead_alg(), &read_subkey)
+                    && let Ok(fixed) = candidate.open(&fixed_ct)
+                    && fixed.len() == 11
+                    && fixed[0] == 0x00
+                {
+                    matched = Some((uname.clone(), key.clone(), candidate, fixed));
+                    break;
+                }
             }
+            let Some((uname, key, mut read_aead, fixed)) = matched else {
+                return Err(ZurvanError::Protocol(
+                    "SS-2022 authentication failed for all users".to_owned(),
+                ));
+            };
+            let write_subkey = method
+                .as_ss2022()
+                .map(|c2022| derive_session_subkey(c2022, &key, &resp_salt))
+                .ok_or_else(|| ZurvanError::Protocol("missing SS-2022 cipher".to_owned()))?;
+            let mut write_aead = SsAeadState::new(method.aead_alg(), &write_subkey)?;
             let var_len = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
             let mut var_ct = vec![0_u8; var_len + 16];
             stream.read_exact(&mut var_ct).await?;
@@ -547,14 +569,28 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             resp_fixed.extend_from_slice(&0_u16.to_be_bytes());
             let sealed_resp = write_aead.seal(&resp_fixed)?;
             init_resp.extend_from_slice(&sealed_resp);
-            addr
+            (uname, key, read_aead, write_aead, addr)
         } else {
             let mut len_ct = [0_u8; 18];
             stream.read_exact(&mut len_ct).await?;
-            let len_plain = read_aead.open(&len_ct)?;
-            if len_plain.len() != 2 {
-                return Err(ZurvanError::Protocol("invalid SS chunk len".to_owned()));
+            let mut matched = None;
+            for (uname, key) in users {
+                if let Ok(read_subkey) = derive_classic_subkey(key, &client_salt, salt_len)
+                    && let Ok(mut candidate) = SsAeadState::new(method.aead_alg(), &read_subkey)
+                    && let Ok(len_plain) = candidate.open(&len_ct)
+                    && len_plain.len() == 2
+                {
+                    matched = Some((uname.clone(), key.clone(), candidate, len_plain));
+                    break;
+                }
             }
+            let Some((uname, key, mut read_aead, len_plain)) = matched else {
+                return Err(ZurvanError::Protocol(
+                    "Shadowsocks authentication failed for all users".to_owned(),
+                ));
+            };
+            let write_subkey = derive_classic_subkey(&key, &resp_salt, salt_len)?;
+            let write_aead = SsAeadState::new(method.aead_alg(), &write_subkey)?;
             let payload_len = usize::from(u16::from_be_bytes([len_plain[0], len_plain[1]]));
             let mut body_ct = vec![0_u8; payload_len + 16];
             stream.read_exact(&mut body_ct).await?;
@@ -563,18 +599,19 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             if consumed < body.len() {
                 plain_read_buf.extend_from_slice(&body[consumed..]);
             }
-            addr
+            (uname, key, read_aead, write_aead, addr)
         };
 
         stream.write_all(&init_resp).await?;
         stream.flush().await?;
 
         Ok((
+            matched_user,
             dest,
             Self {
                 inner: stream,
                 method,
-                master_key: master_key.to_vec(),
+                master_key,
                 req_salt: client_salt,
                 write_aead,
                 read_aead: Some(read_aead),

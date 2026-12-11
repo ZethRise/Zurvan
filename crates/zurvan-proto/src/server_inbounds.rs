@@ -32,20 +32,33 @@ use crate::wireguard::{
     WgHandshakeResponder, WgTransportSession,
 };
 
+pub type ShadowsocksUserList = Arc<std::sync::RwLock<Vec<(String, Vec<u8>)>>>;
+
+pub fn derive_shadowsocks_master_key(method: ShadowsocksMethod, password: &str) -> Result<Vec<u8>> {
+    if let Some(c2022) = method.as_ss2022() {
+        decode_psk(c2022, password)
+    } else {
+        let _ = derive_classic_subkey;
+        Ok(evp_bytes_to_key(password.as_bytes(), method.key_len()))
+    }
+}
+
 pub struct ShadowsocksInbound {
     tag: String,
     bind_addr: SocketAddr,
     method: ShadowsocksMethod,
-    master_key: Vec<u8>,
+    users: ShadowsocksUserList,
     handler: Arc<dyn SessionHandler>,
 }
 
 impl std::fmt::Debug for ShadowsocksInbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.users.read().map_or(0, |g| g.len());
         f.debug_struct("ShadowsocksInbound")
             .field("tag", &self.tag)
             .field("bind_addr", &self.bind_addr)
             .field("method", &self.method)
+            .field("users", &count)
             .finish_non_exhaustive()
     }
 }
@@ -58,20 +71,39 @@ impl ShadowsocksInbound {
         password: &str,
         handler: Arc<dyn SessionHandler>,
     ) -> Result<Self> {
+        Self::new_multi(tag, bind_addr, method_name, password, &[], handler)
+    }
+
+    pub fn new_multi(
+        tag: String,
+        bind_addr: SocketAddr,
+        method_name: &str,
+        password: &str,
+        extra_users: &[(String, String)],
+        handler: Arc<dyn SessionHandler>,
+    ) -> Result<Self> {
         let method = ShadowsocksMethod::parse(method_name)?;
-        let master_key = if let Some(c2022) = method.as_ss2022() {
-            decode_psk(c2022, password)?
-        } else {
-            let _ = derive_classic_subkey;
-            evp_bytes_to_key(password.as_bytes(), method.key_len())
-        };
+        let mut list = Vec::new();
+        if !password.is_empty() {
+            list.push((
+                "default".to_owned(),
+                derive_shadowsocks_master_key(method, password)?,
+            ));
+        }
+        for (name, pw) in extra_users {
+            list.push((name.clone(), derive_shadowsocks_master_key(method, pw)?));
+        }
         Ok(Self {
             tag,
             bind_addr,
             method,
-            master_key,
+            users: Arc::new(std::sync::RwLock::new(list)),
             handler,
         })
+    }
+
+    pub fn users_handle(&self) -> (ShadowsocksMethod, ShadowsocksUserList) {
+        (self.method, Arc::clone(&self.users))
     }
 }
 
@@ -105,14 +137,17 @@ impl Inbound for ShadowsocksInbound {
                         };
                         let _ = tcp.set_nodelay(true);
                         let method = self.method;
-                        let key = self.master_key.clone();
+                        let users_ref = Arc::clone(&self.users);
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
-                            match ShadowsocksTcpStream::accept(tcp, method, &key).await {
-                                Ok((dest, ss_stream)) => {
-                                    let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                            let snapshot: Vec<(String, Vec<u8>)> =
+                                users_ref.read().map_or_else(|_| Vec::new(), |g| g.clone());
+                            match ShadowsocksTcpStream::accept_multi(tcp, method, &snapshot).await {
+                                Ok((user_name, dest, ss_stream)) => {
+                                    let mut meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                                    meta.user_id = Some(user_name.into());
                                     if let Err(err) = handler.handle_tcp(meta, Box::new(ss_stream), conn_cancel).await {
                                         debug!(tag = %tag, error = %err, "Shadowsocks session ended");
                                     }
