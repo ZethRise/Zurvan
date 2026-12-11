@@ -210,6 +210,7 @@ async fn tun_stack_negotiates_sack_permitted_and_emits_sack_blocks() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     use std::sync::Arc;
     use zurvan_common::{Network, Outbound, SessionMeta};
@@ -243,6 +244,9 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
             listen_port: vless_port,
             sniff: false,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Vless {
                 users: vec![zurvan_config::VlessUser {
                     name: Some("seed".to_owned()),
@@ -358,6 +362,9 @@ async fn live_user_hot_add_billing_and_removal_on_ss2022_inbound() {
             listen_port: ss_port,
             sniff: false,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Shadowsocks {
                 method: "2022-blake3-aes-128-gcm".to_owned(),
                 password: SecretString::new(seed_psk),
@@ -512,6 +519,9 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
                 listen_port: mieru_port,
                 sniff: false,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings: InboundSettings::Mieru {
                     username: "seed".to_owned(),
                     password: SecretString::new("seed-pw"),
@@ -524,6 +534,9 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
                 listen_port: socks_port,
                 sniff: false,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings: InboundSettings::Socks {
                     users: vec![AuthUser {
                         username: "seed".to_owned(),
@@ -537,6 +550,9 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
                 listen_port: hy2_port,
                 sniff: false,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings: InboundSettings::Hysteria2 {
                     users: vec![zurvan_config::Hysteria2User {
                         name: Some("seed".to_owned()),
@@ -554,6 +570,9 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
                 listen_port: tuic_port,
                 sniff: false,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings: InboundSettings::Tuic {
                     users: vec![zurvan_config::TuicUser {
                         name: Some("seed".to_owned()),
@@ -642,6 +661,171 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
     assert!(engine.remove_live_user("grace"));
 
     assert!(socks_ob.dial_tcp(&meta).await.is_err());
+
+    let _ = engine.shutdown(Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn vless_server_decryption_mlkem768x25519plus_ws_and_inbound_sockopt_fallbacks() {
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use zurvan_common::{Network, Outbound, SessionMeta};
+    use zurvan_config::{
+        InboundConfig, InboundFallbackConfig, InboundSettings, InboundSockoptConfig, SecretString,
+        TransportConfig, VlessUser,
+    };
+    use zurvan_proto::{VlessOutbound, VlessOutboundConfig, VlessSecurity, VlessTransport};
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                    let _ = s.flush().await;
+                }
+            });
+        }
+    });
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let vless_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let kp = zurvan_crypto::X25519Keypair::generate();
+    let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.secret_key().as_bytes());
+    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.public_bytes());
+    let dec_spec = format!("mlkem768x25519plus.xorpub.600s.{priv_b64}");
+    let enc_spec = format!("mlkem768x25519plus.xorpub.0rtt.{pub_b64}");
+    let uuid_str = "33333333-4444-5555-6666-777777777777";
+
+    let toml_sample = format!(
+        r#"
+[[inbounds]]
+tag = "vless-pq"
+type = "vless"
+listen = "127.0.0.1"
+listen_port = {vless_port}
+decryption = "{dec_spec}"
+[inbounds.sockopt]
+tcp_fast_open = true
+reuse_port = true
+[[inbounds.fallbacks]]
+dest = "127.0.0.1:8080"
+[[inbounds.users]]
+name = "pq-user"
+uuid = "{uuid_str}"
+[inbounds.transport]
+type = "ws"
+path = "/vless-pq"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#
+    );
+    let parsed_cfg =
+        zurvan_config::load_from_str(&toml_sample, Some(zurvan_config::ConfigFormat::Toml)).unwrap();
+    assert!(parsed_cfg.inbounds[0].sockopt.is_some());
+    assert_eq!(parsed_cfg.inbounds[0].fallbacks.len(), 1);
+
+    let mut cfg = Config {
+        inbounds: vec![InboundConfig {
+            tag: "vless-pq".to_owned(),
+            listen: "127.0.0.1".to_owned(),
+            listen_port: vless_port,
+            sniff: false,
+            sniff_override_destination: false,
+            sockopt: Some(InboundSockoptConfig {
+                tcp_fast_open: Some(true),
+                reuse_port: Some(true),
+                ..InboundSockoptConfig::default()
+            }),
+            finalmask: None,
+            fallbacks: vec![InboundFallbackConfig {
+                dest: "127.0.0.1:8080".to_owned(),
+                ..InboundFallbackConfig::default()
+            }],
+            settings: InboundSettings::Vless {
+                users: vec![VlessUser {
+                    name: Some("pq-user".to_owned()),
+                    uuid: SecretString::new(uuid_str),
+                    flow: None,
+                }],
+                tls: None,
+                decryption: Some(SecretString::new(dec_spec)),
+                transport: Some(TransportConfig::Ws {
+                    path: Some("/vless-pq".to_owned()),
+                    host: None,
+                    early_data_header: None,
+                    max_early_data: None,
+                }),
+            },
+        }],
+        outbounds: vec![OutboundConfig {
+            tag: "direct".to_owned(),
+            detour: None,
+            sockopt: None,
+            finalmask: None,
+            settings: OutboundSettings::Direct {
+                bind_interface: None,
+                routing_mark: None,
+                domain_strategy: None,
+            },
+        }],
+        ..Config::default()
+    };
+    cfg.route.final_outbound = Some("direct".to_owned());
+
+    let tracker = ConnectionTracker::new(TrackerConfig::default());
+    let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let ob = VlessOutbound::new(VlessOutboundConfig {
+        tag: "vless-pq-out".to_owned(),
+        server: "127.0.0.1".to_owned(),
+        server_port: vless_port,
+        uuid: *uuid::Uuid::parse_str(uuid_str).unwrap().as_bytes(),
+        flow: None,
+        encryption: Some(enc_spec),
+        security: VlessSecurity::None,
+        transport: VlessTransport::Ws {
+            path: "/vless-pq".to_owned(),
+            host: Some("127.0.0.1".to_owned()),
+        },
+        connect_timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let meta = SessionMeta::new(
+        Network::Tcp,
+        "127.0.0.1:50003".parse().unwrap(),
+        Address::from_socket_addr(echo_addr),
+        "test",
+    );
+
+    let mut s1 = ob.dial_tcp(&meta).await.unwrap();
+    s1.write_all(b"hello-pq-1rtt!").await.unwrap();
+    s1.flush().await.unwrap();
+    let mut r1 = [0_u8; 14];
+    s1.read_exact(&mut r1).await.unwrap();
+    assert_eq!(&r1, b"hello-pq-1rtt!");
+    drop(s1);
+
+    let mut s2 = ob.dial_tcp(&meta).await.unwrap();
+    s2.write_all(b"hello-pq-0rtt!").await.unwrap();
+    s2.flush().await.unwrap();
+    let mut r2 = [0_u8; 14];
+    s2.read_exact(&mut r2).await.unwrap();
+    assert_eq!(&r2, b"hello-pq-0rtt!");
+    drop(s2);
 
     let _ = engine.shutdown(Duration::from_millis(200)).await;
 }

@@ -239,6 +239,7 @@ enum KeygenKind {
     X25519,
     Reality,
     Mlkem768,
+    Vlessenc,
     Ss2022,
     Dnstt,
 }
@@ -489,6 +490,9 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 listen_port: listen_addr.port(),
                 sniff: true,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings: InboundSettings::Mixed { users: Vec::new() },
             }],
             outbounds,
@@ -513,6 +517,9 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 listen_port: listen_addr.port(),
                 sniff: true,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings: InboundSettings::Mixed { users: Vec::new() },
             }],
             outbounds: vec![OutboundConfig {
@@ -623,6 +630,9 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             listen_port: 0,
             sniff: true,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Tun {
                 interface_name: Some(tun_name.to_owned()),
                 inet4_address: "172.19.0.1/30".parse().ok(),
@@ -646,6 +656,9 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             listen_port: tproxy_port,
             sniff: true,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Tproxy {
                 network: Some("tcp,udp".to_owned()),
             },
@@ -1532,6 +1545,15 @@ fn cmd_keygen(kind: KeygenKind) -> ExitCode {
             kp.encapsulation_key_bytes().len(),
             &URL_SAFE_NO_PAD.encode(kp.encapsulation_key_bytes())[..32]
         );
+    }
+    if matches!(kind, KeygenKind::All | KeygenKind::Vlessenc) {
+        let kp = zurvan_crypto::X25519Keypair::generate();
+        let priv_b64 = URL_SAFE_NO_PAD.encode(kp.secret_key().as_bytes());
+        let pub_b64 = URL_SAFE_NO_PAD.encode(kp.public_bytes());
+        println!("vless_decryption: mlkem768x25519plus.native.600s.{priv_b64}");
+        println!("vless_encryption: mlkem768x25519plus.native.0rtt.{pub_b64}");
+        println!("vless_xorpub_dec: mlkem768x25519plus.xorpub.600s.{priv_b64}");
+        println!("vless_xorpub_enc: mlkem768x25519plus.xorpub.0rtt.{pub_b64}");
     }
     if matches!(kind, KeygenKind::All | KeygenKind::Ss2022) {
         let mut psk16 = [0_u8; 16];

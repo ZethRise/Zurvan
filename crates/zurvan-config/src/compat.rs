@@ -76,6 +76,9 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
             listen_port: mp as u16,
             sniff: true,
             sniff_override_destination: true,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Mixed { users: Vec::new() },
         });
     } else if let Some(sp) = root.get("socks-port").and_then(Value::as_u64)
@@ -87,6 +90,9 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
             listen_port: sp as u16,
             sniff: true,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Socks { users: Vec::new() },
         });
     }
@@ -480,6 +486,9 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 listen_port,
                 sniff,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings,
             });
         }
@@ -735,6 +744,9 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
                 listen_port,
                 sniff,
                 sniff_override_destination: false,
+                sockopt: None,
+                finalmask: None,
+                fallbacks: Vec::new(),
                 settings,
             });
         }

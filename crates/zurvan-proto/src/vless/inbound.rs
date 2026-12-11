@@ -8,10 +8,12 @@ use zurvan_net::{TcpListenerFactory, TcpListenerOptions};
 use zurvan_tls::{RealityAcceptOutcome, RealityServer, TlsServer};
 
 use crate::inbound::SessionHandler;
+use crate::server_transport::{ServerTransport, accept_server_transport};
 use crate::vless::codec::{
     VlessCommand, VlessResponse, VlessUserTable, read_vless_request, write_vless_response,
 };
 use crate::vless::vision::{FLOW_XTLS_RPRX_VISION, VisionStream};
+use crate::vless::xray_enc::{XrayVlessDecConfig, XrayVlessEncStream};
 
 pub enum VlessServerSecurity {
     None,
@@ -34,6 +36,9 @@ pub struct VlessInbound {
     listen: SocketAddr,
     users: Arc<VlessUserTable>,
     security: Arc<VlessServerSecurity>,
+    transport: ServerTransport,
+    decryption: Option<Arc<XrayVlessDecConfig>>,
+    finalmask_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
     handler: Arc<dyn SessionHandler>,
     listener_options: TcpListenerOptions,
 }
@@ -61,9 +66,36 @@ impl VlessInbound {
             listen,
             users: Arc::new(users),
             security: Arc::new(security),
+            transport: ServerTransport::Raw,
+            decryption: None,
+            finalmask_steps: Vec::new(),
             handler,
             listener_options: TcpListenerOptions::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_transport(mut self, transport: ServerTransport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    #[must_use]
+    pub fn with_decryption(mut self, decryption: Option<XrayVlessDecConfig>) -> Self {
+        self.decryption = decryption.map(Arc::new);
+        self
+    }
+
+    #[must_use]
+    pub fn with_finalmask(mut self, steps: Vec<zurvan_transport::TcpFinalmaskStep>) -> Self {
+        self.finalmask_steps = steps;
+        self
+    }
+
+    #[must_use]
+    pub fn with_listener_options(mut self, options: TcpListenerOptions) -> Self {
+        self.listener_options = options;
+        self
     }
 
     pub fn users_handle(&self) -> Arc<VlessUserTable> {
@@ -90,6 +122,9 @@ impl Inbound for VlessInbound {
                         let tag = self.tag.clone();
                         let users = Arc::clone(&self.users);
                         let security = Arc::clone(&self.security);
+                        let transport = self.transport.clone();
+                        let decryption = self.decryption.clone();
+                        let finalmask_steps = self.finalmask_steps.clone();
                         let handler = Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
 
@@ -100,6 +135,9 @@ impl Inbound for VlessInbound {
                                 tcp,
                                 users,
                                 security,
+                                transport,
+                                decryption,
+                                finalmask_steps,
                                 handler,
                                 conn_cancel,
                             )
@@ -116,28 +154,38 @@ impl Inbound for VlessInbound {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_vless_connection(
     tag: String,
     peer: SocketAddr,
     tcp: tokio::net::TcpStream,
     users: Arc<VlessUserTable>,
     security: Arc<VlessServerSecurity>,
+    transport: ServerTransport,
+    decryption: Option<Arc<XrayVlessDecConfig>>,
+    finalmask_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let raw_stream: BoxedStream = if finalmask_steps.is_empty() {
+        Box::new(tcp)
+    } else {
+        zurvan_transport::wrap_tcp_finalmask(Box::new(tcp), &finalmask_steps)
+    };
     let mut stream: BoxedStream = match security.as_ref() {
-        VlessServerSecurity::None => Box::new(tcp),
-        VlessServerSecurity::Tls(tls) => Box::new(tls.accept(tcp).await?),
+        VlessServerSecurity::None => raw_stream,
+        VlessServerSecurity::Tls(tls) => Box::new(tls.accept(raw_stream).await?),
         VlessServerSecurity::Reality(reality) => {
-            match reality
-                .handle_connection(Box::new(tcp), cancel.clone())
-                .await?
-            {
+            match reality.handle_connection(raw_stream, cancel.clone()).await? {
                 RealityAcceptOutcome::Authorized(s) => s,
                 RealityAcceptOutcome::FallbackCompleted { .. } => return Ok(()),
             }
         }
     };
+    stream = accept_server_transport(stream, &transport).await?;
+    if let Some(dec_cfg) = decryption {
+        stream = Box::new(XrayVlessEncStream::accept(stream, &dec_cfg).await?);
+    }
 
     let req = read_vless_request(&mut stream).await?;
     let user_entry = users

@@ -79,11 +79,61 @@ async fn handle_connection(
         return handle_websocket(stream, path_and_query, cp, cancel).await;
     }
 
-    let mut req_buf = vec![0_u8; 16 * 1024];
-    let read_n = stream.read(&mut req_buf).await.map_err(ZurvanError::Io)?;
-    let req_str = String::from_utf8_lossy(&req_buf[..read_n]);
+    let mut req_buf = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 8192];
+    let header_end = loop {
+        let read_n = stream.read(&mut chunk).await.map_err(ZurvanError::Io)?;
+        if read_n == 0 {
+            break None;
+        }
+        req_buf.extend_from_slice(&chunk[..read_n]);
+        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos);
+        }
+        if req_buf.len() > 64 * 1024 {
+            return write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                r#"{"error":"headers too large"}"#,
+            )
+            .await;
+        }
+    };
+    let Some(hdr_pos) = header_end else {
+        return Ok(());
+    };
+    let header_str = String::from_utf8_lossy(&req_buf[..hdr_pos]).into_owned();
+    let content_length: usize = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if content_length > 4 * 1024 * 1024 {
+        return write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "application/json",
+            r#"{"error":"payload too large"}"#,
+        )
+        .await;
+    }
+    let total_needed = hdr_pos + 4 + content_length;
+    while req_buf.len() < total_needed {
+        let read_n = stream.read(&mut chunk).await.map_err(ZurvanError::Io)?;
+        if read_n == 0 {
+            break;
+        }
+        req_buf.extend_from_slice(&chunk[..read_n]);
+    }
 
-    let auth_header = req_str.lines().find_map(|line| {
+    let auth_header = header_str.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
         if k.eq_ignore_ascii_case("authorization") {
             let trimmed = v.trim();
@@ -93,7 +143,9 @@ async fn handle_connection(
         }
     });
 
-    let body = req_str.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+    let body_bytes = req_buf.get(hdr_pos + 4..).unwrap_or(&[]);
+    let body_owned = String::from_utf8_lossy(body_bytes).into_owned();
+    let body = body_owned.trim();
 
     let (path, query) = path_and_query
         .split_once('?')
@@ -183,6 +235,11 @@ async fn handle_connection(
                 json!({ "proxies": proxies }).to_string(),
             )
         }
+        ("GET", "/api/v1/users") => (
+            "200 OK",
+            "application/json",
+            serde_json::to_string(&cp.list_users()).unwrap_or_else(|_| "[]".to_owned()),
+        ),
         ("POST", "/api/v1/users") => match serde_json::from_str::<DynamicUser>(body) {
             Ok(user) => {
                 cp.add_user(user);
@@ -200,6 +257,33 @@ async fn handle_connection(
             serde_json::to_string(&cp.query_user_stats(reset_flag))
                 .unwrap_or_else(|_| "[]".to_owned()),
         ),
+        ("GET", "/api/v1/stats/inbounds") => (
+            "200 OK",
+            "application/json",
+            serde_json::to_string(&cp.query_inbound_stats(reset_flag))
+                .unwrap_or_else(|_| "[]".to_owned()),
+        ),
+        ("POST", "/api/v1/reload") => {
+            match zurvan_config::load_from_str(body, Some(zurvan_config::ConfigFormat::Toml)) {
+                Ok(cfg) => match cp.trigger_reload(cfg).await {
+                    Ok(()) => (
+                        "200 OK",
+                        "application/json",
+                        json!({ "ok": true, "generation": cp.health().generation }).to_string(),
+                    ),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        json!({ "error": err.to_string() }).to_string(),
+                    ),
+                },
+                Err(err) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({ "error": err.to_string() }).to_string(),
+                ),
+            }
+        }
         ("DELETE", p) if p.starts_with("/api/v1/users/") => {
             let id = &p["/api/v1/users/".len()..];
             let removed = cp.remove_user(id);

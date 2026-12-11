@@ -97,6 +97,76 @@ impl XrayVlessEncConfig {
     }
 }
 
+type DecSessionCache = Arc<dashmap::DashMap<[u8; 16], (Instant, [u8; 64])>>;
+
+#[derive(Debug, Clone)]
+pub struct XrayVlessDecConfig {
+    pub xor_mode: u8,
+    pub ttl_secs: u16,
+    pub keys: Vec<[u8; 32]>,
+    sessions: DecSessionCache,
+}
+
+impl XrayVlessDecConfig {
+    pub fn parse(spec: &str) -> Result<Self> {
+        let parts: Vec<&str> = spec.trim().split('.').collect();
+        if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+            return Err(ZurvanError::Protocol(format!(
+                "unsupported VLESS decryption format: '{spec}'"
+            )));
+        }
+        let xor_mode = match parts[1] {
+            "native" => 0,
+            "xorpub" => 1,
+            "random" => 2,
+            other => {
+                return Err(ZurvanError::Protocol(format!(
+                    "unsupported VLESS decryption appearance: '{other}'"
+                )));
+            }
+        };
+        let ttl_secs = parts[2]
+            .trim_end_matches('s')
+            .parse::<u16>()
+            .unwrap_or(600)
+            .max(1);
+        let mut keys = Vec::new();
+        for &part in &parts[3..] {
+            if part.contains('-') && part.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                continue;
+            }
+            let decoded = URL_SAFE_NO_PAD
+                .decode(part)
+                .or_else(|_| URL_SAFE.decode(part))
+                .or_else(|_| STANDARD.decode(part))
+                .map_err(|e| {
+                    ZurvanError::Protocol(format!("invalid base64 key in VLESS decryption: {e}"))
+                })?;
+            if decoded.len() == 32 {
+                let mut arr = [0_u8; 32];
+                arr.copy_from_slice(&decoded);
+                keys.push(arr);
+            } else {
+                return Err(ZurvanError::Protocol(format!(
+                    "unexpected VLESS decryption key length: {} bytes (expected 32)",
+                    decoded.len()
+                )));
+            }
+        }
+        if keys.is_empty() {
+            return Err(ZurvanError::Protocol(
+                "VLESS decryption config contains no server private keys".to_owned(),
+            ));
+        }
+        Ok(Self {
+            xor_mode,
+            ttl_secs,
+            keys,
+            sessions: Arc::new(dashmap::DashMap::new()),
+        })
+    }
+}
+
 struct XrayAead {
     cipher: AeadCipher,
     nonce: [u8; 12],
@@ -133,6 +203,13 @@ impl XrayAead {
         let mut buf = Vec::with_capacity(plaintext.len() + 16);
         buf.extend_from_slice(plaintext);
         self.cipher.encrypt_in_place(&n, aad, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn seal_with_nonce(&self, nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(plaintext.len() + 16);
+        buf.extend_from_slice(plaintext);
+        self.cipher.encrypt_in_place(nonce, aad, &mut buf)?;
         Ok(buf)
     }
 
@@ -235,6 +312,227 @@ pub struct XrayVlessEncStream<S> {
 }
 
 impl<S: ProxyStream> XrayVlessEncStream<S> {
+    #[allow(clippy::too_many_lines)]
+    pub async fn accept(mut stream: S, config: &XrayVlessDecConfig) -> Result<Self> {
+        if config.keys.is_empty() {
+            return Err(ZurvanError::Protocol(
+                "Xray VLESS decryption requires at least one server private key".to_owned(),
+            ));
+        }
+
+        let mut iv = [0_u8; 16];
+        stream.read_exact(&mut iv).await?;
+
+        let mut nfs_key = [0_u8; 32];
+        for (idx, priv_bytes) in config.keys.iter().enumerate() {
+            let server_kp = X25519Keypair::from_secret_bytes(*priv_bytes);
+            let mut hop_bytes = [0_u8; 32];
+            stream.read_exact(&mut hop_bytes).await?;
+            if config.xor_mode > 0 {
+                let mut pub_ctr = XrayCtr::new(server_kp.public_bytes(), &iv)?;
+                pub_ctr.xor_in_place(&mut hop_bytes);
+            }
+            let hop_secret = *server_kp.diffie_hellman(&hop_bytes).as_bytes();
+            if idx == 0 {
+                nfs_key = hop_secret;
+            } else {
+                let mut mix = Vec::with_capacity(64);
+                mix.extend_from_slice(&nfs_key);
+                mix.extend_from_slice(&hop_secret);
+                nfs_key = blake3::derive_key("xray-vless-multi-relay", &mix);
+            }
+        }
+
+        let mut nfs_aead = XrayAead::new(&iv, &nfs_key)?;
+        let mut len_ct = [0_u8; 18];
+        stream.read_exact(&mut len_ct).await?;
+        let len_plain = nfs_aead.open(&len_ct, &[])?;
+        if len_plain.len() != 2 {
+            return Err(ZurvanError::Protocol(
+                "invalid Xray VLESS handshake length field".to_owned(),
+            ));
+        }
+        let body_len = usize::from(u16::from_be_bytes([len_plain[0], len_plain[1]]));
+
+        if body_len == 32 {
+            let mut ticket_ct = [0_u8; 32];
+            stream.read_exact(&mut ticket_ct).await?;
+            let ticket_plain = nfs_aead.open(&ticket_ct, &[])?;
+            if ticket_plain.len() != 16 {
+                return Err(ZurvanError::Protocol(
+                    "invalid Xray VLESS 0-RTT ticket length".to_owned(),
+                ));
+            }
+            let mut ticket = [0_u8; 16];
+            ticket.copy_from_slice(&ticket_plain);
+            let pfs_key = config
+                .sessions
+                .get(&ticket)
+                .filter(|entry| Instant::now() < entry.value().0)
+                .map(|entry| entry.value().1)
+                .ok_or_else(|| {
+                    ZurvanError::Protocol("unknown or expired Xray VLESS 0-RTT ticket".to_owned())
+                })?;
+
+            let mut united_key = Vec::with_capacity(96);
+            united_key.extend_from_slice(&pfs_key);
+            united_key.extend_from_slice(&nfs_key);
+
+            let read_aead = XrayAead::new(&ticket_ct, &united_key)?;
+            let mut server_random = [0_u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut server_random);
+            stream.write_all(&server_random).await?;
+            stream.flush().await?;
+
+            let write_aead = XrayAead::new(&server_random, &united_key)?;
+            let read_hdr_ctr = if config.xor_mode == 2 {
+                Some(XrayCtr::new(&united_key, &iv)?)
+            } else {
+                None
+            };
+            let write_hdr_ctr = if config.xor_mode == 2 {
+                Some(XrayCtr::new(&united_key, &server_random)?)
+            } else {
+                None
+            };
+            return Ok(Self {
+                inner: stream,
+                write_aead,
+                read_aead: Some(read_aead),
+                write_hdr_ctr,
+                read_hdr_ctr,
+                united_key,
+                xor_mode: config.xor_mode,
+                session_cache: None,
+                pre_write: None,
+                read_phase: ReadPhase::Header {
+                    hdr: [0_u8; 5],
+                    pos: 0,
+                },
+                plain_read_buf: BytesMut::new(),
+                wire_write_buf: BytesMut::new(),
+                pending_write_plain: 0,
+            });
+        }
+
+        if body_len != 1184 + 32 + 16 {
+            return Err(ZurvanError::Protocol(format!(
+                "unexpected Xray VLESS PFS body length: {body_len}"
+            )));
+        }
+        let mut pfs_pub_ct = vec![0_u8; body_len];
+        stream.read_exact(&mut pfs_pub_ct).await?;
+        let pfs_public_key = nfs_aead.open(&pfs_pub_ct, &[])?;
+        if pfs_public_key.len() != 1184 + 32 {
+            return Err(ZurvanError::Protocol(
+                "unexpected Xray VLESS PFS public key length".to_owned(),
+            ));
+        }
+
+        let mut pad_len_ct = [0_u8; 18];
+        stream.read_exact(&mut pad_len_ct).await?;
+        let pad_len_plain = nfs_aead.open(&pad_len_ct, &[])?;
+        if pad_len_plain.len() != 2 {
+            return Err(ZurvanError::Protocol(
+                "invalid Xray VLESS padding length".to_owned(),
+            ));
+        }
+        let pad_body_len = usize::from(u16::from_be_bytes([pad_len_plain[0], pad_len_plain[1]]));
+        if !(16..=16_384).contains(&pad_body_len) {
+            return Err(ZurvanError::Protocol(
+                "Xray VLESS padding length out of bounds".to_owned(),
+            ));
+        }
+        let mut pad_body_ct = vec![0_u8; pad_body_len];
+        stream.read_exact(&mut pad_body_ct).await?;
+        let _ = nfs_aead.open(&pad_body_ct, &[])?;
+
+        let (mlkem_ct, mlkem_ss) = MlKem768Keypair::encapsulate(&pfs_public_key[..1184])?;
+        let srv_x25519_kp = X25519Keypair::generate();
+        let mut cli_x25519_pub = [0_u8; 32];
+        cli_x25519_pub.copy_from_slice(&pfs_public_key[1184..1216]);
+        let x25519_ss = srv_x25519_kp.diffie_hellman(&cli_x25519_pub);
+
+        let mut pfs_resp_plain = Vec::with_capacity(1088 + 32);
+        pfs_resp_plain.extend_from_slice(&mlkem_ct);
+        pfs_resp_plain.extend_from_slice(srv_x25519_kp.public_bytes());
+        let enc_pfs_resp = nfs_aead.seal_with_nonce(&MAX_NONCE, &pfs_resp_plain, &[])?;
+
+        let mut pfs_key = [0_u8; 64];
+        pfs_key[..32].copy_from_slice(mlkem_ss.as_bytes());
+        pfs_key[32..64].copy_from_slice(x25519_ss.as_bytes());
+
+        let mut united_key = Vec::with_capacity(96);
+        united_key.extend_from_slice(&pfs_key);
+        united_key.extend_from_slice(&nfs_key);
+
+        let read_aead = XrayAead::new(&pfs_public_key, &united_key)?;
+        let mut write_aead = XrayAead::new(&pfs_resp_plain, &united_key)?;
+
+        let mut ticket = [0_u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut ticket);
+        ticket[0..2].copy_from_slice(&config.ttl_secs.to_be_bytes());
+        config.sessions.insert(
+            ticket,
+            (
+                Instant::now() + Duration::from_secs(u64::from(config.ttl_secs)),
+                pfs_key,
+            ),
+        );
+        let enc_ticket = write_aead.seal(&ticket, &[])?;
+        let srv_pad_plain = [0_u8; 16];
+        let srv_pad_len = (srv_pad_plain.len() + 16) as u16;
+        let enc_srv_pad_len = write_aead.seal(&srv_pad_len.to_be_bytes(), &[])?;
+        let enc_srv_pad_body = write_aead.seal(&srv_pad_plain, &[])?;
+
+        let mut resp_wire = Vec::with_capacity(
+            enc_pfs_resp.len()
+                + enc_ticket.len()
+                + enc_srv_pad_len.len()
+                + enc_srv_pad_body.len(),
+        );
+        resp_wire.extend_from_slice(&enc_pfs_resp);
+        resp_wire.extend_from_slice(&enc_ticket);
+        resp_wire.extend_from_slice(&enc_srv_pad_len);
+        resp_wire.extend_from_slice(&enc_srv_pad_body);
+        stream.write_all(&resp_wire).await?;
+        stream.flush().await?;
+
+        let read_hdr_ctr = if config.xor_mode == 2 {
+            let mut riv = [0_u8; 16];
+            riv.copy_from_slice(&pfs_public_key[..16]);
+            Some(XrayCtr::new(&united_key, &riv)?)
+        } else {
+            None
+        };
+        let write_hdr_ctr = if config.xor_mode == 2 {
+            let mut wiv = [0_u8; 16];
+            wiv.copy_from_slice(&pfs_resp_plain[..16]);
+            Some(XrayCtr::new(&united_key, &wiv)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            inner: stream,
+            write_aead,
+            read_aead: Some(read_aead),
+            write_hdr_ctr,
+            read_hdr_ctr,
+            united_key,
+            xor_mode: config.xor_mode,
+            session_cache: None,
+            pre_write: None,
+            read_phase: ReadPhase::Header {
+                hdr: [0_u8; 5],
+                pos: 0,
+            },
+            plain_read_buf: BytesMut::new(),
+            wire_write_buf: BytesMut::new(),
+            pending_write_plain: 0,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn connect(mut stream: S, config: &XrayVlessEncConfig) -> Result<Self> {
         if config.keys.is_empty() {

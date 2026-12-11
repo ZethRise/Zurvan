@@ -204,6 +204,9 @@ async fn zurvan_core_socks5_to_ssh_outbound_e2e() {
             listen_port: socks_port,
             sniff: false,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Socks { users: Vec::new() },
         }],
         outbounds: vec![OutboundConfig {
@@ -340,6 +343,9 @@ async fn zurvan_core_openssh_sshd_real_interop_e2e() {
             listen_port: socks_port,
             sniff: false,
             sniff_override_destination: false,
+            sockopt: None,
+            finalmask: None,
+            fallbacks: Vec::new(),
             settings: InboundSettings::Socks { users: Vec::new() },
         }],
         outbounds: vec![OutboundConfig {

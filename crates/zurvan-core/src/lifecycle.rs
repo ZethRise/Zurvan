@@ -1147,7 +1147,12 @@ fn spawn_live_inbound(
             live_users.insert(tag.clone(), LiveInboundUsers::Auth(ib.auth_handle()));
             Arc::new(ib)
         }
-        InboundSettings::Vless { users, tls, .. } => {
+        InboundSettings::Vless {
+            users,
+            tls,
+            decryption,
+            transport,
+        } => {
             let table = VlessUserTable::new();
             for u in users {
                 table.insert_uuid_str(
@@ -1157,7 +1162,46 @@ fn spawn_live_inbound(
                 )?;
             }
             let security = build_vless_server_security(tls.as_ref())?;
-            let ib = VlessInbound::new(tag.clone(), bind_addr, table, security, handler);
+            let srv_transport = match transport.as_ref() {
+                Some(TransportConfig::Ws { path, .. }) => ServerTransport::WebSocket {
+                    path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                },
+                Some(TransportConfig::HttpUpgrade { path, .. }) => ServerTransport::HttpUpgrade {
+                    path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                },
+                Some(TransportConfig::Xhttp { path, .. }) => ServerTransport::Xhttp {
+                    path: path.clone().unwrap_or_else(|| "/".to_owned()),
+                },
+                Some(TransportConfig::Grpc { service_name }) => ServerTransport::Grpc {
+                    service_name: service_name.clone().unwrap_or_else(|| "grpc".to_owned()),
+                },
+                _ => ServerTransport::Raw,
+            };
+            let dec_cfg = match decryption.as_ref().map(|s| s.expose().trim()) {
+                Some(spec) if !spec.is_empty() && !spec.eq_ignore_ascii_case("none") => {
+                    Some(zurvan_proto::vless::XrayVlessDecConfig::parse(spec)?)
+                }
+                _ => None,
+            };
+            let fm_steps = cfg
+                .finalmask
+                .as_ref()
+                .map(|fm| build_finalmask_steps(&fm.tcp))
+                .unwrap_or_default();
+            let mut lopts = zurvan_net::TcpListenerOptions::default();
+            if let Some(so) = &cfg.sockopt {
+                if let Some(tfo) = so.tcp_fast_open {
+                    lopts.fast_open_qlen = tfo.then_some(64);
+                }
+                if let Some(rp) = so.reuse_port {
+                    lopts.reuse_port = rp;
+                }
+            }
+            let ib = VlessInbound::new(tag.clone(), bind_addr, table, security, handler)
+                .with_transport(srv_transport)
+                .with_decryption(dec_cfg)
+                .with_finalmask(fm_steps)
+                .with_listener_options(lopts);
             live_users.insert(tag.clone(), LiveInboundUsers::Vless(ib.users_handle()));
             Arc::new(ib)
         }

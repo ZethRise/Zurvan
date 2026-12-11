@@ -157,6 +157,43 @@ pub struct FakeIpConfig {
     pub inet6_range: Option<IpNet>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundSockoptConfig {
+    #[serde(default)]
+    pub tcp_fast_open: Option<bool>,
+    #[serde(default)]
+    pub tcp_keep_alive_idle: Option<u64>,
+    #[serde(default)]
+    pub mark: Option<u32>,
+    #[serde(default)]
+    pub tproxy: Option<String>,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    #[serde(default)]
+    pub reuse_port: Option<bool>,
+    #[serde(default)]
+    pub dial_mode: Option<String>,
+    #[serde(default)]
+    pub tcp_mptcp: Option<bool>,
+    #[serde(default)]
+    pub tcp_congestion: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundFallbackConfig {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub alpn: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    pub dest: String,
+    #[serde(default)]
+    pub xver: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundConfig {
     pub tag: String,
@@ -172,6 +209,15 @@ pub struct InboundConfig {
 
     #[serde(default)]
     pub sniff_override_destination: bool,
+
+    #[serde(default)]
+    pub sockopt: Option<InboundSockoptConfig>,
+
+    #[serde(default)]
+    pub finalmask: Option<OutboundFinalmaskConfig>,
+
+    #[serde(default)]
+    pub fallbacks: Vec<InboundFallbackConfig>,
 
     #[serde(flatten)]
     pub settings: InboundSettings,
