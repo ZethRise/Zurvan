@@ -324,18 +324,49 @@ impl Inbound for MieruInbound {
                     biased;
                     () = cancel.cancelled() => break,
                     res = listener.accept() => {
-                        let (tcp, peer) = res?;
+                        let (mut tcp, peer) = res?;
                         let mtu = self.config.mtu;
                         let users_ref = Arc::clone(&self.users);
                         let handler = Arc::clone(&self.handler);
                         let tag = self.config.tag.clone();
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
-                            let active_key = users_ref
-                                .iter()
-                                .next()
-                                .map_or(key, |e| derive_mieru_key(e.key(), e.value()));
-                            let mut stream = MieruStream::new(tcp, active_key, mtu);
+                            let mut frame_hdr = [0_u8; 2];
+                            if tcp.read_exact(&mut frame_hdr).await.is_err() {
+                                return;
+                            }
+                            let frame_len = usize::from(u16::from_be_bytes(frame_hdr));
+                            if !(16..=32_768).contains(&frame_len) {
+                                return;
+                            }
+                            let mut ct = vec![0_u8; frame_len];
+                            if tcp.read_exact(&mut ct).await.is_err() {
+                                return;
+                            }
+                            let nonce0 = MieruStream::<tokio::net::TcpStream>::nonce_bytes(0);
+                            let mut matched: Option<(String, [u8; 32])> = None;
+                            for entry in users_ref.iter() {
+                                let k = derive_mieru_key(entry.key(), entry.value());
+                                let cipher = ChaCha20Poly1305::new((&k).into());
+                                if cipher.decrypt(Nonce::from_slice(&nonce0), ct.as_slice()).is_ok() {
+                                    matched = Some((entry.key().clone(), k));
+                                    break;
+                                }
+                            }
+                            if matched.is_none() {
+                                let cipher = ChaCha20Poly1305::new((&key).into());
+                                if cipher.decrypt(Nonce::from_slice(&nonce0), ct.as_slice()).is_ok() {
+                                    matched = Some(("default".to_owned(), key));
+                                }
+                            }
+                            let Some((user_name, active_key)) = matched else {
+                                return;
+                            };
+                            let mut prefix = Vec::with_capacity(2 + frame_len);
+                            prefix.extend_from_slice(&frame_hdr);
+                            prefix.extend_from_slice(&ct);
+                            let prefixed = crate::inbound::PrefixedStream::new(prefix, tcp);
+                            let mut stream = MieruStream::new(prefixed, active_key, mtu);
                             let mut len_b = [0_u8; 2];
                             if stream.read_exact(&mut len_b).await.is_err() {
                                 return;
@@ -346,7 +377,8 @@ impl Inbound for MieruInbound {
                             }
                             let dest_str = String::from_utf8_lossy(&dest_b);
                             let Ok(dest) = dest_str.parse::<Address>() else { return };
-                            let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                            let mut meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                            meta.user_id = Some(user_name.into());
                             let _ = handler.handle_tcp(meta, Box::new(stream), conn_cancel).await;
                         });
                     }

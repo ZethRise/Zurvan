@@ -555,6 +555,7 @@ enum LiveInboundUsers {
     NamedSecret(zurvan_proto::server_inbounds::NamedSecretMap),
     Tuic(zurvan_proto::server_inbounds::TuicUserList),
     WireGuard(zurvan_proto::server_inbounds::WireGuardPeerList),
+    Auth(Arc<zurvan_proto::AuthStore>),
 }
 
 pub struct ZurvanEngine {
@@ -778,6 +779,10 @@ impl ZurvanEngine {
                 }
                 Ok(())
             }
+            LiveInboundUsers::Auth(store) => {
+                store.insert_live(id.to_owned(), credential.to_owned());
+                Ok(())
+            }
         }
     }
 
@@ -841,6 +846,11 @@ impl ZurvanEngine {
                         if g.len() < before {
                             removed = true;
                         }
+                    }
+                }
+                LiveInboundUsers::Auth(store) => {
+                    if store.remove(id) {
+                        removed = true;
                     }
                 }
             }
@@ -1115,21 +1125,27 @@ fn spawn_live_inbound(
             for u in users {
                 auth.insert(u.username.clone(), u.password.expose());
             }
-            Arc::new(MixedInbound::new(tag.clone(), bind_addr, auth, handler))
+            let ib = MixedInbound::new(tag.clone(), bind_addr, auth, handler);
+            live_users.insert(tag.clone(), LiveInboundUsers::Auth(ib.auth_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Socks { users } => {
             let mut auth = AuthStore::new();
             for u in users {
                 auth.insert(u.username.clone(), u.password.expose());
             }
-            Arc::new(Socks5Inbound::new(tag.clone(), bind_addr, auth, handler))
+            let ib = Socks5Inbound::new(tag.clone(), bind_addr, auth, handler);
+            live_users.insert(tag.clone(), LiveInboundUsers::Auth(ib.auth_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Http { users } => {
             let mut auth = AuthStore::new();
             for u in users {
                 auth.insert(u.username.clone(), u.password.expose());
             }
-            Arc::new(HttpInbound::new(tag.clone(), bind_addr, auth, handler))
+            let ib = HttpInbound::new(tag.clone(), bind_addr, auth, handler);
+            live_users.insert(tag.clone(), LiveInboundUsers::Auth(ib.auth_handle()));
+            Arc::new(ib)
         }
         InboundSettings::Vless { users, tls, .. } => {
             let table = VlessUserTable::new();

@@ -470,3 +470,178 @@ async fn live_multi_user_auth_and_removal_for_dns_tunnel() {
         .unwrap();
     assert!(verify_dns_tunnel_auth(&mut bad_srv, &users).await.is_err());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inbounds() {
+    use std::sync::Arc;
+    use zurvan_common::{Network, Outbound, SessionMeta};
+    use zurvan_config::{AuthUser, InboundConfig, InboundSettings, SecretString};
+    use zurvan_proto::{MieruOutbound, MieruOutboundConfig, Socks5Outbound, Socks5OutboundConfig};
+
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                    let _ = s.flush().await;
+                }
+            });
+        }
+    });
+
+    let free_port = || {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        p.local_addr().unwrap().port()
+    };
+    let mieru_port = free_port();
+    let socks_port = free_port();
+    let hy2_port = free_port();
+    let tuic_port = free_port();
+
+    let mut cfg = Config {
+        inbounds: vec![
+            InboundConfig {
+                tag: "mieru-in".to_owned(),
+                listen: "127.0.0.1".to_owned(),
+                listen_port: mieru_port,
+                sniff: false,
+                sniff_override_destination: false,
+                settings: InboundSettings::Mieru {
+                    username: "seed".to_owned(),
+                    password: SecretString::new("seed-pw"),
+                    mtu: 1400,
+                },
+            },
+            InboundConfig {
+                tag: "socks-in".to_owned(),
+                listen: "127.0.0.1".to_owned(),
+                listen_port: socks_port,
+                sniff: false,
+                sniff_override_destination: false,
+                settings: InboundSettings::Socks {
+                    users: vec![AuthUser {
+                        username: "seed".to_owned(),
+                        password: SecretString::new("seed-pw"),
+                    }],
+                },
+            },
+            InboundConfig {
+                tag: "hy2-in".to_owned(),
+                listen: "127.0.0.1".to_owned(),
+                listen_port: hy2_port,
+                sniff: false,
+                sniff_override_destination: false,
+                settings: InboundSettings::Hysteria2 {
+                    users: vec![zurvan_config::Hysteria2User {
+                        name: Some("seed".to_owned()),
+                        password: SecretString::new("seed-hy2"),
+                    }],
+                    up_mbps: Some(100),
+                    down_mbps: Some(100),
+                    obfs: None,
+                    tls: None,
+                },
+            },
+            InboundConfig {
+                tag: "tuic-in".to_owned(),
+                listen: "127.0.0.1".to_owned(),
+                listen_port: tuic_port,
+                sniff: false,
+                sniff_override_destination: false,
+                settings: InboundSettings::Tuic {
+                    users: vec![zurvan_config::TuicUser {
+                        name: Some("seed".to_owned()),
+                        uuid: SecretString::new("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                        password: SecretString::new("seed-tuic"),
+                    }],
+                    congestion_control: None,
+                    tls: None,
+                },
+            },
+        ],
+        outbounds: vec![OutboundConfig {
+            tag: "direct".to_owned(),
+            detour: None,
+            sockopt: None,
+            finalmask: None,
+            settings: OutboundSettings::Direct {
+                bind_interface: None,
+                routing_mark: None,
+                domain_strategy: None,
+            },
+        }],
+        ..Config::default()
+    };
+    cfg.route.final_outbound = Some("direct".to_owned());
+
+    let tracker = ConnectionTracker::new(TrackerConfig::default());
+    let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    engine.add_live_user("mieru-in", "dave", "dave-secret").unwrap();
+    engine.add_live_user("socks-in", "eve", "eve-secret").unwrap();
+    engine.add_live_user("hy2-in", "frank", "frank-pw").unwrap();
+    engine
+        .add_live_user("tuic-in", "grace", "22222222-3333-4444-5555-666666666666:grace-pw")
+        .unwrap();
+
+    let meta = SessionMeta::new(
+        Network::Tcp,
+        "127.0.0.1:50002".parse().unwrap(),
+        Address::from_socket_addr(echo_addr),
+        "test",
+    );
+
+    let mieru_ob = MieruOutbound::new(MieruOutboundConfig {
+        tag: "mieru-out".to_owned(),
+        server: "127.0.0.1".to_owned(),
+        server_port: mieru_port,
+        username: "dave".to_owned(),
+        password: "dave-secret".to_owned(),
+        mtu: 1400,
+        connect_timeout: Duration::from_secs(3),
+    });
+    let mut ms = mieru_ob.dial_tcp(&meta).await.unwrap();
+    ms.write_all(b"hello-mieru!").await.unwrap();
+    ms.flush().await.unwrap();
+    let mut mrep = [0_u8; 12];
+    ms.read_exact(&mut mrep).await.unwrap();
+    assert_eq!(&mrep, b"hello-mieru!");
+    drop(ms);
+
+    let socks_ob = Socks5Outbound::new(Socks5OutboundConfig {
+        tag: "socks-out".to_owned(),
+        server: "127.0.0.1".to_owned(),
+        server_port: socks_port,
+        username: Some("eve".to_owned()),
+        password: Some("eve-secret".to_owned()),
+        connect_timeout: Duration::from_secs(3),
+    });
+    let mut ss = socks_ob.dial_tcp(&meta).await.unwrap();
+    ss.write_all(b"hello-socks!").await.unwrap();
+    ss.flush().await.unwrap();
+    let mut srep = [0_u8; 12];
+    ss.read_exact(&mut srep).await.unwrap();
+    assert_eq!(&srep, b"hello-socks!");
+    drop(ss);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stats = engine.query_user_stats(true);
+    let dave = stats.iter().find(|(n, _, _)| n == "dave").unwrap();
+    assert!(dave.1 >= 12 && dave.2 >= 12);
+
+    assert!(engine.remove_live_user("dave"));
+    assert!(engine.remove_live_user("eve"));
+    assert!(engine.remove_live_user("frank"));
+    assert!(engine.remove_live_user("grace"));
+
+    assert!(socks_ob.dial_tcp(&meta).await.is_err());
+
+    let _ = engine.shutdown(Duration::from_millis(200)).await;
+}

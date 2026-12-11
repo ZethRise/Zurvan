@@ -2,7 +2,6 @@ pub mod http;
 pub mod mixed;
 pub mod socks5;
 
-use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ pub use socks5::{Socks5Inbound, decode_socks5_udp_packet, encode_socks5_udp_pack
 
 #[derive(Debug, Clone, Default)]
 pub struct AuthStore {
-    users: HashMap<String, String>,
+    users: Arc<dashmap::DashMap<String, String>>,
 }
 
 impl AuthStore {
@@ -32,7 +31,15 @@ impl AuthStore {
     }
 
     pub fn insert(&mut self, username: impl Into<String>, password: impl Into<String>) {
+        self.insert_live(username, password);
+    }
+
+    pub fn insert_live(&self, username: impl Into<String>, password: impl Into<String>) {
         self.users.insert(username.into(), password.into());
+    }
+
+    pub fn remove(&self, username: &str) -> bool {
+        self.users.remove(username).is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -43,7 +50,7 @@ impl AuthStore {
         let Some(expected) = self.users.get(username) else {
             return false;
         };
-        expected.as_bytes().ct_eq(password.as_bytes()).into()
+        expected.value().as_bytes().ct_eq(password.as_bytes()).into()
     }
 }
 

@@ -49,6 +49,10 @@ impl MixedInbound {
         self.listener_options = options;
         self
     }
+
+    pub fn auth_handle(&self) -> Arc<AuthStore> {
+        Arc::clone(&self.auth)
+    }
 }
 
 impl Inbound for MixedInbound {
