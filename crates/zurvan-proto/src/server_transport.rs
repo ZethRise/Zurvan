@@ -2,10 +2,12 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{BoxedStream, ProxyStream, Result, ZurvanError};
-use zurvan_transport::{WsConfig, WsStream};
+use zurvan_transport::{
+    WsConfig, WsStream, decode_grpc_gun_frame, encode_grpc_gun_frame,
+};
 
 #[derive(Debug, Clone, Default)]
 pub enum ServerTransport {
@@ -69,38 +71,57 @@ impl ProxyStream for PrefixedStream {}
 struct H2ServerProxyStream {
     recv: h2::RecvStream,
     send: h2::SendStream<Bytes>,
+    raw_in: BytesMut,
     read_buf: BytesMut,
     grpc_framing: bool,
 }
 
 impl AsyncRead for H2ServerProxyStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.read_buf.is_empty() {
-            let take = self.read_buf.len().min(buf.remaining());
-            let chunk = self.read_buf.split_to(take);
-            buf.put_slice(&chunk);
-            return Poll::Ready(Ok(()));
-        }
-        match self.recv.poll_data(cx) {
-            Poll::Ready(Some(Ok(mut data))) => {
-                let _ = self.recv.flow_control().release_capacity(data.len());
-                if self.grpc_framing && data.len() >= 5 {
-                    data.advance(5);
-                }
-                let take = data.len().min(buf.remaining());
-                buf.put_slice(&data[..take]);
-                if take < data.len() {
-                    self.read_buf.extend_from_slice(&data[take..]);
-                }
-                Poll::Ready(Ok(()))
+        let this = self.get_mut();
+        loop {
+            if !this.read_buf.is_empty() {
+                let take = this.read_buf.len().min(buf.remaining());
+                let chunk = this.read_buf.split_to(take);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Err(io::Error::other(err.to_string()))),
-            Poll::Ready(None) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Pending,
+            if this.grpc_framing {
+                match decode_grpc_gun_frame(&mut this.raw_in) {
+                    Ok(Some(payload)) => {
+                        this.read_buf.extend_from_slice(&payload);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    }
+                }
+            }
+            match this.recv.poll_data(cx) {
+                Poll::Ready(Some(Ok(data))) => {
+                    let _ = this.recv.flow_control().release_capacity(data.len());
+                    if this.grpc_framing {
+                        this.raw_in.extend_from_slice(&data);
+                    } else {
+                        let take = data.len().min(buf.remaining());
+                        buf.put_slice(&data[..take]);
+                        if take < data.len() {
+                            this.read_buf.extend_from_slice(&data[take..]);
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Err(io::Error::other(err.to_string())));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 }
@@ -115,11 +136,7 @@ impl AsyncWrite for H2ServerProxyStream {
             return Poll::Ready(Ok(0));
         }
         let payload = if self.grpc_framing {
-            let mut framed = BytesMut::with_capacity(5 + buf.len());
-            framed.extend_from_slice(&[0_u8]);
-            framed.extend_from_slice(&(buf.len() as u32).to_be_bytes());
-            framed.extend_from_slice(buf);
-            framed.freeze()
+            encode_grpc_gun_frame(buf)
         } else {
             Bytes::copy_from_slice(buf)
         };
@@ -134,7 +151,13 @@ impl AsyncWrite for H2ServerProxyStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let _ = self.send.send_data(Bytes::new(), true);
+        if self.grpc_framing {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let _ = self.send.send_trailers(trailers);
+        } else {
+            let _ = self.send.send_data(Bytes::new(), true);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -252,6 +275,7 @@ async fn accept_h2_transport(
     Ok(Box::new(H2ServerProxyStream {
         recv,
         send,
+        raw_in: BytesMut::with_capacity(8192),
         read_buf: BytesMut::new(),
         grpc_framing,
     }))
