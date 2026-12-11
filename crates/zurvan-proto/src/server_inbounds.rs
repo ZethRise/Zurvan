@@ -378,6 +378,7 @@ pub struct Hysteria2Inbound {
     bind_addr: SocketAddr,
     cert_resolver: Arc<SniCertResolver>,
     up_mbps: Option<u64>,
+    obfs_password: Option<String>,
     users: NamedSecretMap,
     handler: Arc<dyn SessionHandler>,
 }
@@ -405,9 +406,16 @@ impl Hysteria2Inbound {
             bind_addr,
             cert_resolver,
             up_mbps,
+            obfs_password: None,
             users: Arc::new(dashmap::DashMap::new()),
             handler,
         }
+    }
+
+    #[must_use]
+    pub fn with_obfs_password(mut self, password: Option<String>) -> Self {
+        self.obfs_password = password.filter(|s| !s.is_empty());
+        self
     }
 
     #[must_use]
@@ -448,6 +456,7 @@ impl Inbound for Hysteria2Inbound {
             let opts = QuicOptions {
                 congestion: cc,
                 alpn: vec![b"h3".to_vec()],
+                salamander_password: self.obfs_password.clone(),
                 ..QuicOptions::default()
             };
             let endpoint =

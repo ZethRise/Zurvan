@@ -47,6 +47,7 @@ pub use mux::{
 pub use quic::{
     BrutalConfig, BrutalController, QuicBiStream, QuicCongestionControl, QuicOptions,
     bind_quic_client, bind_quic_server, build_transport_config, migrate_quic_endpoint,
+    parse_port_hopping_spec,
 };
 pub use ws::{WsConfig, WsStream};
 pub use xhttp::{

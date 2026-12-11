@@ -387,6 +387,9 @@ pub struct Hysteria2OutboundConfig {
     pub server_name: String,
     pub up_mbps: Option<u64>,
     pub down_mbps: Option<u64>,
+    pub obfs_password: Option<String>,
+    pub hop_ports: Vec<u16>,
+    pub hop_interval: std::time::Duration,
     pub connect_timeout: std::time::Duration,
 }
 
@@ -639,6 +642,10 @@ impl Hysteria2Outbound {
         let quic_opts = QuicOptions {
             congestion: cc,
             alpn: vec![b"h3".to_vec()],
+            salamander_password: self.config.obfs_password.clone(),
+            hop_ports: self.config.hop_ports.clone(),
+            hop_interval: self.config.hop_interval,
+            logical_server_port: self.config.server_port,
             ..QuicOptions::default()
         };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);

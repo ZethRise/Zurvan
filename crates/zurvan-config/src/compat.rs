@@ -190,6 +190,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                     up_mbps: item.get("up").and_then(Value::as_u64),
                     down_mbps: item.get("down").and_then(Value::as_u64),
                     obfs: None,
+                    ports: item.get("ports").and_then(Value::as_str).map(str::to_owned),
+                    hop_interval: None,
                     tls: Some(TlsClientConfig {
                         enabled: true,
                         server_name: sni,
@@ -543,6 +545,8 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                     up_mbps: item.get("up_mbps").and_then(Value::as_u64),
                     down_mbps: item.get("down_mbps").and_then(Value::as_u64),
                     obfs: None,
+                    ports: item.get("server_ports").and_then(Value::as_str).map(str::to_owned),
+                    hop_interval: None,
                     tls: parse_sb_tls(item.get("tls")),
                 },
                 "tuic" => OutboundSettings::Tuic {

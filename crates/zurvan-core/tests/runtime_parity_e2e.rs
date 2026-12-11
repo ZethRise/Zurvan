@@ -561,6 +561,7 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
                     up_mbps: Some(100),
                     down_mbps: Some(100),
                     obfs: None,
+                    ports: None,
                     tls: None,
                 },
             },

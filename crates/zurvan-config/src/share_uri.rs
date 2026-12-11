@@ -247,6 +247,15 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                 up_mbps: params.get("upmbps").and_then(|v| v.parse().ok()),
                 down_mbps: params.get("downmbps").and_then(|v| v.parse().ok()),
                 obfs,
+                ports: params
+                    .get("mport")
+                    .or_else(|| params.get("ports"))
+                    .filter(|s| !s.is_empty())
+                    .cloned(),
+                hop_interval: params
+                    .get("hop_interval")
+                    .or_else(|| params.get("hop-interval"))
+                    .and_then(|v| v.parse().ok()),
                 tls: build_tls(true),
             }
         }

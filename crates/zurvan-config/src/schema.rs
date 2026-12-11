@@ -293,6 +293,8 @@ pub enum InboundSettings {
         #[serde(default)]
         obfs: Option<Hysteria2ObfsConfig>,
         #[serde(default)]
+        ports: Option<String>,
+        #[serde(default)]
         tls: Option<TlsServerConfig>,
     },
     Tuic {
@@ -733,6 +735,10 @@ pub enum OutboundSettings {
         down_mbps: Option<u64>,
         #[serde(default)]
         obfs: Option<Hysteria2ObfsConfig>,
+        #[serde(default)]
+        ports: Option<String>,
+        #[serde(default)]
+        hop_interval: Option<u64>,
         #[serde(default)]
         tls: Option<TlsClientConfig>,
     },

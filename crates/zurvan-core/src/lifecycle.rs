@@ -1341,6 +1341,7 @@ fn spawn_live_inbound(
         InboundSettings::Hysteria2 {
             users,
             up_mbps,
+            obfs,
             tls,
             ..
         } => {
@@ -1355,7 +1356,13 @@ fn spawn_live_inbound(
                     )
                 })
                 .collect();
+            let obfs_pw = obfs
+                .as_ref()
+                .filter(|o| o.kind.eq_ignore_ascii_case("salamander"))
+                .map(|o| o.password.expose().to_owned())
+                .filter(|s| !s.is_empty());
             let ib = Hysteria2Inbound::new(tag.clone(), bind_addr, resolver, *up_mbps, handler)
+                .with_obfs_password(obfs_pw)
                 .with_named_users(&named);
             live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
             Arc::new(ib)
@@ -2617,21 +2624,38 @@ fn build_outbounds_full(
                 password,
                 up_mbps,
                 down_mbps,
+                obfs,
+                ports,
+                hop_interval,
                 tls,
-                ..
-            } => Arc::new(Hysteria2Outbound::new(Hysteria2OutboundConfig {
-                tag: ob.tag.clone(),
-                server: server.clone(),
-                server_port: *server_port,
-                password: password.expose().to_owned(),
-                server_name: tls
+            } => {
+                let obfs_password = obfs
                     .as_ref()
-                    .and_then(|t| t.server_name.clone())
-                    .unwrap_or_else(|| server.clone()),
-                up_mbps: *up_mbps,
-                down_mbps: *down_mbps,
-                connect_timeout: Duration::from_secs(10),
-            })),
+                    .filter(|o| o.kind.eq_ignore_ascii_case("salamander"))
+                    .map(|o| o.password.expose().to_owned())
+                    .filter(|s| !s.is_empty());
+                let hop_ports = ports
+                    .as_deref()
+                    .map(zurvan_transport::parse_port_hopping_spec)
+                    .unwrap_or_default();
+                let hop_secs = hop_interval.unwrap_or(30).max(5);
+                Arc::new(Hysteria2Outbound::new(Hysteria2OutboundConfig {
+                    tag: ob.tag.clone(),
+                    server: server.clone(),
+                    server_port: *server_port,
+                    password: password.expose().to_owned(),
+                    server_name: tls
+                        .as_ref()
+                        .and_then(|t| t.server_name.clone())
+                        .unwrap_or_else(|| server.clone()),
+                    up_mbps: *up_mbps,
+                    down_mbps: *down_mbps,
+                    obfs_password,
+                    hop_ports,
+                    hop_interval: Duration::from_secs(hop_secs),
+                    connect_timeout: Duration::from_secs(10),
+                }))
+            }
             OutboundSettings::Tuic {
                 server,
                 server_port,

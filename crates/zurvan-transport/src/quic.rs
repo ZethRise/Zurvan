@@ -1,21 +1,28 @@
 use std::any::Any;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use blake2::Digest as _;
+use blake2::digest::consts::U32;
 use quinn::congestion::{BbrConfig, Controller, ControllerFactory, CubicConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
-    ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, TransportConfig,
-    VarInt,
+    AsyncUdpSocket, ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig,
+    TransportConfig, UdpPoller, VarInt,
 };
+use rand::Rng as _;
+use rand::RngCore as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 use zurvan_net::{UdpSocketFactory, UdpSocketOptions};
 use zurvan_tls::{SniCertResolver, pq_crypto_provider};
+
+type Blake2b256 = blake2::Blake2b<U32>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuicCongestionControl {
@@ -39,6 +46,10 @@ pub struct QuicOptions {
 
     pub enable_datagrams: bool,
     pub alpn: Vec<Vec<u8>>,
+    pub salamander_password: Option<String>,
+    pub hop_ports: Vec<u16>,
+    pub hop_interval: Duration,
+    pub logical_server_port: u16,
 }
 
 impl Default for QuicOptions {
@@ -51,6 +62,205 @@ impl Default for QuicOptions {
             udp_send_buffer: 4 * 1024 * 1024,
             enable_datagrams: true,
             alpn: vec![b"h3".to_vec()],
+            salamander_password: None,
+            hop_ports: Vec::new(),
+            hop_interval: Duration::from_secs(30),
+            logical_server_port: 0,
+        }
+    }
+}
+
+pub fn parse_port_hopping_spec(spec: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for part in spec.split([',', ';', ' ']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = trimmed.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
+                && start > 0
+                && end > 0
+            {
+                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                for p in lo..=hi {
+                    ports.push(p);
+                }
+            }
+        } else if let Ok(p) = trimmed.parse::<u16>()
+            && p > 0
+        {
+            ports.push(p);
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn salamander_derive_key(password: &[u8], salt: [u8; 8]) -> [u8; 32] {
+    let mut hasher = Blake2b256::new();
+    hasher.update(password);
+    hasher.update(salt);
+    let digest = hasher.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    out
+}
+
+#[derive(Debug)]
+struct QuicUdpTransform {
+    inner: Arc<dyn AsyncUdpSocket>,
+    salamander_key: Option<Vec<u8>>,
+    hop_ports: Vec<u16>,
+    hop_interval: Duration,
+    logical_server_port: u16,
+    current_hop_port: AtomicU16,
+    last_hop: Mutex<Instant>,
+}
+
+impl QuicUdpTransform {
+    fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        salamander_password: Option<&str>,
+        hop_ports: Vec<u16>,
+        hop_interval: Duration,
+        logical_server_port: u16,
+    ) -> Self {
+        let initial_port = if hop_ports.is_empty() {
+            logical_server_port
+        } else {
+            let idx = rand::thread_rng().gen_range(0..hop_ports.len());
+            hop_ports[idx]
+        };
+        let salamander_key = salamander_password
+            .map(str::as_bytes)
+            .filter(|b| !b.is_empty())
+            .map(ToOwned::to_owned);
+        Self {
+            inner,
+            salamander_key,
+            hop_ports,
+            hop_interval: hop_interval.max(Duration::from_secs(5)),
+            logical_server_port,
+            current_hop_port: AtomicU16::new(initial_port),
+            last_hop: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn active_hop_port(&self) -> Option<u16> {
+        if self.hop_ports.is_empty() {
+            return None;
+        }
+        if let Ok(mut last) = self.last_hop.lock()
+            && last.elapsed() >= self.hop_interval
+        {
+            let idx = rand::thread_rng().gen_range(0..self.hop_ports.len());
+            let next = self.hop_ports[idx];
+            self.current_hop_port.store(next, Ordering::Relaxed);
+            *last = Instant::now();
+            return Some(next);
+        }
+        Some(self.current_hop_port.load(Ordering::Relaxed))
+    }
+}
+
+impl AsyncUdpSocket for QuicUdpTransform {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let mut destination = transmit.destination;
+        if let Some(port) = self.active_hop_port()
+            && port > 0
+        {
+            destination.set_port(port);
+        }
+
+        if let Some(ref pw) = self.salamander_key {
+            let mut salt = [0_u8; 8];
+            rand::thread_rng().fill_bytes(&mut salt);
+            let key = salamander_derive_key(pw, salt);
+            let mut obfs = Vec::with_capacity(8 + transmit.contents.len());
+            obfs.extend_from_slice(&salt);
+            for (idx, &b) in transmit.contents.iter().enumerate() {
+                obfs.push(b ^ key[idx & 31]);
+            }
+            let rewritten = quinn::udp::Transmit {
+                destination,
+                ecn: transmit.ecn,
+                contents: &obfs,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&rewritten)
+        } else {
+            let rewritten = quinn::udp::Transmit {
+                destination,
+                ecn: transmit.ecn,
+                contents: transmit.contents,
+                segment_size: transmit.segment_size,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&rewritten)
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Ok(count)) => {
+                for i in 0..count {
+                    if !self.hop_ports.is_empty() && self.logical_server_port > 0 {
+                        meta[i].addr.set_port(self.logical_server_port);
+                    }
+                    if let Some(ref pw) = self.salamander_key {
+                        let wire_len = meta[i].len;
+                        let buf = &mut bufs[i];
+                        if wire_len > 8 && wire_len <= buf.len() {
+                            let mut salt = [0_u8; 8];
+                            salt.copy_from_slice(&buf[..8]);
+                            let key = salamander_derive_key(pw, salt);
+                            let plain_len = wire_len - 8;
+                            for j in 0..plain_len {
+                                buf[j] = buf[j + 8] ^ key[j & 31];
+                            }
+                            meta[i].len = plain_len;
+                            meta[i].stride = plain_len;
+                        } else {
+                            meta[i].len = 0;
+                            meta[i].stride = 0;
+                        }
+                    }
+                }
+                Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        if self.salamander_key.is_some() || !self.hop_ports.is_empty() {
+            1
+        } else {
+            self.inner.max_transmit_segments()
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        if self.salamander_key.is_some() {
+            1
+        } else {
+            self.inner.max_receive_segments()
         }
     }
 }
@@ -232,13 +442,35 @@ pub fn bind_quic_server(
 
     let runtime = quinn::default_runtime()
         .ok_or_else(|| ZurvanError::Other("no async runtime available for quinn".to_owned()))?;
-    Endpoint::new(
-        EndpointConfig::default(),
-        Some(server_cfg),
-        std_udp,
-        runtime,
-    )
-    .map_err(ZurvanError::Io)
+    if options
+        .salamander_password
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        let raw_sock = runtime.wrap_udp_socket(std_udp).map_err(ZurvanError::Io)?;
+        let wrapped = Arc::new(QuicUdpTransform::new(
+            raw_sock,
+            options.salamander_password.as_deref(),
+            Vec::new(),
+            options.hop_interval,
+            0,
+        ));
+        Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            wrapped,
+            runtime,
+        )
+        .map_err(ZurvanError::Io)
+    } else {
+        Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            std_udp,
+            runtime,
+        )
+        .map_err(ZurvanError::Io)
+    }
 }
 
 pub fn bind_quic_client(
@@ -281,8 +513,26 @@ pub fn bind_quic_client(
 
     let runtime = quinn::default_runtime()
         .ok_or_else(|| ZurvanError::Other("no async runtime available for quinn".to_owned()))?;
-    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, std_udp, runtime)
-        .map_err(ZurvanError::Io)?;
+    let mut endpoint = if options
+        .salamander_password
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || !options.hop_ports.is_empty()
+    {
+        let raw_sock = runtime.wrap_udp_socket(std_udp).map_err(ZurvanError::Io)?;
+        let wrapped = Arc::new(QuicUdpTransform::new(
+            raw_sock,
+            options.salamander_password.as_deref(),
+            options.hop_ports.clone(),
+            options.hop_interval,
+            options.logical_server_port,
+        ));
+        Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
+            .map_err(ZurvanError::Io)?
+    } else {
+        Endpoint::new(EndpointConfig::default(), None, std_udp, runtime)
+            .map_err(ZurvanError::Io)?
+    };
     endpoint.set_default_client_config(client_cfg);
     Ok(endpoint)
 }
