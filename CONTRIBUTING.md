@@ -101,4 +101,4 @@ Do **not** report security vulnerabilities in public issues. Follow `SECURITY.md
 
 ## License
 
-By contributing to Zurvan, you agree that your contributions will be licensed under the **Mozilla Public License 2.0 (MPL-2.0)** (see `LICENSE`).
+By contributing to Zurvan, you agree that your contributions will be licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see `LICENSE`).
