@@ -184,7 +184,7 @@ impl RealityServer {
         cancel: CancellationToken,
     ) -> Result<RealityAcceptOutcome> {
         let mut peek_buf = vec![0_u8; MAX_CLIENT_HELLO_BYTES];
-        let n =
+        let mut total_read =
             match tokio::time::timeout(self.config.handshake_timeout, stream.read(&mut peek_buf))
                 .await
             {
@@ -198,7 +198,19 @@ impl RealityServer {
                     });
                 }
             };
-        peek_buf.truncate(n);
+        if total_read >= 5 && peek_buf[0] == 0x16 {
+            let expected_total = 5 + usize::from(u16::from_be_bytes([peek_buf[3], peek_buf[4]]));
+            if expected_total <= MAX_CLIENT_HELLO_BYTES && expected_total > total_read {
+                let rem = &mut peek_buf[total_read..expected_total];
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(self.config.handshake_timeout, stream.read_exact(rem))
+                        .await
+                {
+                    total_read = expected_total;
+                }
+            }
+        }
+        peek_buf.truncate(total_read);
 
         if let Some((auth_key, sni)) = self.try_authenticate_client_hello(&peek_buf) {
             let cert_key = build_reality_ed25519_certified_key(&sni, auth_key.as_bytes())?;

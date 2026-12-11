@@ -312,8 +312,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         let cmd = match tls_state {
             InnerTlsState::ApplicationData => {
                 this.tx_direct = true;
-                this.tx_pending_tls_direct = true;
-                VisionCommand::PaddingDirect
+                if this.tls_bypass.is_some() {
+                    this.tx_pending_tls_direct = true;
+                    VisionCommand::PaddingDirect
+                } else {
+                    VisionCommand::PaddingEnd
+                }
             }
             InnerTlsState::Handshake if this.tx_blocks_padded < 6 => VisionCommand::PaddingContinue,
             _ => {

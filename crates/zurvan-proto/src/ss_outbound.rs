@@ -433,6 +433,7 @@ pub struct ShadowsocksTcpStream<S> {
     plain_read_buf: BytesMut,
     wire_write_buf: BytesMut,
     pending_write_plain: usize,
+    pending_resp_2022_salt: Option<Vec<u8>>,
 }
 
 impl<S: ProxyStream> ShadowsocksTcpStream<S> {
@@ -525,6 +526,7 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             plain_read_buf: BytesMut::new(),
             wire_write_buf: BytesMut::new(),
             pending_write_plain: 0,
+            pending_resp_2022_salt: None,
         })
     }
 
@@ -615,24 +617,21 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
                 .as_ss2022()
                 .map(|c2022| derive_session_subkey(c2022, &key, &resp_salt))
                 .ok_or_else(|| ZurvanError::Protocol("missing SS-2022 cipher".to_owned()))?;
-            let mut write_aead = SsAeadState::new(method.aead_alg(), &write_subkey)?;
+            let write_aead = SsAeadState::new(method.aead_alg(), &write_subkey)?;
             let var_len = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
             let mut var_ct = vec![0_u8; var_len + 16];
             stream.read_exact(&mut var_ct).await?;
             let var_hdr = read_aead.open(&var_ct)?;
-            let (addr, _consumed) = decode_ss_address(&var_hdr)?;
-
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let mut resp_fixed = Vec::with_capacity(1 + 8 + salt_len + 2);
-            resp_fixed.push(0x01);
-            resp_fixed.extend_from_slice(&ts.to_be_bytes());
-            resp_fixed.extend_from_slice(&client_salt);
-            resp_fixed.extend_from_slice(&0_u16.to_be_bytes());
-            let sealed_resp = write_aead.seal(&resp_fixed)?;
-            init_resp.extend_from_slice(&sealed_resp);
+            let (addr, consumed) = decode_ss_address(&var_hdr)?;
+            if consumed + 2 <= var_hdr.len() {
+                let pad_len =
+                    usize::from(u16::from_be_bytes([var_hdr[consumed], var_hdr[consumed + 1]]));
+                let payload_start = consumed.saturating_add(2).saturating_add(pad_len);
+                if payload_start < var_hdr.len() {
+                    plain_read_buf.extend_from_slice(&var_hdr[payload_start..]);
+                }
+            }
+            init_resp.clear();
             (uname, key, read_aead, write_aead, addr)
         } else {
             let mut len_ct = [0_u8; 18];
@@ -666,8 +665,13 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             (uname, key, read_aead, write_aead, addr)
         };
 
-        stream.write_all(&init_resp).await?;
-        stream.flush().await?;
+        let pending_resp_2022_salt = if method.is_2022() {
+            Some(resp_salt)
+        } else {
+            stream.write_all(&init_resp).await?;
+            stream.flush().await?;
+            None
+        };
 
         Ok((
             matched_user,
@@ -686,6 +690,7 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
                 plain_read_buf,
                 wire_write_buf: BytesMut::new(),
                 pending_write_plain: 0,
+                pending_resp_2022_salt,
             },
         ))
     }
@@ -897,18 +902,44 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowsocksTcpStream<S> {
                 return Poll::Ready(Ok(0));
             }
             let chunk_len = buf.len().min(MAX_SS_PAYLOAD_CHUNK);
-            let len_ct = match this.write_aead.seal(&(chunk_len as u16).to_be_bytes()) {
-                Ok(c) => c,
-                Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
-            };
-            let body_ct = match this.write_aead.seal(&buf[..chunk_len]) {
-                Ok(c) => c,
-                Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
-            };
-            this.wire_write_buf.reserve(len_ct.len() + body_ct.len());
-            this.wire_write_buf.extend_from_slice(&len_ct);
-            this.wire_write_buf.extend_from_slice(&body_ct);
-            this.pending_write_plain = chunk_len;
+            if let Some(resp_salt) = this.pending_resp_2022_salt.take() {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut resp_fixed = Vec::with_capacity(1 + 8 + this.req_salt.len() + 2);
+                resp_fixed.push(0x01);
+                resp_fixed.extend_from_slice(&ts.to_be_bytes());
+                resp_fixed.extend_from_slice(&this.req_salt);
+                resp_fixed.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                let fixed_ct = match this.write_aead.seal(&resp_fixed) {
+                    Ok(c) => c,
+                    Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+                };
+                let body_ct = match this.write_aead.seal(&buf[..chunk_len]) {
+                    Ok(c) => c,
+                    Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+                };
+                this.wire_write_buf
+                    .reserve(resp_salt.len() + fixed_ct.len() + body_ct.len());
+                this.wire_write_buf.extend_from_slice(&resp_salt);
+                this.wire_write_buf.extend_from_slice(&fixed_ct);
+                this.wire_write_buf.extend_from_slice(&body_ct);
+                this.pending_write_plain = chunk_len;
+            } else {
+                let len_ct = match this.write_aead.seal(&(chunk_len as u16).to_be_bytes()) {
+                    Ok(c) => c,
+                    Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+                };
+                let body_ct = match this.write_aead.seal(&buf[..chunk_len]) {
+                    Ok(c) => c,
+                    Err(e) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+                };
+                this.wire_write_buf.reserve(len_ct.len() + body_ct.len());
+                this.wire_write_buf.extend_from_slice(&len_ct);
+                this.wire_write_buf.extend_from_slice(&body_ct);
+                this.pending_write_plain = chunk_len;
+            }
         }
 
         while !this.wire_write_buf.is_empty() {
