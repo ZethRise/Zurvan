@@ -23,12 +23,38 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - platform: linux
+            arch: amd64
             target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
-          - arch: arm64
+            archive_ext: tar.gz
+          - platform: linux
+            arch: arm64
             target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
+            archive_ext: tar.gz
+          - platform: windows
+            arch: amd64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            archive_ext: zip
+          - platform: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            archive_ext: zip
+          - platform: android
+            arch: arm64-v8a
+            target: aarch64-linux-android
+            runner: ubuntu-24.04
+            ndk_triple: aarch64-linux-android24
+            archive_ext: tar.gz
+          - platform: android
+            arch: armeabi-v7a
+            target: armv7-linux-androideabi
+            runner: ubuntu-24.04
+            ndk_triple: armv7a-linux-androideabi24
+            archive_ext: tar.gz
     runs-on: ${{ matrix.runner }}
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -36,10 +62,52 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install musl toolchain
+      - name: Install Linux musl toolchain
+        if: matrix.platform == 'linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools cmake
+
+      - name: Configure Windows build tools
+        if: matrix.platform == 'windows' && matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Configure Android NDK toolchain
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "Android NDK not found" >&2
+            exit 1
+          fi
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          TARGET_UNDERSCORE="${{ matrix.target }}"
+          TARGET_UNDERSCORE="${TARGET_UNDERSCORE//-/_}"
+          TARGET_UPPER="${TARGET_UNDERSCORE^^}"
+          echo "$TOOLCHAIN/bin" >> "$GITHUB_PATH"
+          {
+            echo "ANDROID_NDK_HOME=$NDK"
+            echo "ANDROID_NDK_ROOT=$NDK"
+            echo "ANDROID_ABI=${{ matrix.arch }}"
+            echo "ANDROID_PLATFORM=android-24"
+            echo "CC_${TARGET_UNDERSCORE}=$TOOLCHAIN/bin/${{ matrix.ndk_triple }}-clang"
+            echo "CXX_${TARGET_UNDERSCORE}=$TOOLCHAIN/bin/${{ matrix.ndk_triple }}-clang++"
+            echo "AR_${TARGET_UNDERSCORE}=$TOOLCHAIN/bin/llvm-ar"
+            echo "RANLIB_${TARGET_UNDERSCORE}=$TOOLCHAIN/bin/llvm-ranlib"
+            echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=$TOOLCHAIN/bin/${{ matrix.ndk_triple }}-clang"
+          } >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -49,30 +117,63 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}-${{ matrix.arch }}
 
       - name: Build static musl zurvan binary
+        if: matrix.platform == 'linux'
+        shell: bash
         env:
           CC: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --target ${{ matrix.target }} -p zurvan-cli
 
-      - name: Package release archive
+      - name: Build Windows zurvan binary
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: cargo build --release --target ${{ matrix.target }} -p zurvan-cli
+
+      - name: Build Android zurvan binary and FFI library
+        if: matrix.platform == 'android'
+        shell: bash
         run: |
-          STAGE="zurvan-linux-${{ matrix.arch }}"
+          cargo build --release --target ${{ matrix.target }} -p zurvan-cli --no-default-features --features full
+          cargo build --release --target ${{ matrix.target }} -p zurvan-ffi --features mobile
+
+      - name: Package Unix release archive
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          STAGE="zurvan-${{ matrix.platform }}-${{ matrix.arch }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/zurvan" "$STAGE/zurvan"
           chmod +x "$STAGE/zurvan"
+          if [ -f "target/${{ matrix.target }}/release/libzurvan_ffi.so" ]; then
+            cp "target/${{ matrix.target }}/release/libzurvan_ffi.so" "$STAGE/libzurvan_ffi.so"
+          fi
           tar -czf "${STAGE}.tar.gz" -C "$STAGE" .
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+
+      - name: Package Windows release archive
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $stage = "zurvan-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\zurvan.exe" "$stage\zurvan.exe"
+          Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
+          $hash = (Get-FileHash -Path "$stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $stage.zip" | Out-File -FilePath "$stage.zip.sha256" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "$stage.zip.sha256" -Encoding ascii -Append -NoNewline
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zurvan-linux-${{ matrix.arch }}
+          name: zurvan-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
-            zurvan-linux-${{ matrix.arch }}.tar.gz
-            zurvan-linux-${{ matrix.arch }}.tar.gz.sha256
+            zurvan-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.archive_ext }}
+            zurvan-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.archive_ext }}.sha256
 
   draft-release:
     needs: build
@@ -100,4 +201,8 @@ jobs:
           files: |
             dist/zurvan-linux-amd64.tar.gz
             dist/zurvan-linux-arm64.tar.gz
+            dist/zurvan-windows-amd64.zip
+            dist/zurvan-windows-arm64.zip
+            dist/zurvan-android-arm64-v8a.tar.gz
+            dist/zurvan-android-armeabi-v7a.tar.gz
             dist/SHA256SUMS.txt

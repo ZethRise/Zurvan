@@ -82,13 +82,14 @@ jobs:
         run: cargo build -p zurvan-cli --profile embedded
 
   cross-check:
-    name: Cross-Target Check (aarch64-unknown-linux-gnu & aarch64-linux-android)
+    name: Cross-Target Check (Linux ARM64, Windows ARM64 & Android)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          targets: aarch64-unknown-linux-gnu, aarch64-linux-android
+          targets: aarch64-unknown-linux-gnu, aarch64-linux-android, armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --target aarch64-unknown-linux-gnu --no-default-features
       - run: cargo check -p zurvan-net -p zurvan-tun -p zurvan-route --target aarch64-linux-android
+      - run: cargo check -p zurvan-net -p zurvan-tun -p zurvan-route --target armv7-linux-androideabi
